@@ -1,0 +1,315 @@
+//! The sky's clouds carried over from frame to frame ([`Settings::cloud_reuse`](crate::Settings::cloud_reuse),
+//! `High`).
+//!
+//! Marched clouds (clouds_marched.wgsl) are the dearest thing the sky draws: a ray march per
+//! pixel through a volume of noise. Here they are marched into a target of their own at half the
+//! scene's resolution per side ([`CloudTargets`]), and of that only one pixel of each 2×2 block
+//! a frame, in the order of a 2×2 Bayer matrix ([`BAYER`]), so that every pixel is marched again
+//! once every [`CYCLE`] frames: a sixteenth of the full-resolution march's rays per frame. Every
+//! other pixel takes what the previous frame's target held in its direction: the clouds are
+//! treated as being at infinity, so only the camera's turn (and a change of its field of view)
+//! moves them on screen, and a pixel's direction projected by the previous frame's
+//! view-projection finds where they were (clouds_reuse.wgsl, `fs_clouds`). They are hundreds
+//! of metres up and more: what the camera walks in the frames between two marches of a pixel
+//! moves them by much less than one of its texels, and every pixel is marched afresh within
+//! [`CYCLE`] frames anyway. A direction the previous frame did not see (it was off its screen,
+//! or behind it) is marched at once. The sky's own draw in the scene pass then composites the
+//! target over the sky (`fs_sky_reused`) instead of marching, upsampled with a Catmull-Rom
+//! filter (`cloud_sample`), as what is carried over is resampled: a bilinear filter would blur
+//! it a little more on every frame it is carried and leave the clouds' edges softer.
+//!
+//! **Why half resolution and a 2×2 schedule.** The clouds' edges are soft (their skin is widened
+//! by how coarse the march's detail is, `cloud_near`), so half resolution keeps them; a
+//! quarter would visibly blur the billows' edges against the blue. A 2×2 schedule refreshes
+//! every pixel within [`CYCLE`] frames (a fifteenth of a second at 60 Hz), so clouds drifting in
+//! the wind or lit anew lag by at most that; a 4×4 one would leave them sixteen frames behind.
+//!
+//! **Only the sky.** Nothing else keeps history: geometry is drawn as ever (the sky is drawn
+//! only where nothing else was), the reflections in water and puddles march their own few
+//! steps (`sky_with_clouds`), the ground's cloud shadows (`cloud_shadow`) are looked up as
+//! before, and nothing in the half-resolution target depends on what stands in front of the
+//! sky, so no edge of the scene can smear into it.
+//!
+//! **When history is dropped** and every pixel marched ([`Seen::cut`]): the first frame, after
+//! a resize or a change of settings (the target is made anew with the others, `targets.rs`), on
+//! a camera cut (a turn of more than [`CUT_TURN`] or a step of more than [`CUT_STEP`] in a frame),
+//! when the clouds themselves change (their altitude or size at all, their coverage by more than
+//! [`CUT_COVER`]), the sun moves by more than [`CUT_SUN`], or a lightning flash brightens or
+//! fades; after a frame drawn without the clouds (a clear sky). A frame whose retained scene is
+//! reused as it is (`encode.rs`, `render`) marches nothing and moves no history on.
+//!
+//! **Stills** ([`Renderer::render_image`](crate::Renderer::render_image)) march every pixel at
+//! full resolution with the sky's own pipeline, as without reuse: they never depend on the frames
+//! before, and leave the history as it was.
+//!
+//! `Fallback` (WebGL2) keeps the full-resolution march: it is kept working, not extended, and
+//! [`Settings::clamped`](crate::Settings) switches this off there.
+
+use bytemuck::{Pod, Zeroable};
+use integra_math::vec::dot;
+
+use crate::gpu::{Tex, UniformBuffer};
+use crate::math::{Mat4, Vec3};
+use crate::pipelines::{Builder, PipelineKey, Shader};
+
+/// Its shader module's label (`tier.rs`).
+pub(crate) const MODULE: &str = "clouds";
+/// The target's format: premultiplied light and coverage.
+pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// Which pixel of each 2×2 block (`x + 2y`) is marched on each frame of a cycle: diagonally
+/// opposite ones in turn, so a frame's marched pixels are spread evenly.
+pub(crate) const BAYER: [u32; 4] = [0, 3, 1, 2];
+/// Frames in which every pixel is marched once.
+pub(crate) const CYCLE: u32 = BAYER.len() as u32;
+/// The most the camera may turn in a frame, radians, and still take the frame before's clouds.
+pub(crate) const CUT_TURN: f32 = 0.35;
+/// The most the camera may move in a frame, metres, and still take the frame before's clouds.
+pub(crate) const CUT_STEP: f32 = 4.0;
+/// The most the clouds' coverage may change in a frame and still take the frame before's.
+pub(crate) const CUT_COVER: f32 = 0.02;
+/// The most the sun (what lights the clouds) may move in a frame, radians.
+pub(crate) const CUT_SUN: f32 = 0.02;
+
+/// The clouds' group 1: their target, its sampler and the schedule.
+pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    use crate::pipelines::{sampler_entry, texture_entry, uniform_entry};
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("clouds"),
+        entries: &[
+            texture_entry(0, wgpu::TextureSampleType::Float { filterable: true }),
+            sampler_entry(1, wgpu::SamplerBindingType::Filtering),
+            uniform_entry(2, false),
+        ],
+    })
+}
+
+/// The march into the half-resolution target (`fs_clouds`): no depth, one sample.
+pub(crate) async fn march_pipeline(b: &Builder<'_>, layout: &wgpu::PipelineLayout, module: &Shader) -> wgpu::RenderPipeline {
+    let key = PipelineKey {
+        label: "cloud march".to_string(),
+        vertex: "vs_clouds".to_string(),
+        fragment: Some("fs_clouds".to_string()),
+        samples: 1,
+        color: Some(FORMAT),
+        depth: None,
+        source: module.source,
+        module: module.variant,
+    };
+    b.reuse_or(key, async |key| {
+        crate::startup::pipeline_step(b.pass, key, || {
+            b.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("cloud march"),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module: &module.module,
+                    entry_point: Some("vs_clouds"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module.module,
+                    entry_point: Some("fs_clouds"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        })
+        .await
+    })
+    .await
+}
+
+/// The schedule as clouds_reuse.wgsl reads it (`CloudReuse`).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ReuseUniform {
+    previous: [[f32; 4]; 4],
+    schedule: [f32; 4],
+}
+
+/// What a frame's clouds were marched from: what decides whether the next may take them.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Seen {
+    /// The camera's view-projection, unjittered.
+    pub(crate) view_proj: Mat4,
+    pub(crate) eye: Vec3,
+    pub(crate) forward: Vec3,
+    /// The scene uniform's `clouds`: coverage, altitude, 1 / size, shadows.
+    pub(crate) clouds: [f32; 4],
+    /// Towards the sun, and the lightning's flash.
+    pub(crate) sun: Vec3,
+    pub(crate) flash: f32,
+}
+
+impl Seen {
+    /// Whether `next` may not take the clouds marched for this frame: a cut.
+    pub(crate) fn cut(&self, next: &Seen) -> bool {
+        let moved = integra_math::vec::sub(next.eye, self.eye);
+        dot(self.forward, next.forward) < CUT_TURN.cos()
+            || dot(moved, moved) > CUT_STEP * CUT_STEP
+            || self.clouds[1..3] != next.clouds[1..3]
+            || (self.clouds[0] - next.clouds[0]).abs() > CUT_COVER
+            || dot(self.sun, next.sun) < CUT_SUN.cos()
+            || self.flash != next.flash
+    }
+}
+
+/// What a frame does with the clouds' target.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CloudWork {
+    /// The target marched into (and composited from); the other holds the frame before's.
+    pub(crate) into: usize,
+    seen: Seen,
+}
+
+/// The half-resolution target, twice (this frame's and the previous one's, in turn), with what
+/// the frames drawn into it saw.
+pub(crate) struct CloudTargets {
+    targets: [Tex; 2],
+    /// Group `i` binds target `i`: what the sky reads after marching into it, what the march
+    /// reads while marching into the other.
+    groups: [wgpu::BindGroup; 2],
+    uniform: UniformBuffer,
+    /// The target the last frame drew into, and what it saw (none: no history).
+    written: usize,
+    last: Option<Seen>,
+    /// Frames drawn, for the schedule.
+    frame: u32,
+}
+
+impl CloudTargets {
+    /// The targets for a scene of `size`.
+    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, size: (u32, u32)) -> Self {
+        let half = (size.0.div_ceil(2).max(1), size.1.div_ceil(2).max(1));
+        let targets = [Tex::new(device, "clouds", half, FORMAT, 1), Tex::new(device, "clouds", half, FORMAT, 1)];
+        let uniform = UniformBuffer::new(device, "cloud schedule", size_of::<ReuseUniform>() as u64);
+        let groups = [0, 1].map(|i| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("clouds"),
+                layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&targets[i].view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+                ],
+            })
+        });
+        CloudTargets { targets, groups, uniform, written: 1, last: None, frame: 0 }
+    }
+
+    pub(crate) fn textures(&self) -> impl Iterator<Item = &wgpu::Texture> {
+        self.targets.iter().map(|t| &t.texture)
+    }
+
+    /// Its schedule's uniform (the targets are counted with the others, `Targets::textures`).
+    pub(crate) fn walk(&self, walk: &mut crate::memory::Walk) {
+        walk.buffer(crate::memory::GpuUse::Frame, &self.uniform);
+    }
+
+    /// This frame's work for a camera and clouds as `seen`, its schedule written.
+    pub(crate) fn plan(&mut self, queue: &wgpu::Queue, seen: Seen) -> CloudWork {
+        let all = self.last.is_none_or(|last| last.cut(&seen));
+        // (Read only where the schedule takes history.)
+        let previous = self.last.map_or([[0.0; 4]; 4], |last| last.view_proj.0);
+        let phase = BAYER[(self.frame % CYCLE) as usize];
+        // A camera that has not moved takes each texel as it is: projected back, the texel's
+        // centre lands on itself only to within rounding, and resampled frame after frame it
+        // would drift.
+        let held = self.last.is_some_and(|last| last.view_proj == seen.view_proj);
+        let flag = |on: bool| if on { 1.0 } else { 0.0 };
+        let uniform = ReuseUniform { previous, schedule: [phase as f32, flag(all), flag(held), 0.0] };
+        self.uniform.write(queue, 0, bytemuck::bytes_of(&uniform));
+        CloudWork { into: 1 - self.written, seen }
+    }
+
+    /// `work` was drawn: its target is the history now.
+    pub(crate) fn drawn(&mut self, work: &CloudWork) {
+        self.written = work.into;
+        self.last = Some(work.seen);
+        self.frame = self.frame.wrapping_add(1);
+    }
+
+    /// A frame was drawn without the clouds: what the target holds is no longer the last frame's.
+    pub(crate) fn forget(&mut self) {
+        self.last = None;
+    }
+
+    /// March this frame's clouds into their target (the scene's group 0 is `view_b`).
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        work: &CloudWork,
+        pipeline: &wgpu::RenderPipeline,
+        view_b: &wgpu::BindGroup,
+        profiler: &crate::timing::Profiler,
+    ) {
+        let stamp = profiler.pass("clouds");
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("clouds"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.targets[work.into].view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: stamp.as_ref().map(crate::timing::Stamp::render),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, view_b, &[0]);
+        pass.set_bind_group(1, &self.groups[1 - work.into], &[]);
+        pass.draw(0..3, 0..1);
+        profiler.draw(1, 1);
+    }
+
+    /// What the sky reads this frame's clouds with (its group 1).
+    pub(crate) fn sky_group(&self, work: &CloudWork) -> &wgpu::BindGroup {
+        &self.groups[work.into]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen() -> Seen {
+        Seen {
+            view_proj: Mat4([[0.0; 4]; 4]),
+            eye: [0.0, 2.0, 0.0],
+            forward: [0.0, 0.0, -1.0],
+            clouds: [0.4, 1000.0, 1.0 / 1100.0, 0.4],
+            sun: [0.0, 1.0, 0.0],
+            flash: 0.0,
+        }
+    }
+
+    #[test]
+    fn the_schedule_marches_every_pixel_once_a_cycle() {
+        let mut marched = [0; 4];
+        for &phase in &BAYER {
+            marched[phase as usize] += 1;
+        }
+        assert_eq!(marched, [1; 4]);
+    }
+
+    #[test]
+    fn a_cut_drops_the_history_and_small_changes_keep_it() {
+        let a = seen();
+        let turn = |angle: f32| [angle.sin(), 0.0, -angle.cos()];
+        assert!(!a.cut(&a));
+        assert!(!a.cut(&Seen { forward: turn(CUT_TURN * 0.5), eye: [0.5, 2.0, 0.0], ..a }), "a small turn and step");
+        assert!(!a.cut(&Seen { clouds: [0.41, a.clouds[1], a.clouds[2], 0.2], ..a }), "a little more cover");
+        assert!(a.cut(&Seen { forward: turn(CUT_TURN * 1.5), ..a }), "a big turn");
+        assert!(a.cut(&Seen { eye: [0.0, 2.0, CUT_STEP * 2.0], ..a }), "a jump");
+        assert!(a.cut(&Seen { clouds: [0.4, 1200.0, a.clouds[2], 0.4], ..a }), "other clouds");
+        assert!(a.cut(&Seen { sun: [CUT_SUN.sin() * 2.0, 1.0, 0.0].map(|v| v / (1.0 + 4.0 * CUT_SUN * CUT_SUN).sqrt()), ..a }));
+        assert!(a.cut(&Seen { flash: 1.0, ..a }), "lightning");
+    }
+}

@@ -1,0 +1,309 @@
+# Rendering tiers
+
+The renderer's feature levels (`Tier`), decided once from what the GPU adapter can do, and what each tier draws.
+
+One renderer (`crates/render`), several feature levels. Which one a frame is drawn at is the
+renderer's `Tier`, decided once from what the GPU adapter can do (never from the backend's name),
+and everything written for a tier may use what it promises without checking again:
+
+| Tier | Where | Promises |
+|---|---|---|
+| `High` | WebGPU in the browser; every native backend that meets WebGPU's baseline (Vulkan, Metal, DX12) | compute, storage buffers and textures, indirect draws, WebGPU's default limits |
+| `Fallback` | WebGL2, and native OpenGL (wgpu's GL backend never reaches the baseline) | render passes and uniform buffers only, WebGL2's limits |
+| `Ultra` (planned) | the native client only | what wgpu offers natively beyond WebGPU: hardware ray tracing, mesh shaders, bindless resources |
+
+- **`High` is the target.** New rendering work (GPU culling, compute skinning, better ambient
+  occlusion and lighting, temporal upscaling) is written for `High`; `Fallback` keeps today's
+  render-pass-only frame and is kept working, not extended, so browsers without WebGPU still play.
+  The first technique only `High` has is the lens (`crates/render/src/post.rs`): the eye's
+  adaptation metered by a compute histogram, and the grade's look baked into a 3D table;
+  `Fallback` draws the grade's own exposure and evaluates the same look per pixel.
+  Compute skinning is `High`'s (`Settings::compute_skinning`, `crates/render/src/skinning.rs`):
+  each model drawn is skinned once a frame and every pass reads it; `Fallback` skins in each
+  vertex shader. The sky's marched clouds are `High`'s to carry between frames
+  (`Settings::cloud_reuse`, `crates/render/src/clouds.rs`): marched at half resolution, a quarter
+  of the pixels a frame on a 2×2 schedule, the rest reprojected by the camera's turn, and drawn by
+  the sky; nothing else keeps history, and stills march every pixel. A storm's deck under them
+  (`crates/render/src/storm.rs`) is drawn on every tier, at full resolution every frame.
+  The atmosphere's tables and volumetric light ([*Atmosphere and time of day*](atmosphere.md)) are `High`'s too;
+  `Fallback` draws the same light from the CPU model's colours.
+  So is the tags image, tooling that says which tagged model or guide each pixel shows (`Settings::tags`, [*Tags and picture layers*](tags.md)).
+- **Depth and distance.** Every tier draws with reversed depth in a 32-bit float buffer (the
+  renderer's crate docs, *Depth*), so a far plane kilometres away keeps the near field precise;
+  WebGL2, without clip control, gets a 24-bit buffer's precision from it, and pipelines name their
+  depth test by what passes (nearer, farther), never by a comparison. Depth breaks no ties, so
+  content keeps coplanar faces apart: a town is settled as it is dressed, so nothing it draws
+  z-fights (`integra_settlement::draw::fights`, held by a test over every biome's town). How far things are drawn is
+  the caller's: the sun's shadow reach is a setting (`Settings::shadow_distance`), and a frame's
+  `Handover` is a band where near geometry dissolves, by an ordered dither, into stand-ins drawn
+  for it from far off (a town's chunk proxies), so a client hands detail over without pops.
+  Contact shadows (`Settings::contact_shadows`, a march through the prepass's depth towards the
+  sun) are `High`'s.
+- **GPU-driven culling is `High`'s; impostors are every tier's.** Retained placement sets of static meshes are
+  culled in compute against every view of the frame, the camera's also against a depth pyramid of
+  the frame's own prepass (so nothing is culled by where the camera was a frame ago), and drawn
+  with indirect draws; `Fallback`, merged rigid sets and small sets stay on the CPU path
+  (`crates/render/src/cull.rs`, its module docs). On the CPU every list is tested against all of
+  a frame's views at once, without branches, and stored once, grouped by the views that see it,
+  so a shadowed frame copies and uploads an instance once however many views draw it; retained
+  sets are kept in Morton order, so a view takes or leaves whole clusters of neighbours
+  (`crates/render/src/visibility.rs`, its module docs). A retained set may know its levels of
+  detail (`Renderer::upload_lod_instances`, `Lods`: each level's meshes and distance, grown with
+  an instance's scale, a reach, per-level caps, a dithered hand-over into the next level, a give-way
+  distance): at `High` the cull pass picks each instance's level every frame and writes it into
+  that level's run, one indirect draw per level and mesh, remembering each pick for a hysteresis
+  band (sets of a few hundred instances or more: a smaller one's few clusters cannot tell a view
+  which levels it holds); otherwise the CPU picks again every couple of metres, every set in the
+  same frame, with the same rule and band, each level a set of its own. Nothing is sorted again as the camera moves
+  (`crates/render/src/static_mesh/lods.rs`, its module docs). Boxes may be retained too
+  (`Renderer::upload_boxes`, `Frame::box_sets`, `crates/render/src/box_sets.rs`). They are
+  Morton-clustered as a mesh set is; each view takes or leaves whole clusters and draws at most
+  `MAX_DIRECT_RANGES` runs of the set's own buffer, joined across their narrowest gaps. Nothing is
+  uploaded while a set stands. A town's chunk is one set; a window's screens are written out of it
+  while open. An impostor (`Renderer::bake_impostor`,
+  `crates/render/src/impostor.rs`) is a set of meshes baked once on the GPU, through their own
+  shading, into a hemi-octahedral atlas, and drawn as a static mesh of its own with the props'
+  own instances, so it is culled, shadowed and lit like them; a caller hands a prop over to it by
+  dissolving the two through complementary dithers (`MeshInstance::dissolved`). The bake is render
+  passes only (its atlas's levels too, `crates/render/src/mipmaps.rs`), so `Fallback` bakes and
+  draws impostors as well, culled on the CPU.
+- **Where tiers diverge.** Passes and pipelines branch on the tier the renderer holds. Every shader
+  module starts with the tier's constants (`TIER`, `TIER_HIGH`, …; only WGSL directives such as
+  `enable f16;` go above them) for small differences in WGSL;
+  what only a higher tier may even declare (a `var<storage>`) lives in WGSL files only that tier's
+  modules include. Budgets (shadow resolution, cascades) are separate from tiers: WebGL2 in a
+  browser gets the lean ones, a native GL at `Fallback` the native ones.
+- **A module holds only what its variant uses.** Beyond its tier, each module is assembled for a
+  `Variant` (`crates/render/src/tier.rs`): the Flat path, the clouds (off, flat, marched), the sun's
+  shadow maps, ambient occlusion, the shelter map, the lens, the effects' detail. A feature off
+  leaves its WGSL file out or puts in its stand-in (`shadows_off.wgsl`, `clouds_off.wgsl`, ...: a
+  few lines that bind nothing), and the scene's bind group layout leaves out what it would bind.
+  Then only the declarations the entry points reach are kept, without comments, so neither naga
+  nor a browser parses what the variant cannot run (`examples/wgsl` dumps every variant).
+- **Indirect light is baked by the caller, lit by the renderer.** Surfaces carry their own baked
+  occlusion and sky visibility (`BuiltVertex::with_light`, `Instance::with_light`), which every
+  tier draws. At `High` a caller may also hand the renderer irradiance probes
+  (`Renderer::add_probes`, `crates/render/src/indirect.rs`). Probes are lighting-free: each ray
+  ends on the sky or on a surfel that keeps its albedo, a mask of the sun directions that reach
+  it, its openness to the sky, its static lamp light, the probe in front of it and a fill (a
+  share of the sky it shows besides: a caller's lift for an eye adapted to a room's dark). The
+  renderer relights them on the CPU when the sun or sky changes, without tracing again (each
+  surfel throwing on the light its probe gathers, bounce after bounce), and writes those near
+  the camera into a 3D volume that `shade_surface` reads (indirect.wgsl, which every module with
+  common.wgsl includes; at `Fallback` a stand-in that declares no bindings). The tracer is the
+  engine's (`integra_render::bake`: solids bucketed in columns over a heightfield, panes letting a
+  share of light through, rooms showing a share of the sky, exact shapes and the ground met
+  through the caller's `Surroundings`). It is run by the caller where the geometry is known: the
+  town's on its builders' workers, never on the page. The renderer never sees hulls.
+- **Shadows keep what stands still.** Shadow maps keep what static casters drew
+  (`Settings::shadow_cache`, `crates/render/src/shadow_cache.rs`): a cascade's static layer is
+  cached and restored, moving casters drawn over it every frame, bit for bit what drawing all of
+  them gives, but that a cascade whose slice begins past `SWAY_SHADOWS` draws what sways as it
+  stands (so in the wind a wood's far trees stay in its static layer); hero shadow tiles are kept while their lamp and casters stand still; far cascades
+  are held while the view stays in them (`Settings::shadow_stagger`). Static mesh vertices are
+  packed at upload (`Settings::packed_vertices`, fixed when the renderer is built;
+  `crates/render/src/packed.rs`). Each of these switches, and the two above, can be turned off
+  from the page's URL (`?shadow_cache=off`, ...: `Settings::with_switches`) to time it.
+- **Local lights are clustered at `High`.** A frame hands the renderer any number of lights
+  (`Effects::lights`, plain point lights; `Effects::lamps`, `Lamp`s that stay: a cone, a paper
+  lantern's shape, a seeded flicker, a hero shadow asked for; `crates/render/src/lights.rs`).
+  Callers hand every lamp they have: the renderer's ranking (`importance`, capped by
+  `Settings::lights`) is the one cut, and `flicker`/`waver` the one flame curve (a flame's glow
+  drawn with the same seed wavers in step with its light). Each fades out over the last part of
+  `Settings::lamp_distance` from the camera, so nothing pops. At `High` the most important (`MAX_CLUSTERED`) are binned on the CPU into a grid of
+  clusters over the view (`CLUSTERS`: screen tiles, depth slices exponential out to the lamps'
+  reach), and every lit surface, the grass, the smoke and the volumetric light read only their
+  own cluster's lights from storage buffers (lights_high.wgsl); a few lamps cast hero shadows
+  from a small depth atlas (`Settings::hero_shadows`, boxes and meshes casting: only what each
+  lamp reaches and what is large enough seen from it, a far lamp at a coarser share of its
+  tile). At `Fallback`
+  the scene uniform holds the steady few (`FALLBACK_LIGHTS`): chosen with hysteresis and faded
+  in and out (lights_fallback.wgsl). The budgets (lights per cluster, listings, the list's
+  memory, the binning's work) are the module's tests; what assigning a town's lamps costs the CPU
+  is a performance guard against Bevy's and PlayCanvas's clustering (`render.lights*`).
+  `Lighting::lamps` says how far into the evening it is: callers light their lamps by it, and
+  lamps' and windows' glow follows it.
+- **Water over the scene's copy.** At `High` with reflections on (`Settings::reflections`,
+  `crates/render/src/water.rs`), the scene pass ends before the water: the opaque scene's light
+  is copied, its depth turned into a pyramid of 1 / view depth (compute; unprojected through the
+  view's inverse, so it holds whatever convention the depth buffer keeps), and the water is
+  drawn once at the reflections' resolution (half or full), each pixel's reflected ray marched
+  hierarchically through the pyramid. A second pass continuing the scene's draws a wet band over
+  what stands at the waterline, then the water itself (refracting the copy, absorbing and
+  scattering with depth by the frame's `Lighting::water`, caustics on the bed, the trace's
+  reflections, reconstructed from the texels around each pixel that the water showed through, or
+  the atmosphere's sky where it found nothing), then what is drawn over water.
+  Water is still only meshes with `Shading::Water` (`mesh::water`, `lake_surface`); without
+  reflections, and at `Fallback`, it is blended over the scene as before.
+  Waterfalls (`Shading::Fall`) are blended after the water on every tier and path: in that pass
+  with reflections on, in the scene pass without.
+- **VFX on every tier, their dearest parts scaled.** Effects written as data (`crates/vfx`,
+  `integra-vfx`: emitters and their trails, ribbons and arcs, shapes, lights, distortions, fog,
+  volumes, each layer with a role a lower quality may thin; [*Effects as data*](effects.md)) become the
+  renderer's VFX (`crates/render/src/vfx.rs`): flipbook
+  sprites lit six ways by the sun, sky and lamps (water's, a `liquid` book's, by their normals:
+  the sky and the sun reflected with a fresnel, tinted by their thickness, foam over them), ribbons and parametric shapes with scrolling,
+  eroding materials. Both tiers draw them with one shader (vfx.wgsl, vfx_draw.wgsl; the GLSL ES
+  3.00 `integra-webgl` translates takes it as it is, the Flat path's too), in one back-to-front
+  order with the particles and the elements' sprites (`soft_order.rs`: at most `MOST_RUNS`
+  draws). The light a VFX gives off (a ramp's: `vfx_shown`, vfx.wgsl) is held against a dark
+  scene's lifted exposure and the grade's white balance: a night's exposure (stops up) would
+  otherwise put a whole fire at the top of the curve, one pale colour from heart to skin. The
+  night's grey and blue are the dark-adapted eye's and take only dim light (`Grade::night`,
+  `night_dim` in tone.wgsl), and the tone curve keeps vivid light's hue to its top, so a fire by
+  night keeps the orange it has by day. What scales:
+  - **Distortion** (`Settings::distortion`, `High`; `distortion.rs`): sprites, ribbons and
+    shapes whose height bends the scene behind them (heat over fire, a shockwave's front, a
+    warp, a portal's ripples). Their slopes, read on either side of each pixel from a blurred
+    height so they run smoothly, are summed as pushes into a target of their own (tested against
+    the scene's depth in the shader), then laid over a copy of the scene taken after every soft
+    sprite and the weather, before the guides. A push fades where it meets what stands behind it
+    by the scene's own depth, a pixel at a time (not the half-resolution prepass soft sprites fade
+    by, whose 2×2 steps a push would cut into what it bends). Off (and at `Fallback`) they are
+    left out.
+  - **Half-resolution soft sprites** (`soft_half.rs`): the volumes below always, and with
+    `Settings::vfx_resolution` at half the flipbooks' smoke and fire too, drawn into a target of half the scene's size per side, depth-tested against
+    the farthest depth of each 2×2 block, and laid back with a depth-aware upsample (a pixel takes
+    only the texels near its own depth, else the nearest in depth), so edges against geometry do
+    not halo. They are laid over the scene at one place in the shared order, chosen to put the
+    fewest sprites the wrong way round: the other kinds' runs before it are drawn behind all of
+    them, those after it in front (exact where the kinds do not overlap in depth; a ribbon
+    threading through a smoke wall is wholly in front of it or behind it). At `Fallback` only
+    without multisampling (WebGL2 reads no multisampled depth).
+  - **Fog** (`Vfx::fog`, `FogBlob`; `High` with volumetric light, `air.rs`): balls of smoke,
+    dust or glowing mist an effect fills the air with, added to the froxel volume's medium, so
+    a boss's smoke screen takes the sun's shafts through the shadow maps, the sky's light and
+    the lamps' halos, glows with its own light and hides what is behind it, as the mist does;
+    capped and culled each frame, nothing read without any. Fog does not shadow itself.
+  - **Emitters expanded on the GPU** (`Settings::vfx_compute`, `High`; `vfx_emit.rs`): a stream of
+    flipbook sprites may be handed over as one `VfxEmitter` record (what it spawns, its closed-form
+    motion, its curves baked into rows of 32 samples; `integra-vfx` makes them with
+    `Output::compact`) rather than a sprite each. At `High` a compute pass works every candidate
+    out into a sprite buffer of its own, sorted back to front within its emitter on the GPU, and
+    the emitters join the shared order as blocks at their centres (`soft_order::VFX_EMITTED`); the
+    fill budget counts each by an estimate and thins it with the other sprites. At `Fallback`, or
+    with the switch off, the renderer makes the same sprites on the CPU (`VfxEmitter::expand`,
+    the reference a test holds the shader to). Nothing is made until an emitter is handed over.
+  - **Volumes** (`Vfx::volumes`, `VfxVolume`; `Settings::vfx_volumes`, `High`; `volume.rs`,
+    vfx_volume.wgsl): bodies of gas marched through per pixel, where a flipbook is a picture of
+    one: a burst's heart, a breath of fire, an orb, lit smoke, seen rightly from every side and
+    from inside. Each is its box's far faces (one fragment a pixel, whether the eye is outside it
+    or in it); the ray's span is its shape's bound (a ball, a column with a taper, a ring) cut at
+    the scene's depth, which the pass only tests and the shader reads, so it meets the ground and
+    walls without an edge and what stands wholly before it hides it sample by sample (the
+    fragment writes the depth it is entered at). Its density is how deep a point lies under the
+    shape's skin less a billow's height of noise (one tiling 64³ RGBA8 texture of gradient and
+    cell noise, made on the CPU on the first frame volumes are on: wisps, billows, finer billows,
+    variation), so it has a surface of billows rather than a pattern on a ball; wisps break its
+    body into filaments. It is lit by the sun (the scene's shadow taken once at its centre, then
+    its own along a short march towards the sun, forward scattering, further bounces
+    approximated so creases do not go black), the sky above and below, the lamps round it and its
+    own fire from inside; where it is hot it gives off its ramp's light, the billows' heads
+    cooling before the creases between them, a body part cooled no hotter than its ramp's bright orange (its
+    white is a flash's and a core's). `VfxVolume::form` shapes what a ball of billows cannot be: a
+    column cooling and breaking up the way its gas travels (a jet at the mouth, tongues, then
+    dark smoke), a ragged surface and sharp filaments, a core at its hottest whatever is round
+    it (an orb: black smoke, so no sun on it, with a core, filaments about its swirl and a
+    hollow's crisp rim). Where a ray enters a body thick enough to show a surface it finds where the body
+    begins and steps on from there, so thick smoke shows neither the grain of dithered steps nor
+    their bands; nothing is carried over between frames. A kind of the shared order by their
+    centres (`soft_order::VFX_VOLUMES`), always marched at half resolution (a quarter of the
+    pixels; gas has no edge a half-resolution texel blurs, and the upsample is depth-aware), the
+    half-resolution depth and its composite cut to the pixels the volumes cover where only they
+    are drawn there. At most `MAX_VOLUMES` a frame (the nearest), steps by the setting
+    (`VolumeDetail::steps`: 32 lean, 56 full), and past a frame's budget of pixels times steps
+    (`VolumeDetail::budget`) every volume marches with fewer, down to `LEAST_VOLUME_STEPS` of
+    them, so a fight full of fire jutsu costs the budget, not a multiple of one burst (an RTX 3080
+    Laptop GPU: about 0.27 ms for one near burst at 1080p `high`, at most about 1.7 ms however
+    many; `max` at 1440p at most about 2.3 ms). Each ray takes the sun's march afresh once a
+    whole step from the last, not at every quarter step under a surface. `VfxVolume::screens` is
+    what one covers, for a caller's budget.
+    Off (and at `Fallback`): no pipeline, no noise, left out of the frame. **They shadow the
+    scene** from the key light (`volume::casters`, `volumes_shadow` in common.wgsl, inside
+    `sun_shadow` and `air_shadow`): the nearest `MAX_CASTERS` balls and columns (rings cast none)
+    are handed over in the scene's uniform as their world-to-own-space rows, and every shaded
+    point integrates each one's smooth density (1 - r² across its shape, a share of its
+    extinction for the billows its march has and this has not) along the way to the light in
+    closed form: no march, no texture, no extra pass, a few dozen operations a caster for each
+    lit pixel, soft at its edges. A volume is lit past every shadow but the volumes'
+    (`air_shadow_bare`): it shadows itself by its own march.
+  The presets turn distortion on at high and max, draw the flipbooks at half resolution at
+  low and medium, and march volumes (at half resolution) at high (lean) and max (full) only (`www/graphics.json`,
+  mapped by `games/shinobi-society/web/src/app/graphics.rs`).
+- **Native in mind.** The native client (`Ultra`) is not built yet, but nothing may close the door
+  on it: the renderer takes any `wgpu::SurfaceTarget` (a canvas today, a winit window later),
+  knows nothing of the browser, and a native-only technique goes behind
+  `cfg(not(target_arch = "wasm32"))` as well as the tier, so the browser build never carries it.
+  Browser-only plumbing (canvas, input, WebSocket, the frame loop) stays in `games/shinobi-society/web`.
+- **WebGL2 is the engine's own backend.** Where the browser has no WebGPU adapter, the renderer
+  runs on `crates/webgl` (`integra-webgl`): a wgpu custom backend written straight over WebGL2, so
+  the renderer stays wgpu code while a frame costs little more than the GL calls it needs (no
+  wgpu-core tracking or validation, no recorded-then-replayed command buffers with a GL state reset
+  each: commands go through a state cache, vertex arrays and framebuffers are made once and kept,
+  uploads go straight to GL, as three.js's WebGL renderer does, but for large texture writes:
+  their bytes are copied into a reused pixel buffer and the textures filled from it at the next
+  submit, which keeps Chrome's slow texture path off the caller). It keeps wgpu's GL conventions so it draws the same pixels; natively
+  `INTEGRA_BACKEND=webgl` puts headless renderers (and so the renderer's tests) on it over a
+  borrowed GL context. wgpu's own WebGL backend is not built. For weak devices it keeps shader
+  work small: programs are keyed by their GLSL and binding slots (shared by identical pipelines,
+  reused by a rebuild, deleted with their last pipeline), each stage is translated once while a
+  program uses it, and with `KHR_parallel_shader_compile` programs compile while the renderer's
+  startup yields to the browser and are checked at first use. It uploads block-compressed
+  textures (BC7 through `EXT_texture_compression_bptc` with the rest of the BC family, ASTC
+  through `WEBGL_compressed_texture_astc`) and reports their features only where the context
+  has them. A WebGPU-only call reaching it is a validation error, not a crash.
+- **Headless renderers pick their adapter by policy** (`crates/render/src/adapter.rs`, a pure
+  function over the adapters' infos, unit-tested without a GPU). Where `/dev/dxg` exists (WSL,
+  whose GPU is the Windows host's: a hang there freezes the host) only a CPU adapter may be opened
+  (lavapipe over Vulkan, llvmpipe over GL): the Vulkan loader and Mesa are pointed at them unless
+  the environment already chose, and any other adapter is refused, with the adapters seen, before a
+  device is requested; `INTEGRA_BACKEND=webgl` goes through the same choice. Tools are started
+  through `scripts/soft.sh`, which also drops the `LD_LIBRARY_PATH` that puts the host's GPU
+  libraries in reach (a process cannot clean that for itself). `INTEGRA_GPU=host` is the only way to
+  a hardware adapter there, for a developer's own machine and never a shared sandbox; the browser
+  WGSL check (`scripts/check-wgsl.mjs`) is skipped there for the same reason. Elsewhere the
+  strongest adapter wins: discrete, integrated, other, CPU, with `INTEGRA_ADAPTER` naming a
+  preferred one first; between equals a backend that reaches `High` goes before GL.
+- **Quality is a setting, capability is a tier.** What a renderer draws within its tier is its
+  `Settings`, given when it is built (`Renderer::new(gpu, settings)`, on a `Gpu` opened first so a
+  client can choose them from the adapter before anything compiles) and clamped to what the
+  adapter can do. Every optional feature switched off costs nothing: its pipelines are not built
+  (and a shader module only it uses is not compiled), its targets not allocated (the scene's
+  bindings name a texel-sized stand-in that nothing samples), its passes not encoded
+  (`Renderer::footprint` counts what is held, the shader bytes and bindings too, and a test checks
+  the all-off renderer against it).
+  Pipelines are built per `Want` (multisampling, the world's passes, each feature) through a cache
+  keyed by what tells pipelines apart, so a change compiles only the pipelines it changes,
+  reuses every shader module, and drops what is no longer used; until a build is installed a
+  feature switched on is simply not drawn. Occlusion culling and the irradiance probes have
+  settings of their own, apart from ambient occlusion: culling draws the prepass for itself when
+  nothing else does.
+- **The Flat path** (`Settings::flat`, the weakest devices' quality, not a tier) compiles every
+  scene module as its `FLAT` variant (a constant in the module's prelude, `tier.rs`, so what it
+  leaves out is not in the program): the scene graded and tone-mapped as it is drawn
+  (`encode_hdr`, the same AgX and look as the composite's, `tone.wgsl` and `look.wgsl`) into an
+  8-bit sRGB target, the output itself where the output is sRGB or has an sRGB view (a WebGPU
+  canvas is configured with one; unverified on a real swap chain), with no composite unless a screen
+  effect is on or the scene is drawn at another size; the sun, the sky's diffuse light, baked
+  occlusion and the few local lights; each dressing reduced to its identifying construction at
+  its cheapest (`dress_flat` in dress.wgsl: the stones, boards, tiles and courses laid out as the
+  full dressing lays them, each piece its own tone, the joints drawn; no fine octaves, wear or
+  relief); no weathering; and none of what needs a float target. Block-compressed model textures
+  (BC7, ASTC) are used at every tier, wherever the adapter decodes them.
+- **Feedback is the same on every tier.** What a game lays over the picture to make things felt
+  (speed, time slowed, blows landing and being struck from one side, a model's hit flash, the
+  camera's roll) is drawn by the scene and composite passes both tiers share, from uniform blocks
+  alone; a frame that asks for none of the screen effects takes the smaller composite. So is a
+  model fading in (`ModelInstance::dissolve`): its share left out pixel by pixel through the
+  ordered dither static meshes dissolve through, in every pass it is drawn in (its shadow, depth
+  and hair too).
+- **Losing the GPU.** WebGL2 reports it as a lost context (the page waits for the browser to give
+  it back), WebGPU as a lost device (`RenderError::DeviceLost`: the shell builds a new renderer on
+  the same canvas at once). Either way the new renderer takes over from the lost one
+  (`Renderer::take_over`, `keep.rs`): it keeps what it was given (models uploaded whole, meshes and
+  buildings as they went to the GPU, placement and box sets, blades, decals, probes, weatherings,
+  the VFX library's books) and makes each again on the new device under the same id, impostors
+  baked again a few a frame. Texture data decoded from files the caller can have again is not
+  kept (`upload_prepared` models, surface maps and the textured meshes sampling them, VFX layers),
+  nor a mesh its caller makes again from what it keeps and says so (`Renderer::release_source`):
+  those ids are lost, and their caller uploads them again when `Renderer::restores` changes.

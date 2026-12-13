@@ -1,0 +1,609 @@
+//! Props scattered over the land: trees, rocks, bushes, whatever a recipe's layers name.
+//!
+//! Each layer lays a grid of candidate cells `spacing` wide over the map; each cell offers one
+//! jittered spot, kept with probability `density · cell area · clumping` if its zone, slope and
+//! distance to water allow, and if it keeps its distance from what was already placed (this
+//! layer by `spacing`, earlier layers by both radii plus `clearance`). Every cell draws from its
+//! own seeded stream, so reserving a clearing or retuning one layer leaves everything else where
+//! it was.
+//!
+//! A layer may also ask to be grown where nature would put it rather than wherever its zones
+//! allow, each option multiplying the cell's chance (read from [`Habitat`], built once per land
+//! for what the layers ask):
+//!
+//! - **`fall`**: rocks come from somewhere: where blocks shed off steep ground above came to rest
+//!   (talus under cliffs, the most at the foot, fewer out to the runout) and along stream beds,
+//!   `stray` of the density anywhere else; `sort` grows the blocks that ran farthest the largest.
+//! - **`niche`**: bands of moisture, slope, height in the land's range, height above the floor,
+//!   distance to the shore and water drained (pines up the dry ridges, maples in the moist
+//!   hollows, reeds only in the wet, palms only near water, acacias along the washes).
+//! - **`groves`**: stands round parents on a jittered grid, glades between them and `open` of
+//!   the density for lone trees; layers of one `group` share their stands.
+//! - **`edge`**: thicker along the edges of earlier tall layers, kept from under their crowns.
+//! - **`settled`**: metres kept off whatever a settlement built (the grid `scatter_avoiding` is
+//!   given): no wild rocks in the yards.
+//!
+//! A layer that asks for none of them is placed exactly as before they existed.
+
+use integra_kernel::Random;
+use integra_math::ease::smoothstep;
+use serde::{Deserialize, Serialize};
+
+use crate::Land;
+use crate::ecology::{band, bilinear};
+use crate::grid::{Frame, Grid};
+use crate::habitat::Habitat;
+use crate::noise::Fractal;
+use crate::num::{clamp01, derive, hash2, lerp, max, min, salt, within};
+use crate::recipe::{Groves, Niche, Recipe};
+
+/// What a layer's instances are, for whoever uses them (rules collide, renderers draw).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PropLayer {
+    pub name: String,
+    pub model: Option<String>,
+    /// Footprint radius at scale 1, metres.
+    pub radius: f32,
+    /// Height at scale 1, metres.
+    pub height: f32,
+    pub solid: bool,
+    /// Crown radius at scale 1, metres (drawing: the ground beneath is shaded); 0 for none.
+    pub canopy: f32,
+}
+
+/// One placed prop.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prop {
+    /// Index into [`Props::layers`].
+    pub layer: u16,
+    /// Base position, world metres (`y` is the ground minus the layer's sink).
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub scale: f32,
+    /// Rotation about +Y, radians, 0..2π (drawing only).
+    pub yaw: f32,
+}
+
+/// A circle no prop may overlap: a site a game reserves.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Clearing {
+    pub x: f32,
+    pub z: f32,
+    pub radius: f32,
+}
+
+/// Every placed prop, and a spatial index to find them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Props {
+    pub layers: Vec<PropLayer>,
+    pub items: Vec<Prop>,
+    index: Buckets,
+    /// The largest footprint of any prop, metres (how far `near` must look).
+    largest: f32,
+}
+
+impl Props {
+    pub fn empty(land: &Land) -> Props {
+        Props { layers: Vec::new(), items: Vec::new(), index: Buckets::new(land), largest: 0.0 }
+    }
+
+    /// Footprint radius of a prop, metres.
+    pub fn radius(&self, prop: &Prop) -> f32 {
+        self.layers[prop.layer as usize].radius * prop.scale
+    }
+
+    /// Height of a prop, metres.
+    pub fn height(&self, prop: &Prop) -> f32 {
+        self.layers[prop.layer as usize].height * prop.scale
+    }
+
+    /// Props whose footprint comes within `distance` of `(x, z)`, in placement order.
+    pub fn near(&self, x: f32, z: f32, distance: f32) -> impl Iterator<Item = &Prop> {
+        let reach = distance + self.largest;
+        let mut found: Vec<u32> = Vec::new();
+        self.index.visit(x, z, reach, |i| found.push(i));
+        found.sort_unstable();
+        found.into_iter().map(|i| &self.items[i as usize]).filter(move |p| {
+            let (dx, dz) = (p.x - x, p.z - z);
+            let r = self.radius(p) + distance;
+            dx * dx + dz * dz < r * r
+        })
+    }
+
+    /// Every prop whose footprint may come within `distance` of the segment from `a` to `b` (each
+    /// `[x, z]`), with its index in [`Props::items`]: each once, in no particular order, until `f`
+    /// says it has found what it looks for (returns true; so does this). Only the buckets the
+    /// segment passes near are visited, so a long line costs what its length does, not its box.
+    /// The caller makes the exact test.
+    pub fn along(&self, a: [f32; 2], b: [f32; 2], distance: f32, mut f: impl FnMut(usize, &Prop) -> bool) -> bool {
+        let reach = distance.max(0.0) + self.largest;
+        let (c0, r0) = self.index.cell(a[0].min(b[0]) - reach, a[1].min(b[1]) - reach);
+        let (c1, r1) = self.index.cell(a[0].max(b[0]) + reach, a[1].max(b[1]) + reach);
+        let size = self.index.size;
+        // A bucket counts when its middle lies within its half diagonal and `reach` of the segment.
+        let near = reach + size * std::f32::consts::FRAC_1_SQRT_2;
+        let (dx, dz) = (b[0] - a[0], b[1] - a[1]);
+        let length2 = dx * dx + dz * dz;
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                let mx = self.index.origin[0] + (c as f32 + 0.5) * size;
+                let mz = self.index.origin[1] + (r as f32 + 0.5) * size;
+                let t =
+                    if length2 > 0.0 { (((mx - a[0]) * dx + (mz - a[1]) * dz) / length2).clamp(0.0, 1.0) } else { 0.0 };
+                let (ex, ez) = (a[0] + dx * t - mx, a[1] + dz * t - mz);
+                if ex * ex + ez * ez > near * near {
+                    continue;
+                }
+                for &item in &self.index.cells[r * self.index.cols + c] {
+                    if f(item as usize, &self.items[item as usize]) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Solid props near `(x, z)` (see [`Props::near`]).
+    pub fn solid_near(&self, x: f32, z: f32, distance: f32) -> impl Iterator<Item = &Prop> {
+        self.near(x, z, distance).filter(|p| self.layers[p.layer as usize].solid)
+    }
+
+    /// [`Props::near`], with each prop's index in [`Props::items`]: for whoever keeps state about
+    /// particular props (a game that lets players fell trees).
+    pub fn near_indexed(&self, x: f32, z: f32, distance: f32) -> impl Iterator<Item = (usize, &Prop)> {
+        let reach = distance + self.largest;
+        let mut found: Vec<u32> = Vec::new();
+        self.index.visit(x, z, reach, |i| found.push(i));
+        found.sort_unstable();
+        found.into_iter().map(|i| (i as usize, &self.items[i as usize])).filter(move |(_, p)| {
+            let (dx, dz) = (p.x - x, p.z - z);
+            let r = self.radius(p) + distance;
+            dx * dx + dz * dz < r * r
+        })
+    }
+
+    /// How many props of each layer, in layer order.
+    pub fn counts(&self) -> Vec<usize> {
+        let mut counts = vec![0; self.layers.len()];
+        for p in &self.items {
+            counts[p.layer as usize] += 1;
+        }
+        counts
+    }
+
+    /// Place props of the scatter layer named `layer` by hand, after the scatter (a thicket a game
+    /// plants where its level says): each spot `[x, y, z, scale, turn]` is a prop at `(x, z)` standing
+    /// on ground at height `y` (bedded in as a scattered one is), `scale` times the layer's size and
+    /// turned `turn` of a full turn (0..1). Nothing is kept clear and nothing crowds them. How many
+    /// were placed: none for a layer `recipe` does not scatter.
+    pub fn plant(&mut self, recipe: &Recipe, layer: &str, spots: impl IntoIterator<Item = [f32; 5]>) -> usize {
+        let Some(index) = self.layers.iter().position(|l| l.name == layer) else { return 0 };
+        let Some(spec) = recipe.scatter.iter().find(|l| l.name == layer) else { return 0 };
+        let before = self.items.len();
+        for [x, ground, z, scale, turn] in spots {
+            let y = ground - spec.sink * scale;
+            self.push(Prop { layer: index as u16, x, y, z, scale, yaw: clamp01(turn) * std::f32::consts::TAU });
+        }
+        self.items.len() - before
+    }
+
+    fn push(&mut self, prop: Prop) {
+        self.largest = max(self.largest, self.radius(&prop));
+        self.index.insert(self.items.len() as u32, prop.x, prop.z);
+        self.items.push(prop);
+    }
+}
+
+/// Scatter every layer of `recipe` over `land`, keeping `keep_clear` free, and every sample
+/// `blocked` marks (a grid on the land's frame: roads, buildings), if given, out of every
+/// prop's footprint (and a layer's `settled` metres beyond it).
+pub fn scatter(land: &Land, recipe: &Recipe, seed: u64, keep_clear: &[Clearing], blocked: Option<&Grid<bool>>) -> Props {
+    let habitat = Habitat::new(land, recipe, blocked);
+    let mut props = Props::empty(land);
+    props.layers = recipe
+        .scatter
+        .iter()
+        .map(|l| PropLayer {
+            name: l.name.clone(),
+            model: l.model.clone(),
+            radius: l.radius,
+            height: l.height,
+            solid: l.solid,
+            canopy: l.canopy,
+        })
+        .collect();
+    let frame = land.ground.frame;
+    let [x0, z0, x1, z1] = frame.bounds();
+    let zone_blocks = ZoneBlocks::new(land);
+
+    for (layer_index, layer) in recipe.scatter.iter().enumerate() {
+        let layer_seed = derive(seed, salt(&layer.name));
+        let density: Vec<f32> =
+            recipe.zones.rules.iter().map(|z| layer.density.get(&z.name).copied().unwrap_or(0.0)).collect();
+        if density.iter().all(|&d| d <= 0.0) {
+            continue;
+        }
+        let clump = layer.clumping.as_ref().map(|c| (Fractal::fbm(derive(layer_seed, salt("clumping")) as u32, 3), c));
+        let stands = layer.groves.as_ref().map(|g| Stands::new(g, seed, &layer.name, [x0, z0, x1, z1]));
+        let trunks = layer.edge.as_ref().map(|e| Trunks::new(&props, land, e.tall));
+        // The most the multipliers after the zone's density may raise it by (the others only
+        // lower it): a cell whose roll misses this bound is passed over without asking them.
+        let most = layer.clumping.as_ref().map_or(1.0, |c| 1.0 + c.amount)
+            * layer.edge.as_ref().map_or(1.0, |e| 1.0 + (e.boost - 1.0));
+        let cell = layer.spacing;
+        let cols = ((x1 - x0) / cell).ceil() as usize;
+        let rows = ((z1 - z0) / cell).ceil() as usize;
+        let first = props.items.len();
+        // The blocks each column and row of cells may find their nearest samples in, and which
+        // blocks hold any zone the layer grows in: a cell with none is passed over unasked.
+        let allowed = density.iter().enumerate().filter(|&(_, &d)| d > 0.0).fold(0u64, |m, (z, _)| m | zone_bit(z));
+        let open: Vec<bool> = zone_blocks.masks.iter().map(|&m| m & allowed != 0).collect();
+        let span = |a: usize, b: usize| (a / ZONE_BLOCK, b / ZONE_BLOCK);
+        let col_blocks: Vec<(usize, usize)> = (0..cols)
+            .map(|c| span(frame.nearest(x0 + c as f32 * cell, z0).0, frame.nearest(x0 + (c as f32 + 1.0) * cell, z0).0))
+            .collect();
+        let row_blocks: Vec<(usize, usize)> = (0..rows)
+            .map(|r| span(frame.nearest(x0, z0 + r as f32 * cell).1, frame.nearest(x0, z0 + (r as f32 + 1.0) * cell).1))
+            .collect();
+
+        for (row, &(b0, b1)) in row_blocks.iter().enumerate() {
+            for (col, &(a0, a1)) in col_blocks.iter().enumerate() {
+                if !(b0..=b1).any(|b| (a0..=a1).any(|a| open[b * zone_blocks.cols + a])) {
+                    continue;
+                }
+                let mut rng = Random::seeded(derive(layer_seed, (row * cols + col) as u64));
+                let (jx, jz, roll, scale, yaw) =
+                    (rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32(), rng.next_f32());
+                let x = x0 + (col as f32 + jx) * cell;
+                let z = z0 + (row as f32 + jz) * cell;
+                if x > x1 || z > z1 {
+                    continue;
+                }
+                let (i, j) = frame.nearest(x, z);
+                let index = land.zones.index(i, j);
+                let mut p = density[land.zones.data[index] as usize] * cell * cell * land.ramp_weight(layer.ramp, index);
+                if p <= 0.0
+                    || land.slope.data[index] > layer.max_slope
+                    || layer.shore.is_some_and(|r| !within(land.hydrology.shore.data[index], r))
+                    || habitat.settled(index) < layer.settled
+                    || roll >= p * most
+                {
+                    continue;
+                }
+                // Each multiplier below is at most 1 but clumping's and the edge's (bounded by
+                // `most`): asked from the cheapest, each may end the cell's chance.
+                if let Some(niche) = &layer.niche {
+                    p *= suit(niche, land, &habitat, index, x, z);
+                    if roll >= p * most {
+                        continue;
+                    }
+                }
+                // How far the rock resting here ran past the foot, as a share (sorting by size).
+                let mut ran = None;
+                if let Some(f) = &layer.fall {
+                    let (face, travel) = habitat.fallen(f, x, z);
+                    let fell = smoothstep(0.0, f.full, face);
+                    let bed = f.beds.map_or(0.0, |b| smoothstep(b[0], b[1], habitat.drained(x, z)));
+                    p *= max(max(fell, bed), f.stray);
+                    if roll >= p * most {
+                        continue;
+                    }
+                    if fell >= bed && fell > f.stray {
+                        ran = Some(smoothstep(0.0, 1.5 * f.runout, travel));
+                    }
+                }
+                if let Some((stands, g)) = stands.as_ref().zip(layer.groves.as_ref()) {
+                    p *= min(g.open + (1.0 - g.open) * stands.at(x, z), 1.0);
+                    if roll >= p * most {
+                        continue;
+                    }
+                }
+                if let Some((noise, c)) = &clump {
+                    let n = clamp01(0.5 + 0.7 * noise.sample(x / c.scale, z / c.scale));
+                    p *= lerp(1.0, 2.0 * smoothstep(0.3, 0.7, n), c.amount);
+                }
+                if let (Some(e), Some(trunks)) = (&layer.edge, &trunks) {
+                    let near = trunks.at(x, z);
+                    p *= if near < e.trees[0] { 0.0 } else { 1.0 + (e.boost - 1.0) * band(e.trees, near) };
+                }
+                if roll >= p {
+                    continue;
+                }
+                let scale = match (ran, &layer.fall) {
+                    (Some(t), Some(f)) => lerp(scale, t, f.sort),
+                    _ => scale,
+                };
+                let scale = lerp(layer.scale[0], layer.scale[1], scale);
+                let radius = layer.radius * scale;
+                let blocked_by_clearing = keep_clear.iter().any(|c| {
+                    let (dx, dz) = (c.x - x, c.z - z);
+                    let r = c.radius + radius;
+                    dx * dx + dz * dz < r * r
+                });
+                if blocked_by_clearing
+                    || blocked.is_some_and(|b| touches(b, frame, x, z, radius))
+                    || (layer.settled > 0.0 && habitat.settled(index) < layer.settled + radius)
+                {
+                    continue;
+                }
+                // Every prop it must keep its distance from lies within this of it (each test below
+                // is exact; which comes first does not matter).
+                let reach = radius + max(layer.clearance, layer.spacing) + props.largest;
+                let crowded = props.index.any(x, z, reach, |item| {
+                    let q = &props.items[item as usize];
+                    let (dx, dz) = (q.x - x, q.z - z);
+                    let d2 = dx * dx + dz * dz;
+                    if q.layer as usize == layer_index {
+                        d2 < layer.spacing * layer.spacing
+                    } else {
+                        let r = radius + props.radius(q) + layer.clearance;
+                        d2 < r * r
+                    }
+                });
+                if crowded {
+                    continue;
+                }
+                let y = land.ground.height_at(x, z) - layer.sink * scale;
+                props.push(Prop { layer: layer_index as u16, x, y, z, scale, yaw: yaw * std::f32::consts::TAU });
+            }
+        }
+        debug_assert!(props.items[first..].iter().all(|p| p.layer as usize == layer_index));
+    }
+    props
+}
+
+/// How well a point (sample `index` of the land's grid) suits a niche, 0..1: the product of every
+/// band it asks for.
+fn suit(niche: &Niche, land: &Land, habitat: &Habitat, index: usize, x: f32, z: f32) -> f32 {
+    let mut s = 1.0;
+    let mut ask = |b: Option<crate::recipe::Band>, value: &dyn Fn() -> f32| {
+        if let Some(b) = b
+            && s > 0.0
+        {
+            s *= band(b, value());
+        }
+    };
+    ask(niche.moisture, &|| land.moisture.data[index]);
+    ask(niche.slope, &|| land.slope.data[index]);
+    ask(niche.shore, &|| land.hydrology.shore.data[index]);
+    ask(niche.height, &|| habitat.height_share(land.ground.heights.data[index]));
+    ask(niche.above, &|| habitat.above(x, z));
+    ask(niche.drained, &|| habitat.drained(x, z));
+    s
+}
+
+/// Lobes a stand is made of, round its parent.
+const LOBES: usize = 3;
+
+/// The stands of a [`Groves`] layer: parents on a jittered grid anchored on the world's origin (so
+/// a stand stays where it is whatever size the map), each cell's drawn from its own stream.
+struct Stands {
+    spacing: f32,
+    /// How many cells round a point's own may hold a stand reaching it.
+    reach: i32,
+    /// The first cell held, and how many across.
+    first: [i32; 2],
+    cols: i32,
+    rows: i32,
+    /// Each held cell's lobes (`[x, z, radius]`), if it has a stand.
+    cells: Vec<Option<[[f32; 3]; LOBES]>>,
+}
+
+impl Stands {
+    /// The stands of `g` (for layer `layer`) reaching anywhere within `bounds`.
+    fn new(g: &Groves, seed: u64, layer: &str, [x0, z0, x1, z1]: [f32; 4]) -> Stands {
+        let group = g.group.as_deref().unwrap_or(layer);
+        let seed = derive(seed, salt(&format!("groves {group}")));
+        let reach = (1.4 * g.radius[1] / g.spacing).ceil() as i32;
+        let cell = |v: f32| (v / g.spacing).floor() as i32;
+        let first = [cell(x0) - reach, cell(z0) - reach];
+        let (cols, rows) = (cell(x1) + reach + 1 - first[0], cell(z1) + reach + 1 - first[1]);
+        let mut cells = Vec::with_capacity((cols * rows) as usize);
+        for cz in first[1]..first[1] + rows {
+            for cx in first[0]..first[0] + cols {
+                let mut rng = Random::seeded(derive(seed, hash2(seed as u32, cx, cz) as u64));
+                if rng.next_f32() >= g.chance {
+                    cells.push(None);
+                    continue;
+                }
+                let x = (cx as f32 + rng.next_f32()) * g.spacing;
+                let z = (cz as f32 + rng.next_f32()) * g.spacing;
+                let r = lerp(g.radius[0], g.radius[1], rng.next_f32());
+                let mut lobes = [[x, z, r]; LOBES];
+                for lobe in &mut lobes[1..] {
+                    let (u, v, w) = (rng.next_f32(), rng.next_f32(), rng.next_f32());
+                    *lobe = [x + (u - 0.5) * 1.2 * r, z + (v - 0.5) * 1.2 * r, r * lerp(0.45, 0.8, w)];
+                }
+                cells.push(Some(lobes));
+            }
+        }
+        Stands { spacing: g.spacing, reach, first, cols, rows, cells }
+    }
+
+    /// How deep in a stand a point is, 0 (outside every one) to 1 (near a parent): offspring thin
+    /// out from half a lobe's radius to none at its edge.
+    fn at(&self, x: f32, z: f32) -> f32 {
+        let cx = (x / self.spacing).floor() as i32 - self.first[0];
+        let cz = (z / self.spacing).floor() as i32 - self.first[1];
+        let mut most = 0.0f32;
+        for b in (cz - self.reach).max(0)..=(cz + self.reach).min(self.rows - 1) {
+            for a in (cx - self.reach).max(0)..=(cx + self.reach).min(self.cols - 1) {
+                let Some(lobes) = &self.cells[(b * self.cols + a) as usize] else { continue };
+                for &[lx, lz, r] in lobes {
+                    let d2 = (x - lx) * (x - lx) + (z - lz) * (z - lz);
+                    if d2 < r * r {
+                        most = max(most, 1.0 - smoothstep(0.5 * r, r, d2.sqrt()));
+                    }
+                }
+            }
+        }
+        most
+    }
+}
+
+/// Side of [`ZoneBlocks`]' blocks, samples.
+const ZONE_BLOCK: usize = 8;
+
+/// Zone `z`'s bit in a mask of zones (bit 63 for zone 63 and every one after it).
+fn zone_bit(z: usize) -> u64 {
+    1 << z.min(63)
+}
+
+/// Which zones lie in each block of [`ZONE_BLOCK`] × [`ZONE_BLOCK`] samples of the land, a mask
+/// each ([`zone_bit`]): so a layer passes over the cells where none of its zones can be without
+/// drawing their numbers (every cell's stream is its own, so the rest stand as they would).
+struct ZoneBlocks {
+    cols: usize,
+    masks: Vec<u64>,
+}
+
+impl ZoneBlocks {
+    fn new(land: &Land) -> ZoneBlocks {
+        let (nx, nz) = (land.zones.nx, land.zones.nz);
+        let (cols, rows) = (nx.div_ceil(ZONE_BLOCK), nz.div_ceil(ZONE_BLOCK));
+        let mut masks = vec![0u64; cols * rows];
+        for j in 0..nz {
+            let row = (j / ZONE_BLOCK) * cols;
+            for (i, &z) in land.zones.data[j * nx..(j + 1) * nx].iter().enumerate() {
+                masks[row + i / ZONE_BLOCK] |= zone_bit(z as usize);
+            }
+        }
+        ZoneBlocks { cols, masks }
+    }
+}
+
+/// Side of [`Trunks`]' cells, metres.
+const TRUNK_CELL: f32 = 4.0;
+
+/// The distance to the nearest trunk of the props placed so far at least `tall` high, on a grid
+/// of [`TRUNK_CELL`] metres: exact at the samples round each trunk, carried on from there by a
+/// two-pass chamfer (at most about 8% over).
+struct Trunks {
+    frame: Frame,
+    distance: Grid<f32>,
+}
+
+impl Trunks {
+    fn new(props: &Props, land: &Land, tall: f32) -> Trunks {
+        let frame = Frame::centred(land.recipe.size, TRUNK_CELL);
+        let (nx, nz, c) = (frame.nx, frame.nz, frame.cell);
+        let mut d = vec![f32::MAX; nx * nz];
+        for p in props.items.iter().filter(|p| props.height(p) >= tall) {
+            let (i, j) = frame.nearest(p.x, p.z);
+            for b in j.saturating_sub(1)..(j + 2).min(nz) {
+                for a in i.saturating_sub(1)..(i + 2).min(nx) {
+                    let [x, z] = frame.position(a, b);
+                    let e = ((x - p.x) * (x - p.x) + (z - p.z) * (z - p.z)).sqrt();
+                    d[b * nx + a] = min(d[b * nx + a], e);
+                }
+            }
+        }
+        let diagonal = c * std::f32::consts::SQRT_2;
+        for j in 0..nz {
+            for i in 0..nx {
+                let k = j * nx + i;
+                let mut v = d[k];
+                if i > 0 {
+                    v = min(v, d[k - 1] + c);
+                }
+                if j > 0 {
+                    v = min(v, d[k - nx] + c);
+                    if i > 0 {
+                        v = min(v, d[k - nx - 1] + diagonal);
+                    }
+                    if i + 1 < nx {
+                        v = min(v, d[k - nx + 1] + diagonal);
+                    }
+                }
+                d[k] = v;
+            }
+        }
+        for j in (0..nz).rev() {
+            for i in (0..nx).rev() {
+                let k = j * nx + i;
+                let mut v = d[k];
+                if i + 1 < nx {
+                    v = min(v, d[k + 1] + c);
+                }
+                if j + 1 < nz {
+                    v = min(v, d[k + nx] + c);
+                    if i + 1 < nx {
+                        v = min(v, d[k + nx + 1] + diagonal);
+                    }
+                    if i > 0 {
+                        v = min(v, d[k + nx - 1] + diagonal);
+                    }
+                }
+                d[k] = v;
+            }
+        }
+        Trunks { frame, distance: Grid { nx, nz, data: d } }
+    }
+
+    /// Distance from a point to the nearest trunk, metres.
+    fn at(&self, x: f32, z: f32) -> f32 {
+        bilinear(&self.frame, &self.distance, x, z)
+    }
+}
+
+/// Whether any sample within `radius` (and half a cell) of `(x, z)` is marked in `grid`.
+fn touches(grid: &Grid<bool>, frame: crate::grid::Frame, x: f32, z: f32, radius: f32) -> bool {
+    let reach = radius + frame.cell * 0.5;
+    let (i0, j0) = frame.nearest(x - reach, z - reach);
+    let (i1, j1) = frame.nearest(x + reach, z + reach);
+    (j0..=j1).any(|j| (i0..=i1).any(|i| grid.get(i, j)))
+}
+
+/// A uniform grid of buckets over the map, holding prop indices.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Buckets {
+    origin: [f32; 2],
+    size: f32,
+    cols: usize,
+    rows: usize,
+    cells: Vec<Vec<u32>>,
+}
+
+impl Buckets {
+    const SIZE: f32 = 8.0;
+
+    fn new(land: &Land) -> Self {
+        let [x0, z0, x1, z1] = land.ground.frame.bounds();
+        let cols = ((x1 - x0) / Self::SIZE).ceil() as usize + 1;
+        let rows = ((z1 - z0) / Self::SIZE).ceil() as usize + 1;
+        Buckets { origin: [x0, z0], size: Self::SIZE, cols, rows, cells: vec![Vec::new(); cols * rows] }
+    }
+
+    fn cell(&self, x: f32, z: f32) -> (usize, usize) {
+        let c = ((x - self.origin[0]) / self.size).floor();
+        let r = ((z - self.origin[1]) / self.size).floor();
+        (c.clamp(0.0, (self.cols - 1) as f32) as usize, r.clamp(0.0, (self.rows - 1) as f32) as usize)
+    }
+
+    fn insert(&mut self, item: u32, x: f32, z: f32) {
+        let (c, r) = self.cell(x, z);
+        self.cells[r * self.cols + c].push(item);
+    }
+
+    /// Whether `f` holds for any item in the buckets within `reach` of `(x, z)` (it stops at the
+    /// first).
+    fn any(&self, x: f32, z: f32, reach: f32, mut f: impl FnMut(u32) -> bool) -> bool {
+        let (c0, r0) = self.cell(x - reach, z - reach);
+        let (c1, r1) = self.cell(x + reach, z + reach);
+        (r0..=r1).any(|r| (c0..=c1).any(|c| self.cells[r * self.cols + c].iter().any(|&item| f(item))))
+    }
+
+    fn visit(&self, x: f32, z: f32, reach: f32, mut f: impl FnMut(u32)) {
+        let (c0, r0) = self.cell(x - reach, z - reach);
+        let (c1, r1) = self.cell(x + reach, z + reach);
+        for r in r0..=r1 {
+            for c in c0..=c1 {
+                for &item in &self.cells[r * self.cols + c] {
+                    f(item);
+                }
+            }
+        }
+    }
+}

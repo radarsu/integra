@@ -1,0 +1,866 @@
+//! Tests of a loaded document: sliced and inked pictures, nodes sized and placed by values, hits,
+//! entrances and leaves, and the atlas.
+
+use super::*;
+use crate::raster;
+use crate::quads::{FULL, bounds, grown, grown_about, rect_quad};
+
+/// A 12-unit picture in nine parts of 4: red corners, green edges, and a middle of a white and
+/// a blue column 2 units wide each, so a repeat and a stretch tell apart.
+const PICTURE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12" shape-rendering="crispEdges">
+    <rect width="12" height="12" fill="#ff0000"/>
+    <rect x="4" y="0" width="4" height="12" fill="#00ff00"/><rect x="0" y="4" width="12" height="4" fill="#00ff00"/>
+    <rect x="4" y="4" width="2" height="4" fill="#ffffff"/><rect x="6" y="4" width="2" height="4" fill="#0000ff"/>
+</svg>"##;
+
+/// The picture sliced over a node at (10, 10), `w` × `h`, on a screen as tall as the
+/// document's reference (one texel a pixel).
+fn sliced(w: u32, h: u32) -> (Ui, impl Fn(usize, usize) -> [u8; 3]) {
+    let doc = format!(
+        r#"{{"reference_height": 100, "root": {{"style": {{"width": 100, "height": 100}}, "children": [
+            {{"id": "paper", "kind": "icon", "src": "p.svg", "slice": [4, 4, 4, 4],
+              "style": {{"position": "absolute", "left": 10, "top": 10, "width": {w}, "height": {h}}}}}]}}}}"#
+    );
+    let files = move |path: &str| match path {
+        "doc.json" => Some(doc.clone().into_bytes()),
+        "p.svg" => Some(PICTURE.as_bytes().to_vec()),
+        _ => None,
+    };
+    let mut ui = Ui::load("doc.json", &files).unwrap();
+    let pixels = raster::draw(&ui.frame(100.0, 100.0, &Values::new(), 0.0), 100, 100, [0.0; 3]);
+    (ui, move |x: usize, y: usize| {
+        let i = (y * 100 + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    })
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const GREEN: [u8; 3] = [0, 255, 0];
+const WHITE: [u8; 3] = [255, 255, 255];
+const BLUE: [u8; 3] = [0, 0, 255];
+
+#[test]
+fn text_out_of_layout_is_shaped_when_its_panel_enters_or_leaves() {
+    let doc = br#"{
+        "reference_height": 200,
+        "fonts": [{"name": "test", "src": "test.ttf"}],
+        "root": {"style": {"align_items": "start"}, "children": [
+            {"id": "panel", "present": "$shown", "leave": {"time": 0.2}, "children": [
+                {"id": "text", "kind": "text", "text": "{words}{suffix}", "size": 20}
+            ]}
+        ]}
+    }"#;
+    let files = |path: &str| match path {
+        "test.json" => Some(doc.to_vec()),
+        "test.ttf" => {
+            Some(include_bytes!("fixtures/SasameSerif-Medium.ttf").to_vec())
+        }
+        _ => None,
+    };
+    let mut ui = Ui::load("test.json", &files).unwrap();
+    let mut values = Values::new();
+    values.set("shown", false);
+    values.set("words", "I\u{10ffff}");
+    assert!(ui.frame(300.0, 200.0, &values, 0.0).quads.is_empty());
+    assert!(ui.layout.as_ref().unwrap().texts[0].shaped.is_none());
+    assert!(ui.report().warnings.iter().any(|warning| warning.contains("no glyph")));
+    assert!(ui.report().warnings.iter().any(|warning| warning.contains("no value for `{suffix}`")));
+
+    values.set("words", "I");
+    values.set("suffix", "");
+    values.set("shown", true);
+    assert!(!ui.frame(300.0, 200.0, &values, 0.0).quads.is_empty());
+    let narrow = landed(&ui, "text").0[2];
+    assert!(narrow > 0.0);
+    assert!(ui.report().warnings.is_empty());
+
+    values.set("shown", false);
+    values.set("words", "Leaving");
+    assert!(!ui.frame(300.0, 200.0, &values, 0.05).quads.is_empty());
+    assert!(landed(&ui, "text").0[2] > narrow);
+    values.set("words", "The village notice board");
+    assert!(ui.frame(300.0, 200.0, &values, 0.25).quads.is_empty());
+    assert!(ui.layout.as_ref().unwrap().texts[0].shaped.is_none());
+
+    values.set("shown", true);
+    assert!(!ui.frame(300.0, 200.0, &values, 0.0).quads.is_empty());
+    assert!(landed(&ui, "text").0[2] > narrow);
+    assert!(ui.report().warnings.is_empty());
+}
+
+#[test]
+fn a_sliced_pictures_corners_land_as_they_are_and_its_middle_repeats() {
+    // 30 × 20: corners of 4, a middle 22 wide (five repeats and two texels) and 12 tall.
+    let (_, at) = sliced(30, 20);
+    for (x, y) in [(10, 10), (13, 13), (36, 10), (39, 29), (10, 29)] {
+        assert_eq!(at(x, y), RED, "a corner at ({x}, {y})");
+    }
+    assert_eq!([at(14, 10), at(35, 13), at(10, 20), at(37, 20), at(20, 28)], [GREEN; 5], "the edges");
+    let row: Vec<_> = (14..36).map(|x| at(x, 18)).collect();
+    let want: Vec<_> = (0..22).map(|i| if i % 4 < 2 { WHITE } else { BLUE }).collect();
+    assert_eq!(row, want, "the middle repeats at one texel a pixel, the last repeat cut short");
+    assert_eq!((14..26).map(|y| at(16, y)).collect::<Vec<_>>(), vec![BLUE; 12], "and down");
+    assert_eq!(at(9, 9), [0; 3], "nothing outside the node");
+}
+
+#[test]
+fn a_sliced_picture_costs_the_atlas_one_picture_whatever_its_nodes_size() {
+    let (small, _) = sliced(30, 20);
+    let (large, _) = sliced(80, 70);
+    for ui in [small, large] {
+        assert_eq!(
+            ui.images.keys().copied().collect::<Vec<_>>(),
+            vec![(12, 12, false)],
+            "drawn once, at its own size"
+        );
+    }
+}
+
+#[test]
+fn a_node_smaller_than_a_sliced_pictures_corners_squeezes_them() {
+    let (_, at) = sliced(6, 6);
+    for (x, y) in [(10, 10), (12, 12), (15, 15), (10, 15)] {
+        assert_eq!(at(x, y), RED, "only corners at ({x}, {y})");
+    }
+    assert_eq!(at(16, 16), [0; 3]);
+}
+
+#[test]
+fn a_node_sized_by_values_pushes_its_neighbours_and_follows_them_when_they_change() {
+    let doc = r#"{"reference_height": 100, "root": {"style": {"width": 100, "height": 100}, "children": [
+        {"style": {"position": "absolute", "right": 0, "bottom": 0, "flex_direction": "column", "align_items": "end"},
+         "children": [
+            {"id": "above", "style": {"width": 10, "height": 10}},
+            {"id": "map", "style": {"width": 20, "height": 20}, "extent": ["$w", "$h"]}
+         ]}]}}"#;
+    let files = move |path: &str| (path == "doc.json").then(|| doc.as_bytes().to_vec());
+    let mut ui = Ui::load("doc.json", &files).unwrap();
+    let rect = |ui: &Ui, id: &str| ui.report().nodes.iter().find(|n| n.id == id).expect("reported").rect;
+    let mut values = Values::new();
+    for (w, h) in [(30.0, 40.0), (50.0, 20.0)] {
+        values.set("w", w);
+        values.set("h", h);
+        ui.frame(100.0, 100.0, &values, 0.0);
+        assert_eq!(rect(&ui, "map"), [100.0 - w, 100.0 - h, w, h], "sized as the values say");
+        assert_eq!(rect(&ui, "above")[1], 100.0 - h - 10.0, "what is over it moves up or down with it");
+    }
+}
+
+#[test]
+fn a_hit_names_the_nodes_under_a_point_topmost_first_and_only_those_that_show() {
+    let doc = r#"{"reference_height": 100, "root": {"style": {"width": 100, "height": 100}, "children": [
+        {"id": "sheet", "style": {"position": "absolute", "left": 10, "top": 10, "width": 50, "height": 50},
+         "children": [{"id": "key", "style": {"width": 20, "height": 20}}]},
+        {"id": "over", "style": {"position": "absolute", "left": 20, "top": 20, "width": 10, "height": 10}},
+        {"id": "gone", "opacity": 0, "style": {"position": "absolute", "left": 0, "top": 0, "width": 100, "height": 100}}
+    ]}}"#;
+    let files = move |path: &str| (path == "doc.json").then(|| doc.as_bytes().to_vec());
+    let mut ui = Ui::load("doc.json", &files).unwrap();
+    ui.frame(100.0, 100.0, &Values::new(), 0.0);
+    let hit = |at: [f32; 2]| ui.report().hit(at, 0.1).map(|n| n.id.as_str()).collect::<Vec<_>>();
+    assert_eq!(hit([25.0, 25.0]), ["over", "key", "sheet"], "what was painted later is over");
+    assert_eq!(hit([50.0, 50.0]), ["sheet"]);
+    assert_eq!(hit([5.0, 5.0]), Vec::<&str>::new(), "a node that does not show is pointed at by nothing");
+}
+
+/// A seal: a red disc on its 10-unit square.
+const SEAL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle cx="5" cy="5" r="4" fill="#c00"/></svg>"##;
+
+/// A document of `children` on a 500 × 500 screen at one pixel a reference pixel, with
+/// `s.svg` the [`SEAL`] and `p.svg` the sliced [`PICTURE`].
+fn ui_of(children: &str) -> Ui {
+    let doc = format!(
+        r#"{{"reference_height": 500, "root": {{"style": {{"width": 500, "height": 500}}, "children": [{children}]}}}}"#
+    );
+    let files = move |path: &str| match path {
+        "doc.json" => Some(doc.clone().into_bytes()),
+        "s.svg" => Some(SEAL.as_bytes().to_vec()),
+        "p.svg" => Some(PICTURE.as_bytes().to_vec()),
+        _ => None,
+    };
+    Ui::load("doc.json", &files).unwrap()
+}
+
+#[test]
+fn an_icon_growing_in_is_rasterised_once_at_its_size_and_its_quad_grown() {
+    let mut ui = ui_of(
+        r#"{"id": "seal", "kind": "icon", "src": "s.svg", "visible": "$on",
+            "style": {"position": "absolute", "left": 100, "top": 100, "width": 96, "height": 96},
+            "enter": {"scale": 1.65, "time": 0.3, "curve": "back"}}"#,
+    );
+    let mut values = Values::new();
+    let (mut rasterized, mut widths) = (0, Vec::new());
+    // Stamped in twice, hidden between.
+    for on in [true, false, true] {
+        values.set("on", on);
+        for _ in 0..30 {
+            let paint = ui.frame(500.0, 500.0, &values, 1.0 / 60.0);
+            widths.extend(paint.quads.iter().map(|q| q.rect[2]));
+            rasterized += ui.report().atlas.rasterized;
+        }
+    }
+    assert_eq!(rasterized, 1, "drawn once");
+    assert_eq!(ui.images.keys().copied().collect::<Vec<_>>(), vec![(96, 96, false)], "at its size");
+    let largest = widths.iter().copied().fold(0.0, f32::max);
+    assert!(largest > 96.0 * 1.4, "grown in from 1.65 times its size: {largest}");
+    assert_eq!(widths.last(), Some(&96.0), "and settled at it");
+    assert!(widths.iter().any(|w| w.fract() != 0.0), "grown smoothly, not by whole pixels");
+}
+
+#[test]
+fn a_reset_that_changes_plays_the_entrances_under_it_again() {
+    // A slot that shows whoever `who` names, never hidden between two of them.
+    let mut ui = ui_of(
+        r#"{"reset": "$who", "style": {"position": "absolute", "left": 100, "top": 100, "width": 96, "height": 96},
+            "children": [{"kind": "icon", "src": "s.svg", "style": {"width": 96, "height": 96},
+                          "enter": {"scale": 1.65, "time": 0.3, "curve": "back"}}]}"#,
+    );
+    let mut values = Values::new();
+    // How wide it was drawn in each of the next 30 frames that drew it.
+    let widths = |ui: &mut Ui, values: &Values| -> Vec<f32> {
+        let mut widths = Vec::new();
+        for _ in 0..30 {
+            widths.extend(ui.frame(500.0, 500.0, values, 1.0 / 60.0).quads.iter().map(|q| q.rect[2]));
+        }
+        widths
+    };
+    values.set("who", 1.0);
+    let first = widths(&mut ui, &values);
+    assert!(first.iter().copied().fold(0.0, f32::max) > 96.0 * 1.4, "grown in as it first shows");
+    assert_eq!(first.last(), Some(&96.0));
+    assert_eq!(widths(&mut ui, &values), [96.0; 30], "the same one still: it stays as it settled");
+    values.set("who", 2.0);
+    let next = widths(&mut ui, &values);
+    assert!(next.len() < 30, "its entrance starts over: faded in from nothing");
+    assert!(next.iter().copied().fold(0.0, f32::max) > 96.0 * 1.4, "and grown in again: {next:?}");
+    assert_eq!(next.last(), Some(&96.0), "settled at its size");
+}
+
+#[test]
+fn an_entrance_that_does_not_fade_is_there_whole_from_its_first_frame() {
+    let seal = |enter: &str| {
+        let mut ui = ui_of(&format!(
+            r#"{{"kind": "icon", "src": "s.svg", "visible": "$on",
+                "style": {{"position": "absolute", "left": 100, "top": 100, "width": 96, "height": 96}},
+                "enter": {enter}}}"#
+        ));
+        let mut values = Values::new();
+        values.set("on", false);
+        assert!(ui.frame(500.0, 500.0, &values, 1.0 / 60.0).quads.is_empty(), "hidden");
+        // Shown: how wide and how opaque it is drawn in each frame from the first (nothing: not
+        // drawn).
+        values.set("on", true);
+        let drawn = |ui: &mut Ui| {
+            ui.frame(500.0, 500.0, &values, 1.0 / 60.0).quads.first().map(|q| (q.rect[2], q.color[3]))
+        };
+        (0..30).map(|_| drawn(&mut ui)).collect::<Vec<Option<(f32, f32)>>>()
+    };
+    let struck = seal(r#"{"scale": 1.5, "time": 0.12, "curve": "back", "fade": false}"#);
+    assert_eq!(struck[0], Some((96.0 * 1.5, 1.0)), "whole at once, from its scale");
+    assert!(struck.iter().all(|f| f.is_some_and(|(_, opacity)| opacity == 1.0)));
+    assert!(struck.iter().any(|f| f.is_some_and(|(w, _)| w < 96.0)), "past its size on the way (`back`)");
+    assert_eq!(struck[29], Some((96.0, 1.0)), "settled at its size");
+    let eased = seal(r#"{"scale": 1.5, "time": 0.12, "curve": "back"}"#);
+    assert_eq!(eased[0], None, "faded in from nothing, as entrances are");
+    assert!(eased[1].is_some_and(|(w, opacity)| w < 96.0 * 1.5 && opacity < 1.0));
+    assert_eq!(eased[29], Some((96.0, 1.0)));
+}
+
+#[test]
+fn rectangles_grown_about_a_point_grow_as_one_picture() {
+    // Two glyphs side by side in a text whose rectangle's middle is where they meet.
+    let about = [100.0, 50.0];
+    let (left, right) = ([80.0, 40.0, 20.0, 20.0], [100.0, 44.0, 20.0, 16.0]);
+    assert_eq!(grown_about(left, about, 1.5), [70.0, 35.0, 30.0, 30.0]);
+    assert_eq!(grown_about(right, about, 1.5), [100.0, 41.0, 30.0, 24.0], "still side by side, on the same line");
+    assert_eq!(grown_about(left, about, 1.0), left, "as it is for 1");
+    assert_eq!(grown_about(left, [90.0, 50.0], 1.5), grown(left, 1.5), "about its own middle: grown as a box is");
+    // What they cover, grown: what the two covered, grown about the same point.
+    let quad = |r: [f32; 4]| rect_quad(r, [1.0; 4], [1.0; 4], 0.0, None, 1.0, FULL);
+    let both = bounds(&[quad(grown_about(left, about, 1.5)), quad(grown_about(right, about, 1.5))]);
+    assert_eq!(both, grown_about([80.0, 40.0, 40.0, 20.0], about, 1.5));
+    assert_eq!(bounds(&[]), [0.0; 4]);
+}
+
+#[test]
+fn a_full_atlas_lets_go_of_what_was_drawn_least_lately_and_keeps_what_is_on_screen() {
+    // A small seal and a sliced paper always on screen, and a seal drawn at a new size every
+    // frame (from 200 pixels up): a dozen of those fill the atlas.
+    let children = r#"{"kind": "icon", "src": "s.svg", "style": {"position": "absolute", "left": 5, "top": 5, "width": 40, "height": 40}},
+        {"kind": "icon", "src": "p.svg", "slice": [4, 4, 4, 4], "style": {"position": "absolute", "left": 60, "top": 5, "width": 80, "height": 30}},
+        {"kind": "icon", "src": "s.svg", "extent": ["$s", "$s"], "style": {"position": "absolute", "left": 50, "top": 60}}"#;
+    let mut ui = ui_of(children);
+    let mut values = Values::new();
+    let (mut evicted, mut rasterized) = (0, Vec::new());
+    for frame in 0..80 {
+        values.set("s", 200.0 + frame as f64 * 3.0 % 240.0);
+        ui.frame(500.0, 500.0, &values, 1.0 / 60.0);
+        evicted += ui.report().atlas.evicted;
+        rasterized.push(ui.report().atlas.rasterized);
+        if frame % 20 == 19 {
+            // Drawn as a document that never filled its atlas draws it.
+            let mut fresh = ui_of(children);
+            let want = raster::draw(&fresh.frame(500.0, 500.0, &values, 1.0 / 60.0), 500, 500, [0.0; 3]);
+            let got = raster::draw(&Paint { quads: &ui.quads, atlas: &ui.atlas, sounds: &[] }, 500, 500, [0.0; 3]);
+            assert!(got == want, "frame {frame}: drawn as afresh");
+        }
+    }
+    assert!(evicted > 0, "the atlas filled and made room");
+    assert_eq!(rasterized[0], 3, "all three at first");
+    assert_eq!(rasterized[1..], [1; 79], "then only the seal at its new size: what stays on screen stays");
+}
+
+#[test]
+fn a_picture_handed_over_again_is_written_only_where_its_rows_changed() {
+    let mut ui = ui_of(r#"{"kind": "image", "image": "map", "style": {"width": 64, "height": 64}}"#);
+    let mut picture = vec![255u8; 64 * 32 * 4];
+    ui.set_image("map", 64, 32, &picture);
+    ui.frame(500.0, 500.0, &Values::new(), 0.0);
+    let (revision, slot) = (ui.atlas().revision(), ui.pictures["map"].slot.expect("in the atlas"));
+    ui.set_image("map", 64, 32, &picture);
+    assert_eq!(ui.atlas().revision(), revision, "the same picture: nothing written");
+    picture[(10 * 64 + 5) * 4] = 0;
+    picture[(12 * 64 + 60) * 4 + 3] = 7;
+    ui.set_image("map", 64, 32, &picture);
+    assert_eq!(ui.atlas().changed_since(revision), Some([slot.x, slot.y + 10, 64, 3]), "rows 10 to 12");
+    let at = ((slot.y + 12) * ui.atlas().width() + slot.x + 60) as usize * 4;
+    assert_eq!(&ui.atlas().pixels()[at..at + 4], &[7, 7, 7, 7], "premultiplied");
+}
+
+#[test]
+fn a_node_hidden_fades_out_where_it_was_shown_though_what_places_it_moved_on() {
+    let mut ui = ui_of(
+        r##"{"id": "mark", "fill": "#ffffff", "style": {"position": "absolute", "left": 0, "top": 0, "width": 10, "height": 10},
+             "translate": ["$x", "$y"], "visible": "$shown", "fade": 0.3}"##,
+    );
+    let rect = |ui: &Ui| ui.report().nodes.iter().find(|n| n.id == "mark").unwrap().rect;
+    let mut values = Values::new();
+    values.set("shown", true);
+    values.set("x", 40.0);
+    values.set("y", 30.0);
+    ui.frame(500.0, 500.0, &values, 0.0);
+    assert_eq!(rect(&ui)[..2], [40.0, 30.0]);
+
+    // Hidden, its place put back to the corner: it fades where it was.
+    values.set("shown", false);
+    values.set("x", 0.0);
+    values.set("y", 0.0);
+    let drawn = ui.frame(500.0, 500.0, &values, 0.1).quads[0];
+    assert!(drawn.color[3] > 0.0 && drawn.color[3] < 1.0, "fading");
+    assert_eq!(drawn.rect[..2], [40.0, 30.0], "not in the corner");
+
+    // Shown again somewhere else: there at once.
+    values.set("shown", true);
+    values.set("x", 5.0);
+    ui.frame(500.0, 500.0, &values, 0.1);
+    assert_eq!(rect(&ui)[..2], [5.0, 0.0]);
+}
+
+#[test]
+fn a_node_that_leaves_keeps_its_place_until_it_has_gone_then_its_siblings_close_up() {
+    let mut ui = ui_of(
+        r##"{"style": {"position": "absolute", "left": 0, "top": 0, "flex_direction": "column"}, "children": [
+            {"id": "first", "present": "$on", "fill": "#ffffff", "style": {"width": 50, "height": 20},
+             "leave": {"when": "$done", "hold": 0.5, "time": 0.5, "to": [40, 0]}},
+            {"id": "second", "style": {"width": 50, "height": 20}}]}"##,
+    );
+    let node = |ui: &Ui, id: &str| ui.report().nodes.iter().find(|n| n.id == id).cloned();
+    let mut values = Values::new();
+    values.set("on", true);
+    values.set("done", false);
+    ui.frame(500.0, 500.0, &values, 0.0);
+    assert_eq!(node(&ui, "second").unwrap().rect[1], 20.0, "under the first");
+
+    // Done: it holds as it was, then slides away fading, and only then gives up its place.
+    values.set("on", false);
+    values.set("done", true);
+    for (opacity, x) in [(1.0, 0.0), (1.0, 0.0), (0.5, 10.0)] {
+        let drawn = ui.frame(500.0, 500.0, &values, 0.25).quads[0];
+        assert_eq!((drawn.color[3], drawn.rect[0]), (opacity, x));
+        assert_eq!(node(&ui, "first").unwrap().opacity, opacity);
+        assert_eq!(node(&ui, "second").unwrap().rect[1], 20.0, "its place is kept while it goes");
+    }
+    assert!(ui.frame(500.0, 500.0, &values, 0.25).quads.is_empty(), "gone");
+    assert!(node(&ui, "first").is_none());
+    assert_eq!(node(&ui, "second").unwrap().rect[1], 0.0, "and what was under it closes up");
+
+    // Taken away without `when` holding: gone at once, as a node with no leaving is.
+    values.set("on", true);
+    ui.frame(500.0, 500.0, &values, 0.25);
+    assert_eq!(node(&ui, "second").unwrap().rect[1], 20.0, "back at once");
+    values.set("on", false);
+    values.set("done", false);
+    assert!(ui.frame(500.0, 500.0, &values, 0.25).quads.is_empty());
+    assert_eq!(node(&ui, "second").unwrap().rect[1], 0.0);
+
+    // And one that was never in view does not leave: there is nothing to see go.
+    let mut ui = ui_of(
+        r##"{"id": "first", "present": "$on", "fill": "#ffffff", "style": {"width": 50, "height": 20},
+             "leave": {"hold": 0.5, "time": 0.5}}"##,
+    );
+    assert!(ui.frame(500.0, 500.0, &values, 0.25).quads.is_empty());
+}
+
+#[test]
+fn an_inked_icon_is_its_ink_alone_in_the_colour_given() {
+    // The seal, and a seal of paper with a dot of ink at its middle.
+    const DOT: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle cx="5" cy="5" r="4" fill="#fff"/><circle cx="5" cy="5" r="2" fill="#000"/></svg>"##;
+    let doc = r##"{"reference_height": 100, "root": {"style": {"width": 100, "height": 100}, "children": [
+        {"kind": "icon", "src": "s.svg", "ink": "#00ff00", "style": {"position": "absolute", "left": 0, "top": 0, "width": 40, "height": 40}},
+        {"kind": "icon", "src": "d.svg", "ink": "#00ff00", "style": {"position": "absolute", "left": 50, "top": 0, "width": 40, "height": 40}},
+        {"kind": "icon", "src": "d.svg", "style": {"position": "absolute", "left": 50, "top": 50, "width": 40, "height": 40}}]}}"##;
+    let files = move |path: &str| match path {
+        "doc.json" => Some(doc.as_bytes().to_vec()),
+        "s.svg" => Some(SEAL.as_bytes().to_vec()),
+        "d.svg" => Some(DOT.as_bytes().to_vec()),
+        _ => None,
+    };
+    let mut ui = Ui::load("doc.json", &files).unwrap();
+    let pixels = raster::draw(&ui.frame(100.0, 100.0, &Values::new(), 0.0), 100, 100, [0.0; 3]);
+    let at = |x: usize, y: usize| {
+        let i = (y * 100 + x) * 4;
+        [pixels[i], pixels[i + 1], pixels[i + 2]]
+    };
+    let [r, g, b] = at(20, 20);
+    assert!(r == 0 && g > 235 && b == 0, "a dark picture takes the colour, none of its own: {:?}", [r, g, b]);
+    assert_eq!(at(1, 1), [0; 3], "nothing where the picture is clear");
+    assert_eq!(at(70, 20), [0, 255, 0], "the ink of a picture on paper");
+    assert_eq!(at(70, 8), [0; 3], "and none of its paper");
+    assert_eq!(at(70, 58), [255; 3], "which the picture itself still has");
+}
+
+#[test]
+fn what_a_node_cannot_do_is_refused_as_the_document_loads() {
+    for (node, why) in [
+        (r##"{"ink": "#fff"}"##, "`ink` is for an icon"),
+        (r##"{"kind": "icon", "src": "p.svg", "ink": "#fff", "rotate": 10}"##, "neither sliced nor turned"),
+        (r##"{"leave": {"time": 1}}"##, "it has none"),
+        (r##"{"wrap": true}"##, "`wrap` is for a text"),
+    ] {
+        let doc = format!(r#"{{"root": {node}}}"#);
+        let files = move |path: &str| match path {
+            "doc.json" => Some(doc.clone().into_bytes()),
+            "p.svg" => Some(PICTURE.as_bytes().to_vec()),
+            _ => None,
+        };
+        let err = Ui::load("doc.json", &files).err().expect("refused").0;
+        assert!(err.contains(why), "{err}");
+    }
+}
+
+#[test]
+fn only_an_unturned_icon_can_be_sliced() {
+    for (node, why) in [
+        (r#"{"slice": [1, 1, 1, 1]}"#, "only an icon"),
+        (r#"{"kind": "icon", "src": "p.svg", "slice": [1, 1, 1, 1], "rotate": 10}"#, "cannot be turned"),
+        (r#"{"kind": "icon", "src": "p.svg", "slice": [1, -1, 1, 1]}"#, "none negative"),
+    ] {
+        let doc = format!(r#"{{"root": {node}}}"#);
+        let files = move |path: &str| match path {
+            "doc.json" => Some(doc.clone().into_bytes()),
+            "p.svg" => Some(PICTURE.as_bytes().to_vec()),
+            _ => None,
+        };
+        let err = Ui::load("doc.json", &files).err().expect("refused").0;
+        assert!(err.contains(why), "{err}");
+    }
+}
+
+/// The ids of the nodes the last frame reported, in order.
+fn reported(ui: &Ui) -> Vec<String> {
+    ui.report().nodes.iter().map(|n| n.id.clone()).collect()
+}
+
+#[test]
+fn a_repeat_with_a_count_shows_as_many_copies_as_the_value_says() {
+    let mut ui = ui_of(
+        r##"{"style": {"position": "absolute", "left": 0, "top": 0}, "children": [
+            {"repeat": {"times": 4, "as": "k", "count": "$pips"}, "id": "pip-@{k}", "fill": "#ffffff",
+             "style": {"width": 10, "height": 10}}]}"##,
+    );
+    let mut values = Values::new();
+    for pips in [3.0, 1.0, 0.0, 9.0] {
+        values.set("pips", pips);
+        let quads = ui.frame(500.0, 500.0, &values, 0.0).quads.iter().map(|q| q.rect[0]).collect::<Vec<_>>();
+        let shown = (pips as usize).min(4);
+        assert_eq!(reported(&ui), (0..shown).map(|k| format!("pip-{k}")).collect::<Vec<_>>(), "{pips} pips");
+        assert_eq!(quads, (0..shown).map(|k| k as f32 * 10.0).collect::<Vec<_>>(), "side by side, closed up");
+    }
+}
+
+#[test]
+fn a_node_may_show_while_its_value_compares_with_a_number() {
+    let mut ui = ui_of(r##"{"visible": "$hp <= 0.25", "fill": "#ffffff", "style": {"width": 10, "height": 10}}"##);
+    let mut values = Values::new();
+    for (hp, drawn) in [(1.0, 0), (0.25, 1), (0.1, 1), (0.5, 0)] {
+        values.set("hp", hp);
+        assert_eq!(ui.frame(500.0, 500.0, &values, 0.0).quads.len(), drawn, "health {hp}");
+    }
+}
+
+#[test]
+fn a_flash_on_a_number_flashes_as_it_rises_falls_or_changes() {
+    // Whether each frame draws the flash (a second quad), the number `hp` taking each of `steps`
+    // in turn, then a start over (`reset`) that drops it.
+    let flashes = |on: &str, steps: &[f64]| -> Vec<bool> {
+        let mut ui = ui_of(&format!(
+            r##"{{"flash": "$hp", "flash_on": "{on}", "reset": "$who", "fill": "#000000", "flash_time": 0.02,
+                "style": {{"width": 10, "height": 10}}}}"##
+        ));
+        let mut values = Values::new();
+        values.set("who", 1.0);
+        let mut drawn = |values: &Values| ui.frame(500.0, 500.0, values, 1.0 / 60.0).quads.len() == 2;
+        let mut flashed: Vec<bool> = steps
+            .iter()
+            .map(|&hp| {
+                values.set("hp", hp);
+                drawn(&values)
+            })
+            .collect();
+        values.set("who", 2.0);
+        values.set("hp", -50.0);
+        flashed.push(drawn(&values));
+        flashed
+    };
+    let steps = [5.0, 5.0, 6.0, 6.0, 4.0, 4.000_000_1, 7.0];
+    let (o, x) = (false, true);
+    assert_eq!(flashes("rises", &steps), [o, o, x, o, o, o, x, o], "not on its first frame, nor on a start over");
+    assert_eq!(flashes("falls", &steps), [o, o, o, o, x, o, o, o]);
+    assert_eq!(flashes("changes", &steps), [o, o, x, o, x, o, x, o], "a change too small to count is none");
+}
+
+#[test]
+fn what_flash_on_and_a_sound_need_is_refused_as_the_document_loads() {
+    for (node, why) in [
+        (r#"{"flash_on": "rises"}"#, "with `flash_on`, `flash` names the number"),
+        (r#"{"flash": "!$hp", "flash_on": "rises"}"#, "with `flash_on`"),
+        (r#"{"flash": "$hp > 2", "flash_on": "changes"}"#, "with `flash_on`"),
+        (r#"{"flash_on": "sinks", "flash": "$hp"}"#, "unknown variant `sinks`"),
+        (r#"{"sound": "chime"}"#, "needs an `enter`"),
+        (r#"{"sound": {"event": "chime", "on": "flash"}}"#, "needs a `flash`"),
+        (r#"{"sound": "", "enter": {}}"#, "a sound names its event"),
+        (r#"{"sound": {"event": "chime", "volume": -1}, "enter": {}}"#, "not negative"),
+        (r#"{"sound": {"event": "chime", "loud": true}, "enter": {}}"#, "unknown field `loud`"),
+    ] {
+        let doc = format!(r#"{{"root": {node}}}"#);
+        let err = Ui::load("doc.json", &move |_: &str| Some(doc.clone().into_bytes())).err().expect("refused").0;
+        assert!(err.contains(why), "{err}");
+    }
+}
+
+/// The frames (counted from 0) of the next `frames`, `dt` apart, that report a sound, and the
+/// sounds they report.
+fn heard(ui: &mut Ui, values: &Values, frames: usize, dt: f32) -> Vec<(usize, Vec<Sound>)> {
+    (0..frames)
+        .filter_map(|frame| {
+            ui.frame(500.0, 500.0, values, dt);
+            let sounds = &ui.report().sounds;
+            (!sounds.is_empty()).then(|| (frame, sounds.clone()))
+        })
+        .collect()
+}
+
+#[test]
+fn a_sound_is_reported_as_an_entrance_starts_showing_its_node_each_time_it_plays() {
+    let mut ui = ui_of(
+        r##"{"visible": "$on", "style": {"position": "absolute", "left": 0, "top": 0}, "children": [
+            {"id": "seal", "reset": "$who", "fill": "#ffffff", "style": {"width": 10, "height": 10},
+             "enter": {"delay": 0.1, "time": 0.2}, "sound": {"event": "stamp", "volume": 0.5}}]}"##,
+    );
+    let stamp = vec![Sound { event: "stamp".into(), volume: 0.5, node: "seal".into() }];
+    let mut values = Values::new();
+    values.set("on", true);
+    values.set("who", 1.0);
+    // 0.04 s a frame: past its delay on the third frame, where it is first drawn.
+    assert_eq!(heard(&mut ui, &values, 8, 0.04), [(2, stamp.clone())]);
+    values.set("on", false);
+    assert!(heard(&mut ui, &values, 8, 0.04).is_empty(), "under a hidden parent its entrance plays no sound");
+    values.set("on", true);
+    assert_eq!(heard(&mut ui, &values, 8, 0.04), [(3, stamp.clone())], "shown again, its entrance plays again");
+    values.set("who", 2.0);
+    assert_eq!(heard(&mut ui, &values, 8, 0.04), [(3, stamp)], "and as a `reset` starts it over");
+}
+
+#[test]
+fn sounds_are_reported_in_paint_order_from_the_first_frame_and_as_a_flash_starts() {
+    let mut ui = ui_of(
+        r##"{"id": "first", "enter": {}, "sound": "pop", "style": {"width": 10, "height": 10}},
+            {"id": "ready", "flash": "$ready", "visible": "$shown", "fill": "#ffffff", "style": {"width": 10, "height": 10},
+             "sound": {"event": "ding", "on": "flash"}},
+            {"id": "second", "enter": {}, "sound": "pop", "style": {"width": 10, "height": 10}}"##,
+    );
+    let sound = |event: &str, node: &str| Sound { event: event.into(), volume: 1.0, node: node.into() };
+    let mut values = Values::new();
+    values.set("ready", false);
+    values.set("shown", true);
+    assert_eq!(heard(&mut ui, &values, 3, 0.0), [(0, vec![sound("pop", "first"), sound("pop", "second")])]);
+    values.set("ready", true);
+    assert_eq!(heard(&mut ui, &values, 3, 0.0), [(0, vec![sound("ding", "ready")])], "as its flash starts");
+    values.set("ready", false);
+    values.set("shown", false);
+    ui.frame(500.0, 500.0, &values, 0.0);
+    values.set("ready", true);
+    assert!(heard(&mut ui, &values, 3, 0.0).is_empty(), "a node hidden flashes unheard");
+}
+
+/// A map 200 × 100 at (50, 50) holding `children`.
+fn map_of(children: &str) -> Ui {
+    ui_of(&format!(
+        r##"{{"id": "map", "style": {{"position": "absolute", "left": 50, "top": 50, "width": 200, "height": 100}},
+             "children": [{children}]}}"##
+    ))
+}
+
+/// A mark 10 across on the map at `$<id>.x`, `$<id>.y`, an obstacle to its names while `$<id>.on`.
+fn mark(id: &str) -> String {
+    format!(
+        r##"{{"id": "{id}", "obstacle": "map", "visible": "${id}.on", "fill": "#ffffff", "translate": ["${id}.x", "${id}.y"],
+             "style": {{"position": "absolute", "left": 0, "top": 0, "width": 10, "height": 10}}}}"##
+    )
+}
+
+/// A name 40 × 10 placed round the mark `id` (`label` adds to its label), shown while `$<id>.named`.
+fn name(id: &str, label: &str) -> String {
+    format!(
+        r##"{{"id": "{id}-name", "visible": "${id}.named", "fill": "#ffffff",
+             "label": {{"group": "map", "around": ["${id}.x", "${id}.y", 10] {label}}},
+             "style": {{"position": "absolute", "left": 0, "top": 0, "width": 40, "height": 10}}}}"##
+    )
+}
+
+/// Where the last frame reported node `id`, and how opaque.
+fn landed(ui: &Ui, id: &str) -> ([f32; 4], f32) {
+    let node = ui.report().nodes.iter().find(|n| n.id == id).unwrap_or_else(|| panic!("{id} reported"));
+    (node.rect, node.opacity)
+}
+
+/// `values` with mark `id` at `x, y`, shown and named.
+fn at(values: &mut Values, id: &str, x: f64, y: f64) {
+    values.set(format!("{id}.x"), x);
+    values.set(format!("{id}.y"), y);
+    values.set(format!("{id}.on"), true);
+    values.set(format!("{id}.named"), true);
+}
+
+#[test]
+fn a_label_goes_under_its_anchor_else_over_it_else_to_its_right_else_to_its_left() {
+    let mut ui = map_of(&[mark("a"), name("a", ""), mark("b"), mark("c"), mark("d")].join(","));
+    let mut values = Values::new();
+    at(&mut values, "a", 80.0, 40.0);
+    // Marks in the way of each spot in turn: under, over, right.
+    at(&mut values, "b", 80.0, 52.0);
+    at(&mut values, "c", 80.0, 28.0);
+    at(&mut values, "d", 92.0, 40.0);
+    for id in ["b", "c", "d"] {
+        values.set(format!("{id}.on"), false);
+    }
+    let mut spots = Vec::new();
+    for id in ["", "b", "c", "d"] {
+        if !id.is_empty() {
+            values.set(format!("{id}.on"), true);
+        }
+        let quads = ui.frame(500.0, 500.0, &values, 0.0).quads.to_vec();
+        let (rect, opacity) = landed(&ui, "a-name");
+        assert_eq!(opacity, 1.0);
+        assert!(quads.iter().any(|q| q.rect == rect), "drawn where it is reported");
+        spots.push([rect[0] - 50.0, rect[1] - 50.0]);
+    }
+    // Centred under the mark a pixel below it; over it; beside it, centred on it.
+    assert_eq!(spots, [[65.0, 51.0], [65.0, 29.0], [91.0, 40.0], [39.0, 40.0]]);
+}
+
+#[test]
+fn a_label_is_kept_within_its_parent() {
+    let mut ui = map_of(&[mark("a"), name("a", "")].join(","));
+    let mut values = Values::new();
+    // By the map's left edge, under it: pushed right to stay on the map.
+    at(&mut values, "a", 2.0, 40.0);
+    ui.frame(500.0, 500.0, &values, 0.0);
+    assert_eq!(landed(&ui, "a-name").0, [50.0, 101.0, 40.0, 10.0]);
+    // At the map's foot: no room under, so over.
+    at(&mut values, "a", 100.0, 88.0);
+    ui.frame(500.0, 500.0, &values, 0.0);
+    assert_eq!(landed(&ui, "a-name").0, [50.0 + 85.0, 50.0 + 77.0, 40.0, 10.0]);
+}
+
+#[test]
+fn labels_keep_clear_of_those_placed_before_them_and_first_ones_go_first() {
+    let mut ui = map_of(&[mark("p"), mark("q"), name("p", ""), name("q", r#", "first": "$q.lit""#)].join(","));
+    let mut values = Values::new();
+    at(&mut values, "p", 60.0, 40.0);
+    at(&mut values, "q", 70.0, 40.0);
+    values.set("q.lit", false);
+    ui.frame(500.0, 500.0, &values, 0.0);
+    assert_eq!((landed(&ui, "p-name").0[1], landed(&ui, "q-name").0[1]), (101.0, 79.0), "p under, q over: p went first");
+    values.set("q.lit", true);
+    ui.frame(500.0, 500.0, &values, 0.0);
+    assert_eq!((landed(&ui, "p-name").0[1], landed(&ui, "q-name").0[1]), (79.0, 101.0), "q first now");
+    // Hidden, a label is not placed and takes no room: it stays where it was, fading.
+    values.set("q.lit", false);
+    values.set("p.named", false);
+    ui.frame(500.0, 500.0, &values, 0.0);
+    assert_eq!(landed(&ui, "q-name").0[1], 101.0, "q under: p took no room");
+    assert_eq!(landed(&ui, "p-name"), ([50.0 + 45.0, 79.0, 40.0, 10.0], 0.0), "p where it was, hidden");
+}
+
+#[test]
+fn a_label_with_no_clear_spot_covers_least_or_if_optional_is_left_out() {
+    // Something in the way of every spot round a mark at (80, 40): all of the spot under it and
+    // over it, a quarter of the one to its right, half the one to its left.
+    let block = |x: u32, y: u32, w: u32| {
+        format!(
+            r##"{{"obstacle": "map", "style": {{"position": "absolute", "left": {x}, "top": {y}, "width": {w}, "height": 10}}}}"##
+        )
+    };
+    let walls = [block(65, 51, 40), block(65, 29, 40), block(91, 40, 10), block(39, 40, 20)].join(",");
+    for optional in [false, true] {
+        let label = format!(r#", "optional": {optional}"#);
+        let mut ui = map_of(&format!("{walls},{},{}", mark("a"), name("a", &label)));
+        let mut values = Values::new();
+        at(&mut values, "a", 80.0, 40.0);
+        let quads = ui.frame(500.0, 500.0, &values, 0.0).quads.len();
+        let (rect, opacity) = landed(&ui, "a-name");
+        if optional {
+            assert_eq!((opacity, quads), (0.0, 1), "left out: drawn nowhere, reported with opacity 0");
+        } else {
+            assert_eq!((rect, opacity, quads), ([50.0 + 91.0, 50.0 + 40.0, 40.0, 10.0], 1.0, 2), "right covers least");
+        }
+    }
+    // On a map narrower than it, no spot lies within: under, centred on the map and kept on it.
+    let mut ui = ui_of(&format!(
+        r##"{{"style": {{"position": "absolute", "left": 50, "top": 50, "width": 30, "height": 30}}, "children": [{},{}]}}"##,
+        mark("a"),
+        name("a", "")
+    ));
+    let mut values = Values::new();
+    at(&mut values, "a", 10.0, 25.0);
+    ui.frame(500.0, 500.0, &values, 0.0);
+    assert_eq!(landed(&ui, "a-name").0, [45.0, 70.0, 40.0, 10.0]);
+}
+
+#[test]
+fn what_a_label_cannot_do_is_refused_and_a_document_without_one_places_none() {
+    let label = r#""label": {"group": "map", "around": [0, 0, 10]}"#;
+    for (root, why) in [
+        (format!("{{{label}}}"), "the root cannot be a label"),
+        (format!(r#"{{"children": [{{{label}, "translate": [1, 2]}}]}}"#), "not by `at` or `translate`"),
+        (format!(r#"{{"children": [{{{label}, "obstacle": "map"}}]}}"#), "a label is no obstacle"),
+        (r#"{"children": [{"obstacle": "map"}]}"#.to_owned(), "no label is in it"),
+        (format!(r#"{{"children": [{{{label}, "children": [{{"obstacle": "map"}}]}}]}}"#), "under label"),
+        (r#"{"children": [{"label": {"group": "map", "around": [0, 0]}}]}"#.to_owned(), "expected an array of length 3"),
+    ] {
+        let doc = format!(r#"{{"root": {root}}}"#);
+        let err = Ui::load("doc.json", &move |_: &str| Some(doc.clone().into_bytes())).err().expect("refused").0;
+        assert!(err.contains(why), "{err}");
+    }
+    assert!(ui_of(r#"{"style": {"width": 10}}"#).labels.is_none());
+}
+
+/// A 400-wide bar of red over nothing at (50, 50), its trail green and, with `rise`, its promise
+/// blue and its light white; `$value` its value.
+fn bar_of(rise: bool) -> Ui {
+    let rise = if rise { r##", "rise": {"color": "#0000ff", "rate": 0.5, "glint": {"color": "#ffffff", "opacity": 1.0, "fade": 0.3}}"## } else { "" };
+    ui_of(&format!(
+        r##"{{"kind": "bar", "style": {{"position": "absolute", "left": 50, "top": 50, "width": 400, "height": 12}},
+            "color": "#ff0000", "value": "$value", "ease": 0.08,
+            "trail": {{"color": "#00ff00", "delay": 0.5, "rate": 0.7}}{rise}}}"##
+    ))
+}
+
+/// The quads of one frame of `ui` in `rgb` (straight, alpha aside).
+fn quads_in(paint: &Paint, rgb: [f32; 3]) -> Vec<Quad> {
+    paint.quads.iter().filter(|q| q.color[..3] == rgb).copied().collect()
+}
+
+const RED_F: [f32; 3] = [1.0, 0.0, 0.0];
+const GREEN_F: [f32; 3] = [0.0, 1.0, 0.0];
+const BLUE_F: [f32; 3] = [0.0, 0.0, 1.0];
+const WHITE_F: [f32; 3] = [1.0, 1.0, 1.0];
+
+#[test]
+fn a_bar_rising_by_the_tick_never_draws_its_trail_ahead_of_its_fill() {
+    for rise in [false, true] {
+        let mut ui = bar_of(rise);
+        let mut values = Values::new();
+        // Health coming back by itself: a little every 60 Hz tick, drawn at 144 frames a second.
+        let mut value = 0.4f32;
+        for frame in 0..600 {
+            if (frame * 60) / 144 != ((frame + 1) * 60) / 144 {
+                value += 0.02 / 60.0;
+            }
+            values.set("value", value as f64);
+            let paint = ui.frame(500.0, 500.0, &values, 1.0 / 144.0);
+            assert!(quads_in(&paint, GREEN_F).is_empty(), "rise {rise}, frame {frame}: no trail while it climbs");
+        }
+        // A blow: what it took stands behind the fill, then drains.
+        values.set("value", 0.2);
+        let paint = ui.frame(500.0, 500.0, &values, 1.0 / 144.0);
+        let trail = quads_in(&paint, GREEN_F);
+        assert_eq!(trail.len(), 1, "rise {rise}: a trail after a drop");
+        let end = trail[0].rect[0] + trail[0].rect[2];
+        assert!((end - (50.0 + 400.0 * value)).abs() < 1.0, "rise {rise}: standing where the fill was drawn: {end}");
+    }
+}
+
+#[test]
+fn a_rise_climbs_at_its_pace_promising_what_is_coming_and_lights_its_end_while_it_climbs() {
+    let mut ui = bar_of(true);
+    let mut values = Values::new();
+    values.set("value", 0.2);
+    let paint = ui.frame(500.0, 500.0, &values, 1.0 / 60.0);
+    assert!(quads_in(&paint, WHITE_F).is_empty(), "no light at rest");
+    // A heal: 0.2 to 0.6, climbed at half the bar a second.
+    values.set("value", 0.6);
+    for _ in 0..12 {
+        ui.frame(500.0, 500.0, &values, 1.0 / 60.0);
+    }
+    let paint = ui.frame(500.0, 500.0, &values, 1.0 / 60.0);
+    let fill = quads_in(&paint, RED_F);
+    let climbed = 0.2 + 0.5 * 13.0 / 60.0;
+    assert!((fill[0].rect[2] - 400.0 * climbed).abs() < 0.01, "a steady climb: {} for {climbed}", fill[0].rect[2]);
+    let promise = quads_in(&paint, BLUE_F);
+    assert_eq!(promise.len(), 1, "what is coming, ahead of the fill");
+    assert!(
+        (promise[0].rect[0] + promise[0].rect[2] - (50.0 + 400.0 * 0.6)).abs() < 0.01,
+        "reaching where it climbs to"
+    );
+    let light = quads_in(&paint, WHITE_F);
+    assert!(!light.is_empty(), "its end lit while it climbs");
+    for q in &light {
+        assert!((q.rect[0] + q.rect[2] - (50.0 + 400.0 * climbed)).abs() < 0.01, "at the fill's end");
+    }
+    // There (48 frames in): nothing promised, the light held a moment, then gone.
+    for _ in 0..40 {
+        ui.frame(500.0, 500.0, &values, 1.0 / 60.0);
+    }
+    let paint = ui.frame(500.0, 500.0, &values, 1.0 / 60.0);
+    assert!(quads_in(&paint, BLUE_F).is_empty());
+    let brightest = quads_in(&paint, WHITE_F).iter().map(|q| q.color[3]).fold(0.0, f32::max);
+    assert!(brightest > 0.5, "still lit a moment after: {brightest}");
+    for _ in 0..60 {
+        ui.frame(500.0, 500.0, &values, 1.0 / 60.0);
+    }
+    assert!(quads_in(&ui.frame(500.0, 500.0, &values, 1.0 / 60.0), WHITE_F).is_empty(), "and then gone");
+}
+
+#[test]
+fn health_coming_back_by_the_tick_keeps_one_steady_light_and_promises_nothing() {
+    let mut ui = bar_of(true);
+    let mut values = Values::new();
+    let mut value = 0.4f32;
+    let mut lights = Vec::new();
+    for frame in 0..600 {
+        // A tick every 2.4 frames, as at 144 frames a second.
+        if (frame * 60) / 144 != ((frame + 1) * 60) / 144 {
+            value += 0.02 / 60.0;
+        }
+        values.set("value", value as f64);
+        let paint = ui.frame(500.0, 500.0, &values, 1.0 / 144.0);
+        assert!(quads_in(&paint, BLUE_F).is_empty(), "frame {frame}: the fill keeps up, nothing promised ahead of it");
+        if frame >= 144 {
+            lights.push(quads_in(&paint, WHITE_F).iter().map(|q| q.color[3]).fold(0.0, f32::max));
+        }
+    }
+    let (least, most) = lights.iter().fold((1.0f32, 0.0f32), |(a, b), &l| (a.min(l), b.max(l)));
+    assert!(least > 0.97 && most <= 1.0, "a steady light, no flicker: {least}..{most}");
+}

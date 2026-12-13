@@ -1,0 +1,391 @@
+//! Regressions for static meshes: the GPU culling what the camera cannot see, impostors, meshes let
+//! go of, compressed and textured surfaces.
+
+use super::*;
+
+/// GPU culling (`High`): of a grid in front of the camera and one behind it, the one behind is
+/// culled from every view of the camera's; behind a wall, the one in front is culled from the
+/// camera's own view too, and the picture is the same as with nothing behind the wall at all.
+#[test]
+fn the_gpu_culls_what_the_camera_cannot_see() {
+    let Some(renderer) = renderer(64) else { return };
+    if renderer.tier() < Tier::High {
+        return;
+    }
+    renderer.capture_errors();
+    let settings = Settings { ambient_occlusion: true, ..renderer.settings() };
+    pollster::block_on(renderer.set_settings(settings));
+    // Bark: a plain cube would be merged (pretransformed), which the CPU culls.
+    let cube = cube_mesh(renderer, Shading::Bark);
+    let mut grid = Vec::new();
+    for i in 0..10 {
+        for j in 0..10 {
+            let (x, y) = (i as f32 * 0.6 - 2.7, j as f32 * 0.6 - 1.7);
+            grid.push(placed(x, y + 1.0, -6.0));
+            grid.push(placed(x, y + 1.0, 12.0));
+        }
+    }
+    let set = renderer.upload_mesh_instances(cube, &grid);
+    let batches = [MeshBatch::Retained(set)];
+    let lighting = Lighting { ambient_occlusion: 1.0, ..Lighting::default() };
+    let open = Frame { meshes: &batches, lighting, ..frame(&[]) };
+    let wall = [Instance::new([0.0, 1.0, -2.0], [20.0, 20.0, 0.2], [0.4, 0.4, 0.4])];
+    let walled = Frame { boxes: &wall, ..open };
+    let mut counted = |frame: &Frame| {
+        let mut stats = None;
+        for _ in 0..12 {
+            renderer.draw(frame).expect("draws");
+            renderer.finish().expect("finishes");
+            stats = renderer.cull_stats();
+        }
+        let stats = stats.expect("High culls on the GPU");
+        assert!(stats.frame > 6, "counts keep coming back: {stats:?}");
+        stats
+    };
+    let seen = counted(&open);
+    assert_eq!((seen.sets, seen.instances), (1, 200), "{seen:?}");
+    assert_eq!(seen.in_frustum, 100, "the grid behind the camera is out of its frustum: {seen:?}");
+    assert_eq!(seen.drawn, 100, "nothing hides the grid in front: {seen:?}");
+    let hidden = counted(&walled);
+    assert_eq!(hidden.in_frustum, 100, "{hidden:?}");
+    assert_eq!(hidden.drawn, 0, "the wall hides the whole grid: {hidden:?}");
+    renderer.draw(&walled).expect("draws");
+    let culled = renderer.read_image().expect("reads back");
+    let only_wall = Frame { meshes: &[], ..walled };
+    renderer.draw(&only_wall).expect("draws");
+    let bare = renderer.read_image().expect("reads back");
+    assert!(mean_difference(&culled, &bare) < 0.5, "culling changed the picture");
+    let scene = renderer.frame_stats().passes.iter().find(|p| p.pass == "cull").cloned();
+    assert!(scene.is_none() || renderer.gpu_timed(), "the cull pass is a pass of the frame");
+    // Sparse writes cross the original Morton clusters' bounds. Their GPU bounds must follow
+    // both expansion and contraction, without a replacement of the whole placement set.
+    let moved: Vec<_> = (0..65).map(|_| placed(0.0, 1.0, -6.0)).collect();
+    renderer.write_mesh_instances(set, 0, &moved);
+    let moved_seen = counted_frame(renderer, &open);
+    assert_eq!(moved_seen.drawn, 132, "33 formerly behind-camera instances moved into view");
+    let outside: Vec<_> = (0..65).map(|_| placed(1000.0, 1.0, -6.0)).collect();
+    renderer.write_mesh_instances(set, 0, &outside);
+    assert_eq!(counted_frame(renderer, &open).drawn, 67);
+    // Resize both ways, including a partial last cluster and a cluster-buffer reallocation.
+    for count in [8193, 33, 1, 65] {
+        let replacements: Vec<_> = (0..count).map(|_| placed(0.0, 1.0, -6.0)).collect();
+        renderer.set_mesh_instances(set, &replacements);
+        if count >= crate::cull::MIN_INSTANCES {
+            assert_eq!(counted_frame(renderer, &open).drawn, count as u64);
+            if count >= crate::cull::MIN_CLUSTERED_INSTANCES {
+                renderer.write_mesh_instances(set, 0, &outside);
+                assert_eq!(counted_frame(renderer, &open).drawn, (count - outside.len()) as u64);
+                renderer.write_mesh_instances(set, 0, &moved);
+                assert_eq!(counted_frame(renderer, &open).drawn, count as u64);
+            }
+        } else {
+            renderer.draw(&open).expect("small replacement draws on CPU");
+            renderer.finish().expect("finishes");
+        }
+    }
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+fn counted_frame(renderer: &mut Renderer, frame: &Frame) -> CullStats {
+    for _ in 0..4 {
+        renderer.draw(frame).expect("draws");
+        renderer.finish().expect("finishes");
+    }
+    renderer.cull_stats().expect("High culling returns counts")
+}
+
+/// An impostor (every tier) is baked from a prop's own meshes and drawn where they would be,
+/// about as they would look; in the hand-over, the mesh and its impostor share the pixels between
+/// them.
+#[test]
+fn an_impostor_stands_in_for_its_prop() {
+    let Some(renderer) = renderer(64) else { return };
+    renderer.capture_errors();
+    let cube = cube_mesh(renderer, Shading::Stone);
+    assert!(renderer.impostors.is_none(), "nothing held for impostors before the first bake");
+    let impostor = renderer.bake_impostor(&[cube]).expect("every tier bakes impostors");
+    assert_eq!(renderer.impostor_stats(), ImpostorStats { impostors: 1, bytes: IMPOSTOR_BYTES });
+    let at = [placed(0.0, 1.0, 0.0)];
+    let sky = renderer.render_image(&frame(&[])).expect("draws");
+    let draw = |renderer: &mut Renderer, batches: &[MeshBatch]| {
+        renderer.render_image(&Frame { meshes: batches, ..frame(&[]) }).expect("draws")
+    };
+    let meshed = draw(renderer, &[MeshBatch::Transient { mesh: cube, instances: &at }]);
+    let carded = draw(renderer, &[MeshBatch::Transient { mesh: impostor, instances: &at }]);
+    let drawn = |image: &[u8]| {
+        image.chunks(4).zip(sky.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 8)).count()
+    };
+    let (mesh_pixels, card_pixels) = (drawn(&meshed), drawn(&carded));
+    assert!(mesh_pixels > 100, "{mesh_pixels}");
+    let ratio = card_pixels as f32 / mesh_pixels as f32;
+    assert!((0.8..1.25).contains(&ratio), "the impostor covers {card_pixels} pixels, its mesh {mesh_pixels}");
+    assert!(mean_difference(&meshed, &carded) < 12.0, "{}", mean_difference(&meshed, &carded));
+    // Half handed over: each pixel is one or the other, so the prop is whole.
+    let halves = [at[0].dissolved(0.5)];
+    let both = draw(
+        renderer,
+        &[
+            MeshBatch::Transient { mesh: cube, instances: &halves },
+            MeshBatch::Transient { mesh: impostor, instances: &halves },
+        ],
+    );
+    let both_pixels = drawn(&both) as f32;
+    assert!((both_pixels / mesh_pixels as f32 - 1.0).abs() < 0.2, "{both_pixels} pixels in the hand-over");
+    renderer.remove_mesh(impostor);
+    assert_eq!(renderer.impostor_stats().impostors, 0);
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+/// What is let go is destroyed (gpu.rs), and the frames after draw without it: placements grown
+/// and merged anew, a set released, an impostor and its prop removed, a model released and the
+/// targets made anew at another size, each followed by frames that must not name what went.
+#[test]
+fn what_is_let_go_is_destroyed_and_the_frames_after_draw_without_it() {
+    let Some(renderer) = renderer(64) else { return };
+    renderer.capture_errors();
+    let draw = |renderer: &mut Renderer, models: &[ModelInstance], batches: &[MeshBatch]| {
+        renderer.render_image(&Frame { meshes: batches, ..frame(models) }).expect("draws");
+    };
+    let model = ball(renderer);
+    let bark = cube_mesh(renderer, Shading::Bark);
+    let stone = cube_mesh(renderer, Shading::Stone);
+    let row = |n: usize| (0..n).map(|i| placed(i as f32 * 0.5 - 2.0, 1.0, -2.0)).collect::<Vec<_>>();
+    // Bark is drawn from its instances (grown past their buffer), stone merged (merged anew).
+    let instanced = renderer.upload_mesh_instances(bark, &row(2));
+    let merged = renderer.upload_mesh_instances(stone, &row(3));
+    let mut transform = IDENTITY;
+    transform[3] = [0.0, 0.0, 1.5, 1.0];
+    let ball = [ModelInstance {
+        model,
+        transform,
+        bones: Shared::EMPTY,
+        tints: Tints::NONE,
+        cloth: Shared::EMPTY,
+        flash: ModelInstance::NO_FLASH,
+        dissolve: ModelInstance::SOLID,
+    }];
+    let both = [MeshBatch::Retained(instanced), MeshBatch::Retained(merged)];
+    draw(renderer, &ball, &both);
+    renderer.set_mesh_instances(instanced, &row(200));
+    renderer.set_mesh_instances(merged, &row(5));
+    draw(renderer, &ball, &both);
+    draw(renderer, &ball, &both);
+    let impostor = renderer.bake_impostor(&[stone]).expect("every tier bakes impostors");
+    let at = [placed(1.0, 1.0, 0.0)];
+    draw(renderer, &ball, &[MeshBatch::Retained(instanced), MeshBatch::Transient { mesh: impostor, instances: &at }]);
+    renderer.remove_mesh(impostor);
+    renderer.remove_mesh_instances(merged);
+    draw(renderer, &ball, &[MeshBatch::Retained(instanced)]);
+    renderer.release_model(model);
+    renderer.resize(48, 40);
+    draw(renderer, &[], &[MeshBatch::Retained(instanced)]);
+    renderer.remove_mesh(bark);
+    renderer.resize(64, 64);
+    draw(renderer, &[], &[MeshBatch::Transient { mesh: stone, instances: &at }]);
+    draw(renderer, &[], &[MeshBatch::Transient { mesh: stone, instances: &at }]);
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+/// A BC7 surface the caller compressed uploads with its own mip chain, its top levels dropped
+/// under the texture-size cap, where the adapter decodes BC (lavapipe does; others skip).
+#[test]
+fn a_compressed_surface_uploads() {
+    let Some(renderer) = renderer(16) else { return };
+    if !renderer.compressed_formats().contains(&Compressed::Bc7) {
+        return eprintln!("skipped: the adapter ({}) decodes no BC7", renderer.adapter_name());
+    }
+    renderer.capture_errors();
+    // 8×8, four levels: 2×2 blocks, then one block each (16 bytes a block).
+    let chain = || vec![vec![0x42u8; 64], vec![0x42u8; 16], vec![0x42u8; 16], vec![0x42u8; 16]];
+    let surface = CompressedSurface {
+        format: Compressed::Bc7,
+        width: 8,
+        height: 8,
+        base_color: chain(),
+        normal: chain(),
+        orm: chain(),
+    };
+    assert!(surface.valid());
+    assert!(!CompressedSurface { width: 6, ..surface.clone() }.valid(), "a size not in whole blocks");
+    assert!(!CompressedSurface { orm: chain()[..3].to_vec(), ..surface.clone() }.valid(), "chains that differ");
+    let full = upload_compressed(&renderer.device, &renderer.queue, &surface, u32::MAX);
+    assert_eq!(full[0].texture().size().width, 8);
+    assert_eq!(full[0].texture().mip_level_count(), 4);
+    // Capped at 4 texels: the top level is left out.
+    let capped = upload_compressed(&renderer.device, &renderer.queue, &surface, 4);
+    assert_eq!(capped[0].texture().size().width, 4);
+    assert_eq!(capped[0].texture().mip_level_count(), 3);
+    assert_eq!(capped[0].texture().format(), wgpu::TextureFormat::Bc7RgbaUnormSrgb);
+    renderer.finish().unwrap();
+    assert!(renderer.take_errors().is_empty());
+}
+
+/// A scanned surface (`scenery.rs`): a cube whose maps are `rgb`, its texture coordinates its
+/// faces' own.
+fn textured_cube(renderer: &mut Renderer, rgb: [u8; 3]) -> (MeshId, SurfaceMapsId) {
+    let data = mesh::cube();
+    let vertices: Vec<MeshVertex> = data
+        .vertices
+        .iter()
+        .map(|v| {
+            // Across the face: the two coordinates the normal does not point along.
+            let n = v.normal.map(f32::abs);
+            let (a, b) = if n[0] > 0.5 { (1, 2) } else if n[1] > 0.5 { (0, 2) } else { (0, 1) };
+            MeshVertex { params: [v.position[a] + 0.5, 0.5 - v.position[b], 0.0], ..MeshVertex::new(v.position, v.normal, [1.0; 3]) }
+        })
+        .collect();
+    let indices: Vec<u32> = data.indices.iter().map(|&i| i as u32).collect();
+    let maps = renderer.upload_surface_maps(&crate::scenery::tests::maps(64, rgb)).expect("maps");
+    (renderer.upload_textured_mesh(&vertices, &indices, maps).expect("a mesh"), maps)
+}
+
+/// A textured mesh is drawn in its maps' colour, lit, and its impostor (baked with its maps)
+/// looks as it does.
+#[test]
+fn a_textured_mesh_is_drawn_in_its_maps_and_baked_with_them() {
+    let Some(renderer) = renderer(64) else { return };
+    renderer.capture_errors();
+    let at = [placed(0.0, 1.0, 0.0)];
+    let sky = renderer.render_image(&frame(&[])).expect("draws");
+    let drawn = |image: &[u8]| -> (usize, [f32; 3]) {
+        let mut sum = [0.0; 3];
+        let mut count = 0;
+        for (a, b) in image.chunks(4).zip(sky.chunks(4)) {
+            if a.iter().zip(b).any(|(x, y)| x.abs_diff(*y) > 8) {
+                count += 1;
+                for k in 0..3 {
+                    sum[k] += a[k] as f32;
+                }
+            }
+        }
+        (count, sum.map(|s| s / count.max(1) as f32))
+    };
+    let (red, red_maps) = textured_cube(renderer, [200, 40, 30]);
+    let (green, green_maps) = textured_cube(renderer, [40, 190, 30]);
+    let draw = |renderer: &mut Renderer, mesh: MeshId| {
+        let batches = [MeshBatch::Transient { mesh, instances: &at }];
+        renderer.render_image(&Frame { meshes: &batches, ..frame(&[]) }).expect("draws")
+    };
+    let (red_pixels, r) = drawn(&draw(renderer, red));
+    let (_, g) = drawn(&draw(renderer, green));
+    assert!(red_pixels > 100, "{red_pixels}");
+    assert!(r[0] > r[1] + 40.0 && g[1] > g[0] + 40.0, "the maps' colour shows: {r:?} {g:?}");
+    let impostor = renderer.bake_impostor(&[red]).expect("baked with its maps");
+    let (card_pixels, c) = drawn(&draw(renderer, impostor));
+    let ratio = card_pixels as f32 / red_pixels as f32;
+    assert!((0.8..1.25).contains(&ratio), "the impostor covers {card_pixels} pixels, its mesh {red_pixels}");
+    assert!(c[0] > c[1] + 40.0, "the impostor keeps the maps' colour: {c:?}");
+    for mesh in [red, green, impostor] {
+        renderer.remove_mesh(mesh);
+    }
+    renderer.remove_surface_maps(red_maps);
+    renderer.remove_surface_maps(green_maps);
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+/// A textured mesh samples its maps as glTF lays them out: texture coordinate `v` 0 at the
+/// image's first row (a scan drawn upside down in its maps reads as noise).
+#[test]
+fn a_textured_mesh_samples_its_maps_the_right_way_up() {
+    let Some(renderer) = renderer(64) else { return };
+    renderer.capture_errors();
+    // The top half of the image red, the bottom half green.
+    let side = 64usize;
+    let mut maps = crate::scenery::tests::maps(side as u32, [0, 0, 0]);
+    let surface = maps.surface.as_mut().unwrap();
+    for (i, texel) in surface.base_color.chunks_mut(4).enumerate() {
+        let top = i / side < side / 2;
+        texel.copy_from_slice(if top { &[220, 30, 30, 255] } else { &[30, 220, 30, 255] });
+    }
+    let id = renderer.upload_surface_maps(&maps).unwrap();
+    // A quad facing the camera, two metres tall, `v` 0 along its top.
+    let corner = |x: f32, y: f32| MeshVertex {
+        params: [x * 0.5 + 0.5, 0.5 - y * 0.5, 0.0],
+        ..MeshVertex::new([x, y, 0.0], [0.0, 0.0, 1.0], [1.0; 3])
+    };
+    let vertices = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
+    let mesh = renderer.upload_textured_mesh(&vertices, &[0, 1, 2, 0, 2, 3], id).unwrap();
+    let at = [placed(0.0, 1.0, 0.0)];
+    let batches = [MeshBatch::Transient { mesh, instances: &at }];
+    let image = renderer.render_image(&Frame { meshes: &batches, ..frame(&[]) }).expect("draws");
+    let pixel = |x: usize, y: usize| {
+        let i = (y * 64 + x) * 4;
+        [image[i] as i32, image[i + 1] as i32, image[i + 2] as i32]
+    };
+    // The camera looks at the quad's middle: above it, the top of the image.
+    let (top, bottom) = (pixel(32, 24), pixel(32, 40));
+    assert!(top[0] > top[1] + 40 && bottom[1] > bottom[0] + 40, "top {top:?}, bottom {bottom:?}");
+    renderer.remove_mesh(mesh);
+    renderer.remove_surface_maps(id);
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+/// An LOD set (`Renderer::upload_lod_instances`) draws each instance at the level its distance
+/// calls for, and nothing past its last: the picture two sets of the instances sorted by hand
+/// draw, each of one level's mesh. On the GPU (`High`: a set large enough to cull there) and on
+/// the CPU (one too small; every set at `Fallback`), from where it stands and from where it moved
+/// (more than the CPU's step: each instance near a boundary keeps the level it had, by the band).
+#[test]
+fn an_lod_set_draws_what_sets_sorted_by_hand_draw() {
+    use crate::static_mesh::lods::{UNKNOWN, pick, placed as origin};
+    let Some(renderer) = renderer(64) else { return };
+    renderer.capture_errors();
+    let cube = |renderer: &mut Renderer, color: [f32; 3]| {
+        let data = mesh::cube();
+        let vertices: Vec<MeshVertex> =
+            data.vertices.iter().map(|v| MeshVertex::new(v.position, v.normal, color)).collect();
+        let indices: Vec<u32> = data.indices.iter().map(|&i| i as u32).collect();
+        renderer.upload_mesh(&vertices, &indices, Shading::Bark)
+    };
+    let (near, far) = (cube(renderer, [0.8, 0.2, 0.1]), cube(renderer, [0.1, 0.3, 0.8]));
+    let (until, last) = (11.5, 27.0);
+    let lods = Lods::new(vec![Level::new(vec![near], until), Level::new(vec![far], last)]);
+    for count in [8usize, crate::static_mesh::lods::LOD_GPU_MIN + 40] {
+        // A column of cubes going away from the eye, a metre or so apart, none on a boundary.
+        let column: Vec<MeshInstance> = (0..count)
+            .map(|i| placed((i % 4) as f32 * 0.8 - 1.2, 0.6 + (i % 3) as f32 * 0.5, 2.6 - i as f32 * (34.0 / count as f32)))
+            .collect();
+        let set = renderer.upload_lod_instances(&lods, &column);
+        let mut memory = vec![UNKNOWN; count];
+        for eye in [[0.0, 1.0, 5.0], [0.4, 1.0, 2.6]] {
+            // What each instance's level is from here (remembering the last).
+            let levels: Vec<usize> = column
+                .iter()
+                .zip(&mut memory)
+                .map(|(i, memory)| {
+                    let (at, scale, share) = origin(i);
+                    let d = ((at[0] - eye[0]).powi(2) + (at[1] - eye[1]).powi(2) + (at[2] - eye[2]).powi(2)).sqrt();
+                    let p = pick(&lods, d, scale, share, *memory);
+                    *memory = p.state;
+                    if p.drawn { p.level } else { 2 }
+                })
+                .collect();
+            let at = |level: usize| -> Vec<MeshInstance> {
+                column.iter().zip(&levels).filter(|(_, l)| **l == level).map(|(i, _)| *i).collect()
+            };
+            let (a, b) = (at(0), at(1));
+            assert!(!a.is_empty() && !b.is_empty() && a.len() + b.len() < count, "both levels and beyond drawn");
+            let sorted = [renderer.upload_mesh_instances(near, &a), renderer.upload_mesh_instances(far, &b)];
+            let camera = Camera { eye, ..frame(&[]).camera };
+            let picture = |renderer: &mut Renderer, batches: &[MeshBatch]| {
+                let frame = Frame { meshes: batches, camera, ..frame(&[]) };
+                for _ in 0..3 {
+                    renderer.draw(&frame).expect("draws");
+                }
+                renderer.read_image().expect("reads back")
+            };
+            let picked = picture(renderer, &[MeshBatch::Retained(set)]);
+            let by_hand = picture(renderer, &[MeshBatch::Retained(sorted[0]), MeshBatch::Retained(sorted[1])]);
+            let differ = picked.chunks(4).zip(by_hand.chunks(4)).filter(|(p, q)| p != q).count();
+            assert!(
+                mean_difference(&picked, &by_hand) < 0.25,
+                "{count} cubes from {eye:?}: {differ} pixels differ from the sets sorted by hand"
+            );
+            for id in sorted {
+                renderer.remove_mesh_instances(id);
+            }
+        }
+        renderer.remove_mesh_instances(set);
+    }
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}

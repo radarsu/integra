@@ -1,0 +1,57 @@
+# Atmosphere and time of day
+
+How a frame's outdoor light is derived from the sun, the moon and a physical atmosphere rather than matched by hand.
+
+Outdoors, a frame's light is derived, never hand-matched: a `Daytime` (where the sun and the
+moon stand, `Bearing`s in degrees) and an `Atmosphere` (Rayleigh, aerosols, ozone, the ground
+haze of `Fog::haze`, each relative to a clear Earth day) go through one physical model
+(Hillaire 2020) to give everything else (`Lighting::outdoors`, `crates/render/src/atmosphere.rs`):
+
+```text
+Outdoors { time, atmosphere, clouds, fog, grade }
+   ─► CPU model (small transmittance and multiple-scattering tables, cached per air)
+        ─► key light: sunlight through the air, or moonlight once the sun is down (the one shadow caster)
+        ─► Sky { zenith, horizon, ground }: what Fallback's gradient sky draws
+        ─► the ambient light's spherical harmonics (every tier; greyed as clouds cover the sky)
+        ─► exposure adapted part of the way to the light; at night dim light graded cooler and greyer (`Grade::night`), bright light in its own colour
+   ─► High: the same model on the GPU (air.rs, shaders/air_luts.wgsl), between the shadow maps and the scene
+        transmittance + multiple scattering   when the medium changes
+        sky view                              when the sun, moon or eye height changes
+        aerial perspective (frustum, to far)  every frame
+        volume (froxels, to the shadow reach) every frame, when `Settings::volumetrics` is on
+```
+
+- **One model, two tiers.** `High` draws the sky from the sky view table, puts the aerial
+  perspective table in front of every surface (`apply_fog`), and the volume (mist and near haze
+  lit through the shadow map, the clouds' shadow and the local lights: light shafts, halos round
+  lamps) in front of that; past the volume's reach the mist is analytic, lit alike. `Fallback`
+  keeps its uniform-only gradient sky and analytic haze and mist, with colours the CPU model
+  derives, so both tiers agree on the light. Without an `Air` (`Sky::air`: a studio, a portrait)
+  the sky is the gradient on every tier.
+- **The haze is local.** All of the ground haze lies between the eye and the land; the sky and the
+  sunlight go through only a share of it (`HAZE_SKY_SHARE`), so near and far separate while the
+  sky stays blue.
+- **The weather acts on what it always did.** It greys `Sky::zenith` and `horizon` and dims the
+  key light; on `High` the sky, its aerial perspective and the clouds' light are scaled by how far
+  those were moved off the model's own.
+- **Clouds.** On `High` they are lit by the sun or moon through the air at their own height (they
+  glow after sunset on the ground), and the ambient light dims where their shadow falls.
+- **A storm's deck.** `Clouds::storm` (`lighting.rs` `Storm`, `storm.rs`, `shaders/storm.wgsl`)
+  is a slab of dark cloud far under the sky's layer over one place, out to a reach and torn open
+  from its middle: its underside a height field of rolls and billowed pouches a short march finds,
+  lit as a share of the sky it hides, hanging lower and darker over its heart (where it was
+  called), silvered by the key light where its rim and its tear are thin, and lit from within by up
+  to four flashes of lightning; sheets of rain grey the sky under
+  it. It is the weather's (a game sets it from its weather's data, as Shinobi Society's
+  `Look::deck`), drawn over the sky and its clouds on every tier (six march steps where the clouds
+  are marched, four where they are flat, three where there are none; fewer in reflections), at full
+  resolution every frame even where the clouds are carried over (it is low: carried over it would
+  smear), and nothing behind it is marched where it hides the sky. Its lanes ride after the
+  atmosphere's in the scene uniform (`air::uniform`).
+- **Cost.** The table sizes, step counts and the volume's grids are constants of `air.rs` and
+  `shaders/air_luts.wgsl`; a quality preset picks the volume's rate (`Volumetrics`).
+- **Exposure in two parts.** The time of day's adaptation is the absolute part (night reads
+  darker than day, by `ADAPTATION`'s share); on `High` the lens's metering (`post.rs`) corrects
+  on top of it within its own small range.
+- **A game's times.** A game names its times of day as data (Shinobi Society: a biome's `air`,
+  `hero` and `dusk`); a day–night cycle is a `Daytime` moving.
