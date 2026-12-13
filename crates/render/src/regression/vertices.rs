@@ -218,14 +218,13 @@ fn packed_vertices_draw_what_unpacked_ones_draw() {
     let (width, height) = (256u32, 160u32);
     let base = Settings { shadow_resolution: 256, image_samples: 1, ..Settings::default() };
     let open = |packed_vertices| pollster::block_on(Renderer::headless(width, height, Settings { packed_vertices, ..base }));
-    let (Ok(packed), Ok(unpacked)) = (open(true), open(false)) else { return eprintln!("skipped: no adapter") };
-    let (packed, unpacked) = (Box::leak(Box::new(packed)), Box::leak(Box::new(unpacked)));
-    let mut images = Vec::new();
-    let mut bytes = Vec::new();
-    for renderer in [&mut *packed, &mut *unpacked] {
+    // One renderer at a time, packed then unpacked: each holds its own pipelines.
+    let (mut images, mut bytes, mut packed, mut empty, mut tier) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), None);
+    for packed_vertices in [true, false] {
+        let Ok(mut renderer) = open(packed_vertices) else { return eprintln!("skipped: no adapter") };
         renderer.capture_errors();
         let before = renderer.gpu_memory().part(GpuUse::Meshes).buffer_bytes;
-        let scene = vertex_scene(renderer);
+        let scene = vertex_scene(&mut renderer);
         bytes.push(renderer.gpu_memory().part(GpuUse::Meshes).buffer_bytes - before);
         let batches = scene.batches();
         // (Aimed past `Camera::SUBJECT_REACH`, so no foliage is cleared from the way to a subject.)
@@ -233,19 +232,25 @@ fn packed_vertices_draw_what_unpacked_ones_draw() {
         let frame = Frame { camera, meshes: &batches, wind: [1.5, 0.5], time: 2.0, ..frame(&[]) };
         images.push(renderer.render_image(&frame).expect("draws"));
         assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+        packed.push(renderer.settings().packed_vertices);
+        tier.get_or_insert(renderer.tier());
+        if !packed_vertices {
+            // The sky alone, to compare the scene with.
+            empty = renderer.render_image(&super::frame(&[])).expect("draws");
+        }
     }
-    assert!(packed.settings().packed_vertices && !unpacked.settings().packed_vertices);
+    assert_eq!(packed, [true, false]);
     let (a, b) = (&images[0], &images[1]);
     let most = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
     let mean = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y) as f32).sum::<f32>() / a.len() as f32;
     let differ = a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p != q).count();
     let far = a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > PACKED_NEAR)).count();
     let far_share = far as f32 / (width * height) as f32;
-    let sky = mean_difference(a, &unpacked.render_image(&frame(&[])).expect("draws"));
+    let sky = mean_difference(a, &empty);
     eprintln!(
         "packed vs unpacked ({:?}): most {most}, mean {mean:.4}, {differ} of {} pixels differ, {far} by more than {PACKED_NEAR}; the scene differs from the sky by {sky:.1}; \
          mesh buffers {} bytes packed, {} unpacked",
-        packed.tier(),
+        tier.unwrap(),
         width * height,
         bytes[0],
         bytes[1]
@@ -272,13 +277,12 @@ fn drawing_depth_first_draws_the_same_picture() {
     let (width, height) = (256u32, 160u32);
     let base = Settings { shadow_resolution: 256, image_samples: 1, ..Settings::default() };
     let open = |depth_first| pollster::block_on(Renderer::headless(width, height, Settings { depth_first, ..base }));
-    let (Ok(first), Ok(plain)) = (open(true), open(false)) else { return eprintln!("skipped: no adapter") };
-    let (first, plain) = (Box::leak(Box::new(first)), Box::leak(Box::new(plain)));
-    let mut images = Vec::new();
-    let mut counted = Vec::new();
-    for renderer in [&mut *first, &mut *plain] {
+    // One renderer at a time, depth first then plain: each holds its own pipelines.
+    let (mut images, mut counted, mut empty, mut tier) = (Vec::new(), Vec::new(), Vec::new(), None);
+    for depth_first in [true, false] {
+        let Ok(mut renderer) = open(depth_first) else { return eprintln!("skipped: no adapter") };
         renderer.capture_errors();
-        let scene = vertex_scene(renderer);
+        let scene = vertex_scene(&mut renderer);
         let batches = scene.batches();
         // (Aimed past `Camera::SUBJECT_REACH`, so no foliage is cleared from the way to a subject.)
         let camera = Camera { eye: [0.0, 2.6, 6.5], target: [0.0, -3.1, -13.0], fov_y: 0.9, near: 0.1, far: 60.0, up: Camera::UP };
@@ -288,15 +292,20 @@ fn drawing_depth_first_draws_the_same_picture() {
         renderer.finish().expect("finishes");
         counted.push(renderer.frame_stats().passes.iter().find(|p| p.pass == "scene").map_or(0, |p| p.draws));
         assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+        tier.get_or_insert(renderer.tier());
+        if !depth_first {
+            // The sky alone, to compare the scene with.
+            empty = renderer.render_image(&super::frame(&[])).expect("draws");
+        }
     }
     let (a, b) = (&images[0], &images[1]);
     let most = a.iter().zip(b).map(|(x, y)| x.abs_diff(*y)).max().unwrap_or(0);
     let differ =
         a.chunks(4).zip(b.chunks(4)).filter(|(p, q)| p.iter().zip(*q).any(|(x, y)| x.abs_diff(*y) > 1)).count();
-    let sky = mean_difference(a, &plain.render_image(&frame(&[])).expect("draws"));
+    let sky = mean_difference(a, &empty);
     eprintln!(
         "depth first vs not ({:?}): most {most}, {differ} of {} pixels differ by more than 1; scene draws {} and {}",
-        first.tier(),
+        tier.unwrap(),
         width * height,
         counted[0],
         counted[1]

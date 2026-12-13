@@ -670,14 +670,14 @@ mod tests {
         use crate::*;
 
         const SIZE: u32 = 192;
-        let renderer = match pollster::block_on(Renderer::headless(SIZE, SIZE, crate::Settings::default())) {
+        let mut renderer = match pollster::block_on(Renderer::headless(SIZE, SIZE, crate::Settings::default())) {
             Ok(renderer) => renderer,
             Err(error) => {
                 eprintln!("skipped: {error}");
                 return;
             }
         };
-        let renderer = Box::leak(Box::new(renderer));
+        let renderer = &mut renderer;
         let mut settings = renderer.settings();
         settings.image_samples = 1;
         settings.shadow_resolution = 64;
@@ -762,14 +762,14 @@ mod tests {
 
         const SIZE: (u32, u32) = (1200, 520);
         const AGES: [f32; 6] = [0.0, 0.2, 0.4, 0.6, 0.8, 0.95];
-        let renderer = match pollster::block_on(Renderer::headless(SIZE.0, SIZE.1, crate::Settings::default())) {
+        let mut renderer = match pollster::block_on(Renderer::headless(SIZE.0, SIZE.1, crate::Settings::default())) {
             Ok(renderer) => renderer,
             Err(error) => {
                 eprintln!("skipped: {error}");
                 return;
             }
         };
-        let renderer = Box::leak(Box::new(renderer));
+        let renderer = &mut renderer;
         let x = |i: usize| (i as f32 - 2.5) * 1.95 - 0.35;
         let mut particles = Vec::new();
         for (i, age) in AGES.into_iter().enumerate() {

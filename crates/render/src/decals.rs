@@ -168,9 +168,9 @@ impl Decal {
 pub struct DecalsId(usize);
 
 /// Decals drawn at once: the nearest to the camera. Enough that a scene's own never run out (a
-/// territory's every animal's whole trail: `shinobi-society-web`'s `world::prints` holds itself
-/// to it): past it, which are left out turns on the camera, and a decal on the edge of the
-/// nearest comes and goes as it moves.
+/// territory's every animal's whole trail, which a game laying prints holds itself to): past it,
+/// which are left out turns on the camera, and a decal on the edge of the nearest comes and goes
+/// as it moves.
 pub const MAX_DRAWN: usize = 256;
 /// Words of a cell's bits, a bit per drawn decal.
 const WORDS: usize = MAX_DRAWN / 32;

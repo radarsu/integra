@@ -270,6 +270,11 @@ impl<L: Layout> Streamer<L> {
                 builds.prioritise(key, f64::from(distance));
             }
         }
+        // Enumerating and sorting the neighbourhood is only useful if we can ask for a cell.
+        // Take arrivals and reprioritise existing requests first, even when the queue was full.
+        if self.asked.len() >= budget.out {
+            return Step { dropped, arrived };
+        }
         for (cell, distance) in self.layout.cells(focus, reach.load) {
             if self.asked.len() >= budget.out {
                 break;
@@ -402,6 +407,42 @@ mod tests {
 
     fn step(s: &mut Streamer<Grid>, b: &Fake, at: f32, reach: Reach, budget: Budget) -> Step<[i32; 2]> {
         s.update(b, [at, 0.0, 0.5], reach, budget, |_| Some(Square))
+    }
+
+    #[test]
+    fn a_full_queue_skips_the_search_until_an_install_frees_a_slot() {
+        struct Counted(Grid, std::cell::Cell<usize>);
+        impl Layout for Counted {
+            type Cell = [i32; 2];
+            fn cells(&self, focus: [f32; 3], radius: f32) -> Vec<(Self::Cell, f32)> {
+                self.1.set(self.1.get() + 1);
+                self.0.cells(focus, radius)
+            }
+            fn distance(&self, cell: Self::Cell, focus: [f32; 3]) -> f32 {
+                self.0.distance(cell, focus)
+            }
+            fn name(&self, cell: Self::Cell) -> String {
+                self.0.name(cell)
+            }
+        }
+        let b = Fake::default();
+        let mut s = Streamer::new("test", Counted(Grid { size: 10 }, Default::default()));
+        let budget = Budget { out: 1, installs: 1 };
+        let reach = Reach::new(25.0, 10.0);
+        let update = |s: &mut Streamer<Counted>, x| s.update(&b, [x, 0.0, 0.5], reach, budget, |_| Some(Square));
+        update(&mut s, 5.0);
+        assert_eq!(s.out(), 1);
+        let before = b.asked.borrow().clone();
+        let waiting = update(&mut s, 15.0);
+        assert_eq!(s.layout().1.get(), 1);
+        assert!(waiting.arrived.is_empty());
+        assert_ne!(*b.asked.borrow(), before);
+        b.finish_all();
+        let next = update(&mut s, 15.0);
+        assert_eq!(s.layout().1.get(), 2);
+        assert_eq!(next.arrived.len(), 1);
+        assert_eq!(s.out(), 1);
+        assert!(s.asked([10, 0]));
     }
 
     #[test]

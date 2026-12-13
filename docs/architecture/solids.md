@@ -36,7 +36,7 @@ Hull (box ∩ ≤ 6 planes) ─► faces ─► the town's meshes (drawn)
   leaves by the shortest straight way out of all of them, along one of their faces or up (up
   always gets out); and when its step is done it is in no solid: anything that left it in one
   (the terrain, a trunk) puts it back where the step began. Wall-walking keeps to the same rule
-  (`movement::motion::player_motion` checks the bodies it moved). Props are swept the same way, bounce off
+  (Shinobi Society's checks the bodies it moved). Props are swept the same way, bounce off
   what they meet as it faces, and roll off roofs.
 - **A step says where it looked.** `move_character` returns, with the wall it met, the box
   outside which it tested no solid (`Moved::looked`: where the body was held, what its slides,
@@ -55,9 +55,9 @@ Hull (box ∩ ≤ 6 planes) ─► faces ─► the town's meshes (drawn)
   the edge (a roof's slope, found from above), round an eave of up to a metre; a wider one is a
   ceiling. Every turn's path is checked tick by tick before it begins.
 - **Windows are wall until opened.** A window (`integra_settlement::Window`: its wall, its hole,
-  its outside) is part of its wall to bodies, shots, sight and wall-walking. Pressing interact (F)
-  facing one within reach and at vault height opens it: a quick pass (`windows`, a `Cling::WINDOW`
-  turn, 14 ticks) through its middle, crouched, onto the floor or ground behind, its whole path
+  its outside) is part of its wall to bodies, shots, sight and wall-walking. In Shinobi Society, pressing
+  interact (F) facing one within reach and at vault height opens it: a quick pass (14 ticks)
+  through its middle, crouched, onto the floor or ground behind, its whole path
   checked first against everything but that wall, which only that body ignores, only while it
   passes. The press is spent on it, so no interact skill also fires. The client draws the window
   sliding open and shut round the pass.

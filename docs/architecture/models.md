@@ -120,11 +120,10 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
   along its trail, and root motion out of clips. Clips are over any skeleton (a track per bone,
   stored and sampled four tracks at a time, structure of arrays as ozz-animation does), the
   humanoid's one profile of them. The canonical humanoid is one rig profile on this
-  core (`humanoid::profile`). The game's creatures are posed by one animator over it
-  (`games/shinobi-society/web/src/monsters/creature.rs`) from what the client's `Frame` draws of each
-  monster (on its clock, its phase's progress between the states either side, its `Timeline` read on
-  that state's ticks: `app/view.rs`'s `monster_views`), each body's rig, graph and key poses in
-  `data/creatures/`, with its procedural touches (`anim::procedural`: feet on the world's floor and the
+  core (`humanoid::profile`). Shinobi Society's creatures are posed by one animator over it
+  from what the client's `Frame` draws of each monster (on its clock, its phase's progress between
+  the states either side, its `Timeline` read on that state's ticks), each body's rig, graph and
+  key poses in the game's data, with its procedural touches (`anim::procedural`: feet on the world's floor and the
   body tilted to them, tails on springs, the head turned to its quarry). Nothing of it enters the
   simulation; posing allocates nothing per frame.
 - **Actions compose with locomotion.** Generic `ActionSet` data loads captured or authored clips;
@@ -206,8 +205,8 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
   tapered strips with generated strand textures in the model's atlas, combed so the highlight runs
   as one band).
 - **A beast's coat is a groom its mesh carries.** An imported mesh's glTF may hold locks rooted on
-  its skin (`mesh.extras.groom`, `gltf::MeshGroom`), made by the tool that made the mesh (the
-  Nue's `tools/monsters/nue_coat.py`): each with its points, its colours (the coat's under its
+  its skin (`mesh.extras.groom`, `gltf::MeshGroom`), made by the tool that made the mesh (a
+  script of the game's, for one of its beasts): each with its points, its colours (the coat's under its
   root), its width, strands and spread, and the two skin bones under its root with their blend.
   Baking resolves it onto the model (`hair::coat`) as a groom with no scalp: no ellipsoid, no
   cover, each lock's strands moving with its own bones (a strand point carries its root bone, the

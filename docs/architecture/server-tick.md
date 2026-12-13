@@ -2,12 +2,12 @@
 
 What a server does in one 60 Hz tick: the partitions it hosts, inputs, stepping, views, replication and saves.
 
-Shinobi Society runs at 60 ticks a second (`Game::TICK_HZ`); rules and level data are tuned in seconds,
-tick counts in `levels/twin-islands.json` are 60 Hz ticks.
+A game names its tick rate (`Game::TICK_HZ`): Shinobi Society runs at 60 ticks a second, its rules
+and level data tuned in seconds and the tick counts in its level files 60 Hz ticks.
 
 A server hosts the partitions its fleet's control plane gives it ([*A fleet of servers*](fleet.md)): of the
-game's own (`Hosting::partitions`: Shinobi Society's `realm`), the places its players founded (the
-villages, [*Identities, routing and moves*](identities.md)) and instances, or the one level `--level` names. Each
+game's own (`Hosting::partitions`: Shinobi Society's `realm`), the places its players founded
+([*Identities, routing and moves*](identities.md)) and instances, or the one level `--level` names. Each
 has its own `Authority`, recorder and clients, and all of them are driven by **one simulation
 thread** of their node, in a fixed order, so seating a newcomer and moving an actor from one
 partition to another of the same node are atomic with stepping and need no locks. The
@@ -114,8 +114,8 @@ because that changes while the client plays.
    and keeps what its viewers share in a `OnceLock`), so the step itself stays single-threaded
    and deterministic, recordings and replays are untouched, and every byte is what cutting the
    views one after another writes: a view depends on its world, its viewer and its cache, never
-   on the thread or the order (`tests/game/netcode.rs` checks every view of a fight, and its
-   signals, against the serial one).
+   on the thread or the order (Shinobi Society's netcode test checks every view of a fight, and
+   its signals, against the serial one).
    **The worker threads** (`integra_host::Pool`, `crates/host/src/pool.rs`; `--threads`, by
    default one for every core, the simulation thread among them) are made once, when the server
    starts, and sleep (parked: no spinning, no timer) until the simulation thread asks for them.
@@ -127,7 +127,7 @@ because that changes while the client plays.
    its tasks costs and of the longest task of a batch; a batch wakes a worker for every `GRAIN`
    (1 ms: a wake costs about 30 µs of CPU and 60 to 90 µs of waiting) of work it is expected
    to leave beside its longest task, which the simulation thread may as well run itself, and at
-   most one a task beyond the first: a batch of one, a village's views, a few light partitions
+   most one a task beyond the first: a batch of one, a small place's views, a few light partitions
    or one heavy partition beside light ones run right on the simulation thread, at no cost but
    a clock read a task, and a fight of forty has its views cut on every core. More threads buy
    a shorter tick, not a cheaper one (eight battles' steps measured 36 % of a core and a 4.9 ms
@@ -135,9 +135,8 @@ because that changes while the client plays.
    or `2`. Results are in task order whatever ran them, and a task's panic is the simulation
    thread's once the batch is over. No thread is made, and
    nothing is asked of the machine (`available_parallelism`), after the start. What those
-   threads allocate comes from jemalloc, the server binary's allocator (a game's server crate
-   names it, `games/shinobi-society/server/src/bin/server.rs`: no library does, and the browser
-   client keeps its own); glibc's malloc cost the same play about an eighth more CPU.
+   threads allocate comes from jemalloc, the server binary's allocator (a game's server binary
+   names it: no library does, and the browser client keeps its own); glibc's malloc cost the same play about an eighth more CPU.
    Views are not pipelined behind the next tick: a state still leaves at the end of its own tick,
    so its age, the `Moved`-before-new-state order and the writer's coalescing are as they were.
    Halving the states halves that per-client encode, and the client's restore and comparison of
@@ -166,8 +165,8 @@ because that changes while the client plays.
    (`snapshot_bytes_unread_per_s`). A baseline the tokens say nothing of (a restarted cache, a
    snapshot from elsewhere) is read, as before. What goes on the wire is byte for byte what
    reading everything writes: `integra_protocol::reference` keeps that encoder, and the
-   protocol's tests, `tests/game/netcode.rs` and `netcode -- --verify` encode every state of a
-   fight both ways and compare. Signals are
+   protocol's tests, and Shinobi Society's netcode test and big-fight bench (`--verify`), encode
+   every state of a fight both ways and compare. Signals are
    queued beside content and never dropped: a state the writer drops hands its signals to the next
    one it writes, and a move drops the waiting ones with the states of the place left.
    Full states start the connection, recover on `Resync` and start
@@ -225,7 +224,7 @@ because that changes while the client plays.
    client and in total.
 
 **Definitions are content too.** Most of a fresh world's bytes were tables that never change in
-play: a village's 43.7 KB snapshot held 34 KB of skills, cards, the elements' rules and the prop
+play: a Shinobi Society village's 43.7 KB snapshot held 34 KB of skills, cards, the elements' rules and the prop
 and monster kinds, spawned as entities at tick 0, so every state cost every client its share of
 them (diffed per client on the server, restored and forked on the client). A schema now registers
 such rows as **tables** (`SchemaBuilder::table`, `Rules::table`; `kernel::table`): each table is
@@ -241,8 +240,8 @@ state: `World::set_table` / `edit_table` (the dev toolkit's `define`, `--set
 table/<TABLE>/<ROW>:field=…`, tests) make a new table node and point the world at a new root,
 deterministically and identically on a server, its clients and in a replay; the state hash covers
 the root, so the tables. `inspect` shows them under `"tables"`, `integra schema` lists them.
-Small per-world resources that a level sets or the rules change in play (`Tuning`, `MeleeTuning`,
-`Leveling`, a level's `Loadout`, the `Realm`, the elements' `Settings`) stay components: a few
+Small per-world resources that a level sets or the rules change in play (in Shinobi Society its
+tunings, its levelling, a level's loadout, the realm, the elements' settings) stay components: a few
 hundred bytes, read more often than anything.
 
 **Settings.** The numbers and lists a feature reads from a data file of its own (a contract's caps,
@@ -256,8 +255,8 @@ from its first tick, a fork can be retuned alone, a replay says by its hash whic
 by, and what follows the data while a server runs reloads each from its file in every world
 (`Setting::FILE`, `Rules::setting_files`: checked before anything is written). A process-wide
 `LazyLock` of numbers is none of that: only what checks build data against itself (a contract
-over every kind's file) reads the build's. On the bandwidth bench's 20-bot village (`cargo
-bench -p shinobi-society --bench bandwidth`) a full state went from 88.6 to 50.5 KB (18.3 to 9.0 KB
+over every kind's file) reads the build's. On Shinobi Society's bandwidth bench (a village of
+20 bots) a full state went from 88.6 to 50.5 KB (18.3 to 9.0 KB
 with LZ4), the mean update from 1087 to 995 B, a client's restore of a state from 119 to 72 µs and
 the server's view of it from 74 to 43 µs.
 
@@ -323,7 +322,7 @@ what the world drawn names entity by entity (`World::named`: the very `Rules::ne
 the rules' closure walks, so whatever an actor carries or a spawner can put in play needs no
 second declaration), each entity's definitions at how near the game says the entity is (on screen,
 within reach, far off: by its body or, with none, the place its own state keeps, a smoke cloud's or
-a trap's, `world::whereabouts`; a resource's soon), followed through `Def::needs` (`World::closure_of`, a
+a trap's; a resource's soon), followed through `Def::needs` (`World::closure_of`, a
 definition taking the soonest need of whatever names it), every other definition the world holds
 at `Later`, and the roots the client adds itself (`Wants::add`, `Wants::def`: what is always
 shown, the player's own kit now, what the next place can spawn, read from the libraries while the
@@ -364,7 +363,7 @@ from `Partition::step_watched`): after each system that ran it compares every co
 and where it moved, its digest (`World::column_digest`), counting per system and column the
 writes that changed the bytes and those that did not. It costs a digest of each column a system
 stamped, so it runs in tests, benches and the CLI, never in a server's tick (`Schedule::run` is
-untouched by it). A game holds its rules to it: Shinobi Society's `tests/game/rule_writes.rs`
+untouched by it). A game holds its rules to it: Shinobi Society's rule-writes test
 plays a busy level (players, monsters, an Earth Wall, a channel, a storm) audited and fails on a
 system that rewrites a column for nothing on more than an occasional tick. What changes with time
 is stored as the tick it began or ends (a monster's mood, an earth wall's crumbling, a channel's
@@ -404,7 +403,7 @@ the hash) of the full path it replaces:
   stamp, the same key), filtering only what is its alone, and marking what it took with the
   token the shared cache wrote it under (`SectionMark`: one process-wide counter, so a token
   names the same bytes in every cache). In Shinobi Society the group is a side
-  (a battle's team, a party; `visibility`), whose members see what any of them sees.
+  (a battle's team, a party), whose members see what any of them sees.
 - **The client's restore** (`World::restore`, in place). A column that already holds what the
   state does is left as it is, stamp and all; one whose rows are the same entities has only its
   values overwritten; the rest are loaded. The world is byte for byte what a fresh restore makes.
@@ -438,8 +437,8 @@ what it was worked out from (the values, or the stamps of the columns read, name
 `World::stamps` so a key cannot leave one out) and uses it only where that is the same again, so a
 world stepped with what it holds or with none is the same to the bit, and bounds what it keeps.
 The game keeps the steps that change nothing there (`integra_physics::rest`: a monster's, a
-player's, a prop's), and that a pass changed nothing (`villages::gates`, the furnishings'
-keeping). The kernel keeps one thing there of its own: an index for `World::find_by`, which finds
+player's, a prop's), and that a pass changed nothing (in Shinobi Society, a village's gates, the
+furnishings' keeping). The kernel keeps one thing there of its own: an index for `World::find_by`, which finds
 an entity by a key worked out from one of its components (`Keyed`: a player by their account, a
 resident by theirs) as a scan in id order would, in a binary search, checking the index against
 the column only when its stamp moved and making it again only when its keys did.
@@ -454,8 +453,8 @@ process-wide list of 32 per cache, as the game kept by hand, made every overlay 
 tick once 40 partitions were asked in turn: 1.3 µs a world asked for its blocks and ground,
 0.2 µs now).
 
-`Sections::untracked` checks the stamps against the bytes. The kernel storage test exercises random histories and compares cached views, restored worlds and kept sections against full snapshots; the hash test does the same for the kept digests. The state hash, on the mechanisms bench
-(`cargo bench -p shinobi-society --bench mechanisms`; means per call over 30 simulated seconds of
+`Sections::untracked` checks the stamps against the bytes. The kernel storage test exercises random histories and compares cached views, restored worlds and kept sections against full snapshots; the hash test does the same for the kept digests. The state hash, on Shinobi Society's mechanisms bench
+(means per call over 30 simulated seconds of
 20 bots, release, a shared machine; of 194 sections a tick changes 12 to 18, holding 29 to 72 of
 the world's 63 to 109 KB):
 
@@ -469,9 +468,8 @@ What is left after a tick is about a third finding out what changed and building
 rows of the unsorted columns a rule wrote (which a snapshot or a view of the same tick would
 build instead: after a snapshot the hash is 7.2 µs, 10.8 µs, 14.6 µs) and the rest digesting,
 spread over the changed sections rather than held by a few large ones, so digests are not kept
-below the column. On the bandwidth bench
-(`cargo bench -p shinobi-society --bench bandwidth`, `-- --level <id>` for a level of the game;
-medians, release, a shared machine; measured on the hamlet Sasame Hollow), the 20-bot village and the hamlet:
+below the column. On Shinobi Society's bandwidth bench
+(medians, release, a shared machine), its 20-bot village and one of its hamlets:
 
 | per state | full path (before) | now |
 |---|---|---|
@@ -527,8 +525,8 @@ one command late, which the server folds into the next).
 Nothing on the client assumes a state per tick. Its timeline measures how far apart states come
 (the smallest gap between consecutive states' ticks over its window) and plays back that many
 ticks, not one, behind the latest arrival, so it always has the next state to interpolate to; the
-ticks in between are drawn from the history the states carry (Shinobi Society's `lag::Trail`),
-not invented. A bot behind a simulated link sees as far behind as such a client
+ticks in between are drawn from the history the states carry (in Shinobi Society, a trail of each
+body's recent places), not invented. A bot behind a simulated link sees as far behind as such a client
 (`Link::seen_behind`, given the state interval by `Authority::set_state_interval`), and paces and
 holds its commands by the client's own rate control (`integra_client::pace`) over both ways of its
 link. Recordings

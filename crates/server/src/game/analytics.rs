@@ -1,7 +1,6 @@
-//! What the simulation thread tells analytics (`integra_analytics`,
-//! `games/shinobi-society/docs/tooling/analytics.md`): the facts the rules emitted in each step,
-//! where the players are every [`WHERE_EVERY`] ticks, how each session ended, moves between
-//! partitions, and how analytics itself is doing once a minute.
+//! What the simulation thread tells analytics (`integra_analytics`, `docs/architecture/analytics.md`):
+//! the facts the rules emitted in each step, where the players are every [`WHERE_EVERY`] ticks, how
+//! each session ended, moves between partitions, and how analytics itself is doing once a minute.
 //!
 //! Each is an event offered to the sink, which never waits: what this costs a tick is reading the
 //! signals of the partitions that stepped and making an event of each fact, which is none on most

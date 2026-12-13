@@ -1271,10 +1271,9 @@ mod tests {
     }
 
     /// What a battlefield's towers and crystals build of their guides in a frame, timed natively,
-    /// part by part (the pieces `games/shinobi-society/web/src/pvp/towers.rs` and `crystals.rs`
-    /// draw, over a made-up rolling ground), with a hash of the first frame built so a change meant
-    /// to draw the same can be checked to: `cargo test -p integra-render --lib
-    /// guides::tests::battlefield_cost -- --ignored --nocapture`.
+    /// part by part (the pieces a game's towers and crystals draw, over a made-up rolling ground),
+    /// with a hash of the first frame built so a change meant to draw the same can be checked to:
+    /// `cargo test -p integra-render --lib guides::tests::battlefield_cost -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn battlefield_cost() {

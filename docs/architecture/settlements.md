@@ -61,8 +61,7 @@ Planned { land (graded, painted), town } ─► scatter_avoiding(town.built) ─
   piecewise-planar section, so curved roofs are a few exact slabs; its `Surface` hook carries the
   curve to presentation); `Blocks` is its own style, every
   archetype a plain block, what tools preview a plan with (`integra terrain --settlement`). Shinobi
-  Society's style is `games/shinobi-society/architecture` (its buildings:
-  `games/shinobi-society/docs/villages/buildings.md`), whose forms interpret an architectural
+  Society's style is a crate of the game's, whose forms interpret an architectural
   language the recipe names (`"language"`, a data file of the game's: how buildings are massed,
   walled, roofed and ornamented).
 - **Pieces and decor.** What a style builds are **pieces**, convex hulls of a material (a box, or
@@ -85,7 +84,7 @@ Planned { land (graded, painted), town } ─► scatter_avoiding(town.built) ─
   flight's frame). Only clients and tools **dress** a building (`Settlement::dress`, which runs
   `Style::dress`: by default its hooks in order), lazily, a chunk at a time as it comes near the
   camera, with any float math; randomness comes from the building's stable key
-  (`Dresser::random`), so every client draws the same village. Dressing yields `Dressed`: decor,
+  (`Dresser::random`), so every client draws the same town. Dressing yields `Dressed`: decor,
   each with the piece it goes with (drawn while that piece stands, so a damaged building keeps
   the decor of what still stands), and each window's panels by its window. The server never
   dresses, nor does a browser's page (its workers do, which hold the map with its hooks; a town
@@ -137,7 +136,7 @@ Planned { land (graded, painted), town } ─► scatter_avoiding(town.built) ─
   town is no edits: nothing kept, nothing sent.
 - **Engine and game.** `integra-settlement` knows roads, lots, foundations, archetypes and
   materials by name, and what a material is `"as"` to the game; the game names them
-  (`games/shinobi-society/data/settlements/`), builds them in its style, maps materials to its own
+  (in its data's town recipes), builds them in its style, maps materials to its own
   (health, burning) and decides what touching a building does. Life is data too: homes with residents, workplaces,
   gathering places, pastures and wild places (`Anchor`s) for the people and animals to come.
 - **Feedback is part of the format.** `integra terrain BIOME --settlement TOWN --map --view`

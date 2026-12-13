@@ -82,7 +82,6 @@ fn reused_clouds_draw_what_the_full_march_draws() {
     };
     let open = |settings: Settings| match pollster::block_on(Renderer::headless(width as u32, height as u32, settings)) {
         Ok(renderer) => {
-            let renderer = Box::leak(Box::new(renderer));
             renderer.capture_errors();
             Some(renderer)
         }
@@ -91,15 +90,6 @@ fn reused_clouds_draw_what_the_full_march_draws() {
             None
         }
     };
-    let Some(on) = open(base) else { return };
-    if on.tier() < Tier::High {
-        assert!(!on.settings().cloud_reuse && on.targets.clouds.is_none(), "cloud reuse is `High`'s");
-        return;
-    }
-    let Some(off) = open(Settings { cloud_reuse: false, ..base }) else { return };
-    assert!(on.settings().cloud_reuse && on.targets.clouds.is_some() && on.pipelines.cloud_march.is_some());
-    assert!(off.targets.clouds.is_none() && off.pipelines.cloud_march.is_none() && off.pipelines.sky_reused.is_none());
-    assert!(!off.pipelines.shaders.contains_key(crate::clouds::MODULE), "the clouds' module while reuse is off");
     let block = [Instance::new([0.6, 3.2, -6.0], [0.7, 0.7, 0.7], [0.75, 0.3, 0.2])];
     let eye = [0.0, 2.0, 0.0];
     let draw = |renderer: &mut Renderer, frame: &Frame| {
@@ -107,25 +97,71 @@ fn reused_clouds_draw_what_the_full_march_draws() {
         renderer.read_image().expect("reads back")
     };
     let cycle = crate::clouds::CYCLE as usize;
+    // Where the camera looks each frame: standing still (the first frame marches every pixel, the
+    // rest a quarter each), then turning (and the clouds drifting), each frame taking most of its
+    // clouds from the one before.
+    let still_frames = cycle + 2;
+    let (mut yaw, mut time) = (0.0, 0.0);
+    let mut views = vec![(yaw, time); still_frames];
+    for _ in 0..10 {
+        yaw += 0.03;
+        time += 1.0 / 60.0;
+        views.push((yaw, time));
+    }
+    // Then standing still again, and a cut (a half turn).
+    let frame = cloudy(eye, yaw, time, &block);
+    let cut = cloudy(eye, yaw + 3.0, time, &block);
+    // Stills march every pixel at full resolution, whatever came before.
+    let still = |renderer: &mut Renderer| renderer.render_image(&frame).expect("draws a still");
 
-    // Standing still: the first frame marches every pixel, the rest a quarter each.
+    // One renderer at a time (each holds its own pipelines), each drawing its frames in the order
+    // the comparisons take them: the full march first, then a fresh renderer with reuse, then the
+    // renderer with reuse whose frames are compared with theirs.
+    let Some(mut off) = open(Settings { cloud_reuse: false, ..base }) else { return };
+    if off.tier() < Tier::High {
+        drop(off);
+        let Some(on) = open(base) else { return };
+        assert!(!on.settings().cloud_reuse && on.targets.clouds.is_none(), "cloud reuse is `High`'s");
+        return;
+    }
+    assert!(off.targets.clouds.is_none() && off.pipelines.cloud_march.is_none() && off.pipelines.sky_reused.is_none());
+    assert!(!off.pipelines.shaders.contains_key(crate::clouds::MODULE), "the clouds' module while reuse is off");
+    // Each view marched in full, and where the box hides the sky in it.
+    let mut full = Vec::new();
+    for (k, &(yaw, time)) in views.iter().enumerate() {
+        let b = draw(&mut off, &cloudy(eye, yaw, time, &block));
+        let mask = covered(&b, &draw(&mut off, &cloudy(eye, yaw, time, &[])), width, height);
+        if k < still_frames {
+            assert!(mask.iter().filter(|&&m| m).count() > 100, "the box is in view");
+            assert!(!off.frame_stats().passes.iter().any(|p| p.pass == "clouds"));
+        }
+        full.push((b, mask));
+    }
+    let full_still = still(&mut off);
+    assert!(off.take_errors().is_empty(), "{:?}", off.take_errors());
+    drop(off);
+
+    let Some(mut fresh) = open(base) else { return };
+    let (reference, cut_reference) = (draw(&mut fresh, &frame), draw(&mut fresh, &cut));
+    assert!(fresh.take_errors().is_empty(), "{:?}", fresh.take_errors());
+    drop(fresh);
+
+    let Some(mut on) = open(base) else { return };
+    assert!(on.settings().cloud_reuse && on.targets.clouds.is_some() && on.pipelines.cloud_march.is_some());
     let mut first = Vec::new();
-    for k in 0..cycle + 2 {
-        let frame = cloudy(eye, 0.0, 0.0, &block);
-        let (a, b) = (draw(on, &frame), draw(off, &frame));
-        let mask = covered(&b, &draw(off, &cloudy(eye, 0.0, 0.0, &[])), width, height);
-        assert!(mask.iter().filter(|&&m| m).count() > 100, "the box is in view");
-        let (mean, most, missed) = sky_difference(&a, &b, &mask);
+    for (k, (&(yaw, time), (b, mask))) in views.iter().zip(&full).enumerate().take(still_frames) {
+        let a = draw(&mut on, &cloudy(eye, yaw, time, &block));
+        let (mean, most, missed) = sky_difference(&a, b, mask);
         eprintln!("still frame {k}: mean {mean:.3}, most {most}, missed {missed:.4}");
         if k == 0 {
             write_cloud_images(
-                &[("full-march", &b), ("reused", &a), ("difference-x8", &difference_image(&a, &b, 8.0))],
+                &[("full-march", b), ("reused", &a), ("difference-x8", &difference_image(&a, b, 8.0))],
                 width as u32,
                 height as u32,
             );
         }
         assert!(mean < CLOUD_MEAN && most <= CLOUD_MOST && missed < CLOUD_MISSED, "still frame {k}: the sky differs by {mean} (most {most}, {missed} missed)");
-        let box_off = a.chunks(4).zip(b.chunks(4)).zip(&mask).filter(|((p, q), m)| **m && p != q).count();
+        let box_off = a.chunks(4).zip(b.chunks(4)).zip(mask).filter(|((p, q), m)| **m && p != q).count();
         assert_eq!(box_off, 0, "still frame {k}: the box differs in {box_off} pixels");
         if k == 0 {
             first = a;
@@ -133,56 +169,39 @@ fn reused_clouds_draw_what_the_full_march_draws() {
             assert!(a == first, "still frame {k}: a still camera's clouds change");
         }
         assert!(on.frame_stats().passes.iter().any(|p| p.pass == "clouds"), "the clouds marched in their own pass");
-        assert!(!off.frame_stats().passes.iter().any(|p| p.pass == "clouds"));
     }
-
-    // Turning (and the clouds drifting): each frame takes most of its clouds from the one before.
-    let mut yaw = 0.0;
-    let mut time = 0.0;
-    for k in 0..10 {
-        yaw += 0.03;
-        time += 1.0 / 60.0;
-        let frame = cloudy(eye, yaw, time, &block);
-        let (a, b) = (draw(on, &frame), draw(off, &frame));
-        let mask = covered(&b, &draw(off, &cloudy(eye, yaw, time, &[])), width, height);
-        let (mean, most, missed) = sky_difference(&a, &b, &mask);
+    for (k, (&(yaw, time), (b, mask))) in views.iter().zip(&full).skip(still_frames).enumerate() {
+        let a = draw(&mut on, &cloudy(eye, yaw, time, &block));
+        let (mean, most, missed) = sky_difference(&a, b, mask);
         eprintln!("turning frame {k}: mean {mean:.3}, most {most}, missed {missed:.4}");
         if k == 9 {
             write_cloud_images(
-                &[("turning-full-march", &b), ("turning-reused", &a), ("turning-difference-x8", &difference_image(&a, &b, 8.0))],
+                &[("turning-full-march", b), ("turning-reused", &a), ("turning-difference-x8", &difference_image(&a, b, 8.0))],
                 width as u32,
                 height as u32,
             );
         }
         assert!(mean < CLOUD_MEAN && most <= CLOUD_MOST && missed < CLOUD_MISSED, "turning frame {k}: the sky differs by {mean} (most {most}, {missed} missed)");
-        let box_off = a.chunks(4).zip(b.chunks(4)).zip(&mask).filter(|((p, q), m)| **m && p != q).count();
+        let box_off = a.chunks(4).zip(b.chunks(4)).zip(mask).filter(|((p, q), m)| **m && p != q).count();
         assert_eq!(box_off, 0, "turning frame {k}: the box smears over {box_off} pixels");
     }
 
     // Standing still again: once every pixel has been marched since, the clouds are what a
     // renderer marching every pixel at once draws.
-    let Some(fresh) = open(base) else { return };
-    let frame = cloudy(eye, yaw, time, &block);
-    let reference = draw(fresh, &frame);
     let mut settled = Vec::new();
     for _ in 0..cycle {
-        settled = draw(on, &frame);
+        settled = draw(&mut on, &frame);
     }
     assert!(settled == reference, "settled clouds differ by {}", mean_difference(&settled, &reference));
 
-    // A cut (a half turn) marches every pixel at once.
-    let cut = cloudy(eye, yaw + 3.0, time, &block);
-    assert!(draw(on, &cut) == draw(fresh, &cut), "a cut keeps history");
+    // A cut marches every pixel at once.
+    assert!(draw(&mut on, &cut) == cut_reference, "a cut keeps history");
 
-    // Stills march every pixel at full resolution, whatever came before.
-    let still = |renderer: &mut Renderer| renderer.render_image(&frame).expect("draws a still");
-    let (a, b) = (still(on), still(off));
-    assert!(a == b, "stills differ by {} with reuse", mean_difference(&a, &b));
-    draw(on, &cut);
-    assert!(still(on) == a, "a still depends on the frames before it");
-    for renderer in [on, off, fresh] {
-        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
-    }
+    let a = still(&mut on);
+    assert!(a == full_still, "stills differ by {} with reuse", mean_difference(&a, &full_still));
+    draw(&mut on, &cut);
+    assert!(still(&mut on) == a, "a still depends on the frames before it");
+    assert!(on.take_errors().is_empty(), "{:?}", on.take_errors());
 }
 
 /// Before and after: a cloudy sky at a screen's proportions, marched at full resolution and with
@@ -194,8 +213,7 @@ fn cloud_reuse_before_and_after() {
     let (width, height) = (640u32, 360u32);
     let base = Settings { shadow_resolution: 512, image_samples: 1, ..Settings::default() };
     let open = |settings| pollster::block_on(Renderer::headless(width, height, settings));
-    let (Ok(on), Ok(off)) = (open(base), open(Settings { cloud_reuse: false, ..base })) else { return };
-    let (on, off) = (Box::leak(Box::new(on)), Box::leak(Box::new(off)));
+    let (Ok(mut on), Ok(mut off)) = (open(base), open(Settings { cloud_reuse: false, ..base })) else { return };
     if !on.settings().cloud_reuse {
         return eprintln!("skipped: no cloud reuse at {:?}", on.tier());
     }
@@ -220,12 +238,12 @@ fn cloud_reuse_before_and_after() {
         let mut times = Vec::new();
         let steps = (yaw / 0.01f32).round() as usize;
         for k in 0..crate::clouds::CYCLE as usize + steps {
-            reused = timed(on, &shot((k.saturating_sub(crate::clouds::CYCLE as usize - 1)) as f32 * 0.01));
+            reused = timed(&mut on, &shot((k.saturating_sub(crate::clouds::CYCLE as usize - 1)) as f32 * 0.01));
             times.push(reused.1);
         }
         // (Once to warm up, so the time is a frame's like the others'.)
-        timed(off, &shot(yaw));
-        let full = timed(off, &shot(yaw));
+        timed(&mut off, &shot(yaw));
+        let full = timed(&mut off, &shot(yaw));
         let (mean, most, missed) = sky_difference(&reused.0, &full.0, &vec![false; (width * height) as usize]);
         eprintln!(
             "{name}: mean {mean:.3}, most {most}, share off by more than {CLOUD_NEAR}: {missed:.4}; frame ms with reuse {:?}, full march {:.0}",

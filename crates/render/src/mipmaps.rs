@@ -408,16 +408,16 @@ mod tests {
 
     #[test]
     fn gpu_mips_preserve_semantics_odd_borders_and_cancelling_normals() {
-        // The headless renderer's device (on integra-webgl with `INTEGRA_BACKEND=webgl`), leaked as
-        // the pixel tests leak theirs.
-        let renderer = match pollster::block_on(crate::Renderer::headless(1, 1, crate::Settings::default())) {
-            Ok(renderer) => Box::leak(Box::new(renderer)),
+        // The headless renderer's device (on integra-webgl with `INTEGRA_BACKEND=webgl`), without the
+        // renderer's own pipelines.
+        let gpu = match pollster::block_on(crate::Gpu::headless(1, 1)) {
+            Ok(gpu) => gpu,
             Err(error) => {
                 eprintln!("skipped: {error}");
                 return;
             }
         };
-        let (device, queue) = (&renderer.device, &renderer.queue);
+        let (device, queue) = (&gpu.device, &gpu.queue);
         for tier in [Tier::High, Tier::Fallback] {
             let filter = Mipmaps::new(device, tier);
             for coherent in [false, true] {

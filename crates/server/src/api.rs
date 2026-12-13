@@ -43,10 +43,10 @@
 //! first upload must start with the journal's header; the newest [`JOURNALS_KEPT`] journals are
 //! kept, each up to [`MAX_JOURNAL_BYTES`].
 //!
-//! `POST /api/events` is anyone's: a browser's analytics (`www/analytics.js`,
-//! `games/shinobi-society/docs/tooling/analytics.md`), lines of `{"t", "kind", "device", "page",
-//! "props"}` (at most [`MAX_EVENTS_BYTES`], [`MAX_EVENTS_LINES`] of them), with the page's session
-//! token when it has one, which says whose they are. Each line goes to analytics as it is offered
+//! `POST /api/events` is anyone's: a browser's analytics, sent by the game's page
+//! (`docs/architecture/analytics.md`), lines of `{"t", "kind", "device", "page", "props"}` (at
+//! most [`MAX_EVENTS_BYTES`], [`MAX_EVENTS_LINES`] of them), with the page's session token when it
+//! has one, which says whose they are. Each line goes to analytics as it is offered
 //! there (never waited for); one that is not an event is skipped. The answer is always 202 and
 //! empty, whatever became of them: nothing a page does waits on analytics. An address sending
 //! faster than [`EVENTS_PER_SECOND`] batches a second (past a burst of [`EVENTS_BURST`]) has the

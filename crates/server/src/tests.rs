@@ -26,7 +26,7 @@ use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::toy::{self, ARRIVAL, FIGHT, GO, PEACE, PRESS, Press, RELAY, SETTLE, State, TALLY, Toy};
+use integra_toy::{self as toy, ARRIVAL, FIGHT, GO, PEACE, PRESS, Press, RELAY, SETTLE, State, TALLY, Toy};
 use integra_protocol::{Listed, ScreenAsk, Screening};
 use crate::{Args, Stop};
 use integra_cluster::Epoch;
@@ -50,10 +50,10 @@ struct Running {
 }
 
 impl Running {
-    /// Every server of these tests plays by the game's data where it was built (one process has
+    /// Every server of these tests plays by the toy's data (`integra_toy::ROOT`: one process has
     /// one, `integra_data`).
     fn start(args: Vec<String>) -> Running {
-        let data = format!("--data={}", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data"));
+        let data = format!("--data={}", integra_toy::ROOT);
         let args = Args::parse_from(["integra-server".to_string(), data].into_iter().chain(args));
         // All toy nodes serve the same assets. Prepare them once, outside the deadlines
         // for opening the control link and registering a node.
@@ -313,7 +313,7 @@ async fn node_id(addr: SocketAddr) -> Option<u64> {
 
 /// The fingerprint of the data every server here plays by, which a client names.
 fn data_fingerprint() -> u64 {
-    integra_data::get_or_load(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data")).fingerprint(integra_data::MAIN).expect("the main part")
+    integra_data::get_or_load(integra_toy::ROOT).fingerprint(integra_data::MAIN).expect("the main part")
 }
 
 /// A client of the toy game.

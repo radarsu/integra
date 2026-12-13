@@ -1,52 +1,8 @@
-use bytemuck::{Pod, Zeroable};
-use integra_kernel::{ActorCommand, ActorId, Bot, Game, Partition, Schedule, Schema, World};
-use serde::{Deserialize, Serialize};
+use integra_kernel::{ActorId, Game, Partition};
+use integra_toy::{Press, Toy};
 
 use crate::Authority;
 use crate::authority::{KEEP_AFTER_COLLAPSE, MAX_QUEUE, STALL_SECONDS};
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable, Serialize, Deserialize)]
-struct Press {
-    buttons: u32,
-    value: u32,
-}
-
-struct Toy;
-
-struct Idle;
-
-impl Bot<Press> for Idle {
-    fn think(&mut self, _: &World, _: ActorId) -> Press {
-        Press::default()
-    }
-}
-
-impl Game for Toy {
-    type Command = Press;
-    const NAME: &'static str = "toy";
-    const TICK_HZ: u32 = 20;
-
-    fn schema() -> Schema {
-        Schema::builder().build()
-    }
-    fn schedule() -> Schedule<Press> {
-        Schedule::new()
-    }
-    fn init(_: &mut World, _: u64) {}
-    fn last_commands(_: &World) -> Vec<ActorCommand<Press>> {
-        Vec::new()
-    }
-    fn stalled(command: Press) -> Press {
-        Press { buttons: 0, ..command }
-    }
-    fn coalesce(dropped: Press, kept: Press) -> Press {
-        Press { buttons: dropped.buttons | kept.buttons, ..kept }
-    }
-    fn bot(_: ActorId, _: u64) -> Box<dyn Bot<Press>> {
-        Box::new(Idle)
-    }
-}
 
 fn authority() -> (Authority<Toy>, ActorId) {
     let mut authority = Authority::new(Partition::new(0));
@@ -68,17 +24,17 @@ fn collapse_keeps_newest_and_carries_every_dropped_press() {
     let count = MAX_QUEUE as u32 + 1;
     for seq in 1..=count {
         // Each command presses a button of its own.
-        authority.submit(actor, seq, Press { buttons: 1 << (seq - 1), value: seq }, 0.0);
+        authority.submit(actor, seq, Press { buttons: 1 << (seq - 1), arg: seq }, 0.0);
     }
     assert_eq!(authority.queued(actor) as usize, KEEP_AFTER_COLLAPSE);
     let first_kept = count - KEEP_AFTER_COLLAPSE as u32 + 1;
     let first = applied(&mut authority, actor);
-    assert_eq!(first.value, first_kept);
+    assert_eq!(first.arg, first_kept);
     assert_eq!(first.buttons, (1 << first_kept) - 1, "every dropped press and its own");
     assert_eq!(authority.acked(actor), first_kept);
     for seq in first_kept + 1..=count {
         let next = applied(&mut authority, actor);
-        assert_eq!(next, Press { buttons: 1 << (seq - 1), value: seq });
+        assert_eq!(next, Press { buttons: 1 << (seq - 1), arg: seq });
         assert_eq!(authority.acked(actor), seq);
     }
 }
@@ -86,12 +42,12 @@ fn collapse_keeps_newest_and_carries_every_dropped_press() {
 #[test]
 fn duplicates_and_stale_seqs_are_ignored() {
     let (mut authority, actor) = authority();
-    authority.submit(actor, 2, Press { buttons: 0, value: 2 }, 0.0);
-    authority.submit(actor, 2, Press { buttons: 0, value: 20 }, 0.0);
-    authority.submit(actor, 1, Press { buttons: 0, value: 1 }, 0.0);
+    authority.submit(actor, 2, Press { buttons: 0, arg: 2 }, 0.0);
+    authority.submit(actor, 2, Press { buttons: 0, arg: 20 }, 0.0);
+    authority.submit(actor, 1, Press { buttons: 0, arg: 1 }, 0.0);
     assert_eq!(authority.queued(actor), 1);
-    assert_eq!(applied(&mut authority, actor).value, 2);
-    authority.submit(actor, 2, Press { buttons: 0, value: 21 }, 0.0);
+    assert_eq!(applied(&mut authority, actor).arg, 2);
+    authority.submit(actor, 2, Press { buttons: 0, arg: 21 }, 0.0);
     assert_eq!(authority.queued(actor), 0);
 }
 
@@ -99,10 +55,10 @@ fn duplicates_and_stale_seqs_are_ignored() {
 fn one_command_per_tick() {
     let (mut authority, actor) = authority();
     for seq in 1..=3 {
-        authority.submit(actor, seq, Press { buttons: 0, value: seq }, 0.0);
+        authority.submit(actor, seq, Press { buttons: 0, arg: seq }, 0.0);
     }
     for seq in 1..=3 {
-        assert_eq!(applied(&mut authority, actor).value, seq);
+        assert_eq!(applied(&mut authority, actor).arg, seq);
         assert_eq!(authority.queued(actor), 3 - seq as u16);
     }
 }
@@ -110,7 +66,7 @@ fn one_command_per_tick() {
 #[test]
 fn late_repeats_then_stalls_then_recovers() {
     let (mut authority, actor) = authority();
-    let held = Press { buttons: 0b101, value: 7 };
+    let held = Press { buttons: 0b101, arg: 7 };
     authority.submit(actor, 1, held, 1.0);
     assert_eq!(applied(&mut authority, actor), held);
     assert_eq!(authority.buffered(actor, 1.5), Some(0.5));
@@ -119,7 +75,7 @@ fn late_repeats_then_stalls_then_recovers() {
         assert_eq!(authority.buffered(actor, 2.0), None);
     }
     assert_eq!(applied(&mut authority, actor), Toy::stalled(held), "stalled: it comes to rest");
-    let back = Press { buttons: 0b10, value: 8 };
+    let back = Press { buttons: 0b10, arg: 8 };
     authority.submit(actor, 2, back, 3.0);
     assert_eq!(applied(&mut authority, actor), back);
     assert_eq!(authority.acked(actor), 2);
@@ -129,7 +85,7 @@ fn late_repeats_then_stalls_then_recovers() {
 #[test]
 fn commands_late_for_repeated_ticks_fold_into_the_next_and_keep_its_tick() {
     let (mut authority, actor) = authority();
-    let press = |seq: u32| Press { buttons: 1 << seq, value: seq };
+    let press = |seq: u32| Press { buttons: 1 << seq, arg: seq };
     authority.submit(actor, 1, press(1), 0.0);
     assert_eq!(applied(&mut authority, actor), press(1));
     // Commands 2 to 4 held back by the link: three ticks repeat 1.
@@ -141,7 +97,7 @@ fn commands_late_for_repeated_ticks_fold_into_the_next_and_keep_its_tick() {
         authority.submit(actor, seq, press(seq), 1.0);
     }
     let caught_up = applied(&mut authority, actor);
-    assert_eq!(caught_up.value, 5, "the command meant for this tick goes on it");
+    assert_eq!(caught_up.arg, 5, "the command meant for this tick goes on it");
     assert_eq!(caught_up.buttons, 0b111100, "with every press of the late ones");
     assert_eq!((authority.acked(actor), authority.queued(actor)), (5, 0));
     // A late command that comes alone is applied as it is: nothing to fold it into.
@@ -173,10 +129,8 @@ fn idle_only_with_nothing_to_do() {
 /// none: a process without data).
 #[test]
 fn a_run_is_replayed_only_under_the_data_it_was_played_by() {
-    let current = format!(
-        "{:016x}",
-        integra_data::get_or_load(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data")).fingerprint(integra_data::MAIN).unwrap()
-    );
+    let current =
+        format!("{:016x}", integra_data::get_or_load(integra_toy::ROOT).fingerprint(integra_data::MAIN).unwrap());
     let dir = std::env::temp_dir().join(format!("integra-host-data-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let partition = Partition::<Toy>::new(0);
@@ -210,7 +164,7 @@ fn record(dir: &std::path::Path, start: u64, ticks: u64, every: u64) -> Vec<u8> 
     let mut recorder = crate::Recorder::create(dir, &partition, None, every, "test").unwrap();
     for i in 0..ticks {
         let mut input = integra_kernel::TickInput::new(partition.tick());
-        input.set_command(ActorId(1), Press { buttons: 1, value: i as u32 });
+        input.set_command(ActorId(1), Press { buttons: 1, arg: i as u32 });
         partition.step(&input);
         recorder.record(&input, &partition).unwrap();
     }

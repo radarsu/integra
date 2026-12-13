@@ -90,8 +90,6 @@ mod telemetry;
 #[cfg(test)]
 mod tests;
 mod timer_resolution;
-#[cfg(test)]
-mod toy;
 
 use std::fs::{self, OpenOptions};
 use std::future::Future;
@@ -179,8 +177,8 @@ pub struct Args {
     /// trip is about 7 ms shorter, and over WebTransport losing 1% of its packets others freeze 0.5
     /// times a minute, not 7.5. It costs 1.5 to 2 times the bytes, twice the views the server builds
     /// and the states a client restores, and over a WebSocket losing packets twice the stalls (each
-    /// lost packet holds the stream up). `cargo bench -p shinobi-society --bench netcode --
-    /// --state-every 2` plays the fight at 30.
+    /// lost packet holds the stream up). A game's netcode benchmark played at 30 shows what that
+    /// costs it.
     #[arg(long, default_value_t = 60)]
     pub state_hz: u32,
     /// The threads the simulation works on, the simulation thread among them (`integra_host::Pool`):
@@ -359,7 +357,7 @@ pub struct Args {
 impl Args {
     /// A standalone server's options, every one at its default.
     pub(crate) fn for_tests() -> Args {
-        Args::parse_from(["integra-server", "--www", "www", "--data", concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data")])
+        Args::parse_from(["integra-server", "--www", "www", "--data", integra_toy::ROOT])
     }
 }
 

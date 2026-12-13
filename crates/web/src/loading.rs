@@ -52,10 +52,10 @@ pub use steps::{Spent, Step, Steps};
 /// time over which it covers most of what is left of the way to where it creeps (milliseconds).
 pub const CREEP_MS: f64 = 6_000.0;
 
-/// How long a journey's veil takes to cover the frame left (milliseconds): the stylesheet's dim
-/// (`#boot[data-travel]::after`, `www/screens/boot.css`), and a frame over. The world travelled to
-/// is not drawn behind it before ([`Veil::covers`]), so its first frames (the ones that stutter)
-/// are never seen through a dim not yet whole.
+/// How long a journey's veil takes to cover the frame left (milliseconds): the dim the page's
+/// stylesheet fades in over a veil marked `data-travel` (a game's `#boot[data-travel]::after`),
+/// and a frame over. The world travelled to is not drawn behind it before ([`Veil::covers`]), so
+/// its first frames (the ones that stutter) are never seen through a dim not yet whole.
 pub const TRAVEL_COVER_MS: f64 = 340.0;
 
 /// How long the player must leave the page alone (no key, no pointer, no wheel) before loading

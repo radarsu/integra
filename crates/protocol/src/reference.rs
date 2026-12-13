@@ -2,10 +2,9 @@
 //! ([`crate::Cut`]): every snapshot parsed whole for every state, every section compared byte by
 //! byte, the snapshot copied to be kept. It is here to hold [`crate::StateEncoder`] to it and for
 //! nothing else: the same states in, the same bytes out and the same [`Weights`], whatever the
-//! baseline (this crate's tests; a whole fight with `Setup::verify`, in
-//! `games/shinobi-society/rules/benches/fight`), and to time one against the other (the `bandwidth`
-//! bench). Nothing sends what it writes. Only with the `reference` feature, and in this crate's
-//! tests.
+//! baseline (this crate's tests, and a game's benches over a whole fight), and to time one against
+//! the other (a game's bandwidth bench). Nothing sends what it writes. Only with the `reference`
+//! feature, and in this crate's tests.
 use crate::{BASELINES, Baseline, Said, ServerMsg, StateCompression, StateMsg, StateUpdate, Travel, encode};
 
 /// A state encoded and kept: its number, snapshot and the signals first sent with it.

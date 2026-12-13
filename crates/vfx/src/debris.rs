@@ -81,7 +81,7 @@ impl Piece {
 pub const DEATHS: [crate::library::Named; 3] = [
     ("sink", "sinks into the ground it rests on (rubble settling): the default"),
     ("shrink", "shrinks to nothing about its middle (crumbling to dust)"),
-    ("dissolve", "dissolves pixel by pixel through an ordered dither (chakra-made stone unmade)"),
+    ("dissolve", "dissolves pixel by pixel through an ordered dither (conjured stone unmade)"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -9,9 +9,9 @@
 use super::TempDir;
 use crate::fleet::{self, Fleet, FromFleet, Outcome, ToFleet};
 use crate::game::*;
-use crate::toy::{self, State, Toy};
 use integra_cluster::{ControlPush, ControlRequest, FleetKey, PartitionReport, Peers};
 use integra_host::LocalBackend;
+use integra_toy::{self as toy, State, Toy};
 
 /// A server stepping its partitions as the simulation thread does, without the network.
 struct Run {

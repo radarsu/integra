@@ -213,7 +213,7 @@ and everything written for a tier may use what it promises without checking agai
     are drawn there. At most `MAX_VOLUMES` a frame (the nearest), steps by the setting
     (`VolumeDetail::steps`: 32 lean, 56 full), and past a frame's budget of pixels times steps
     (`VolumeDetail::budget`) every volume marches with fewer, down to `LEAST_VOLUME_STEPS` of
-    them, so a fight full of fire jutsu costs the budget, not a multiple of one burst (an RTX 3080
+    them, so a fight full of fire skills costs the budget, not a multiple of one burst (an RTX 3080
     Laptop GPU: about 0.27 ms for one near burst at 1080p `high`, at most about 1.7 ms however
     many; `max` at 1440p at most about 2.3 ms). Each ray takes the sun's march afresh once a
     whole step from the last, not at every quarter step under a surface. `VfxVolume::screens` is
@@ -227,14 +227,15 @@ and everything written for a tier may use what it promises without checking agai
     closed form: no march, no texture, no extra pass, a few dozen operations a caster for each
     lit pixel, soft at its edges. A volume is lit past every shadow but the volumes'
     (`air_shadow_bare`): it shadows itself by its own march.
-  The presets turn distortion on at high and max, draw the flipbooks at half resolution at
-  low and medium, and march volumes (at half resolution) at high (lean) and max (full) only (`www/graphics.json`,
-  mapped by `games/shinobi-society/web/src/app/graphics.rs`).
+  Shinobi Society's graphics presets (a file of its page, mapped onto these settings by its
+  client) turn distortion on at high and max, draw the flipbooks at half resolution at low and
+  medium, and march volumes (at half resolution) at high (lean) and max (full) only.
 - **Native in mind.** The native client (`Ultra`) is not built yet, but nothing may close the door
   on it: the renderer takes any `wgpu::SurfaceTarget` (a canvas today, a winit window later),
   knows nothing of the browser, and a native-only technique goes behind
   `cfg(not(target_arch = "wasm32"))` as well as the tier, so the browser build never carries it.
-  Browser-only plumbing (canvas, input, WebSocket, the frame loop) stays in `games/shinobi-society/web`.
+  Browser-only plumbing (canvas, input, WebSocket, the frame loop) stays in the game's browser client
+  and `crates/web`.
 - **WebGL2 is the engine's own backend.** Where the browser has no WebGPU adapter, the renderer
   runs on `crates/webgl` (`integra-webgl`): a wgpu custom backend written straight over WebGL2, so
   the renderer stays wgpu code while a frame costs little more than the GL calls it needs (no

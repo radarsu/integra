@@ -341,9 +341,7 @@ impl Field {
                 }
             }
         }
-        for e in self.drained {
-            world.despawn(e);
-        }
+        world.despawn_many(&self.drained);
         if self.flooded {
             for (entity, flood) in self.flood_entities.into_iter().zip(self.floods) {
                 let e = if entity.is_none() { world.spawn() } else { entity };

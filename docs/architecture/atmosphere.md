@@ -43,7 +43,7 @@ Outdoors { time, atmosphere, clouds, fog, grade }
   called), silvered by the key light where its rim and its tear are thin, and lit from within by up
   to four flashes of lightning; sheets of rain grey the sky under
   it. It is the weather's (a game sets it from its weather's data, as Shinobi Society's
-  `Look::deck`), drawn over the sky and its clouds on every tier (six march steps where the clouds
+  weathers do), drawn over the sky and its clouds on every tier (six march steps where the clouds
   are marched, four where they are flat, three where there are none; fewer in reflections), at full
   resolution every frame even where the clouds are carried over (it is low: carried over it would
   smear), and nothing behind it is marched where it hides the sky. Its lanes ride after the

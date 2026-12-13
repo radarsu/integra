@@ -16,10 +16,10 @@ mod skinning;
 mod tags;
 mod vertices;
 
-fn renderer(size: u32) -> Option<&'static mut Renderer> {
+fn renderer(size: u32) -> Option<Renderer> {
     let settings = Settings { shadow_resolution: 64, image_samples: 1, ..Settings::default() };
     match pollster::block_on(Renderer::headless(size, size, settings)) {
-        Ok(renderer) => Some(Box::leak(Box::new(renderer))),
+        Ok(renderer) => Some(renderer),
         Err(error) => {
             eprintln!("skipped: {error}");
             None

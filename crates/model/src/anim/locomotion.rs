@@ -838,7 +838,6 @@ impl Gait {
     pub fn sample(&self, moveset: &Moveset, out: &mut Sample) {
         let mut buffers = self.buffers.borrow_mut();
         let Buffers { scratch, jump, second, .. } = &mut *buffers;
-        out.reset(BONE_COUNT);
         // Locomotion: idle and up to two cycles, cross-fading at the pace of `self.idle` (a cycle
         // fading out after the speed has gone keeps the first one's pose).
         let (mut pair, mut idle) = cycle_weights(moveset, self.speed);
@@ -851,23 +850,29 @@ impl Gait {
             };
             idle = self.idle;
         }
+        // The first contributing clip replaces every channel. Only a second clip needs scratch.
         let mut total = 0.0;
-        let mut add = |sample: &Sample, w: f32, out: &mut Sample| {
-            if w > 1e-4 {
-                total += w;
-                out.blend(sample, w / total);
-            }
-        };
-        if let Some(clip) = &moveset.idle {
-            clip.sample(self.time, scratch);
-            add(scratch, idle, out);
+        if let Some(clip) = &moveset.idle
+            && idle > 1e-4
+        {
+            clip.sample(self.time, out);
+            total = idle;
         }
         for (i, w) in pair {
             if w > 1e-4 {
                 let clip = &moveset.cycles[i].0;
-                clip.sample(clip.time_at_phase(self.phase), scratch);
-                add(scratch, w, out);
+                let time = clip.time_at_phase(self.phase);
+                if total == 0.0 {
+                    clip.sample(time, out);
+                } else {
+                    clip.sample(time, scratch);
+                    out.blend(scratch, w / (total + w));
+                }
+                total += w;
             }
+        }
+        if total == 0.0 {
+            out.reset(BONE_COUNT);
         }
         // Air: the jump clips' airborne stretch, indexed by vertical speed.
         if self.air > 1e-3 && (moveset.jump.is_some() || moveset.run_jump.is_some()) {
@@ -1376,6 +1381,43 @@ mod tests {
     use super::*;
     use crate::anim::humanoid::BONES;
     use crate::recipe::{Bone, Skeleton};
+
+    #[test]
+    fn sampling_replaces_the_previous_pose_and_blends_only_contributing_clips() {
+        let clip = |x: f32| {
+            let mut c = Clip::new("test", 30.0, true, 1.0, &BONES, &[Quat::IDENTITY; BONE_COUNT]);
+            c.root[0] = V3::new(x, 0.0, 0.0);
+            c.contacts[0] = [x == 0.0, x == 2.0];
+            c
+        };
+        let mut moves = Moveset {
+            style: GaitStyle::default(),
+            idle: Some(clip(0.0)),
+            cycles: vec![(clip(2.0), 1.0, 0.0), (clip(4.0), 3.0, 0.0)],
+            jump: None,
+            run_jump: None,
+        };
+        let mut out = Sample::new(0);
+        let mut gait = Gait::default();
+        for (speed, idle, x, contact) in [
+            (3.0, 0.0, 4.0, [0.0, 0.0]),
+            (1.0, 1e-4, 2.0, [0.0, 1.0]),
+            (2.0, 0.0, 3.0, [0.0, 0.5]),
+            (2.0, 0.5, 1.5, [0.5, 0.25]),
+            (0.0, 1.0, 0.0, [1.0, 0.0]),
+        ] {
+            gait.speed = speed;
+            gait.idle = idle;
+            gait.sample(&moves, &mut out);
+            assert!((out.root.x - x).abs() < 1e-6);
+            assert!(out.contact.iter().zip(contact).all(|(a, b)| (a - b).abs() < 1e-6));
+            assert_eq!(out.rotations.len(), BONE_COUNT);
+        }
+        moves.idle = None;
+        moves.cycles.clear();
+        gait.sample(&moves, &mut out);
+        assert_eq!(out, Sample::default());
+    }
 
     /// A 1.75 m humanoid bound as a rig, its arms at rest sloping `slope` radians below the
     /// horizontal (0: a T-pose).

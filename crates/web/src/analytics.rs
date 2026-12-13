@@ -1,8 +1,8 @@
-//! What the client says of how it is played, to the page's analytics (`www/analytics.js`, loaded
-//! before the client: `window.integraAnalytics.track(kind, props)`), which keeps it and sends it to
-//! the server in batches, never waited on. An event is a `kind` and its `props`, as the game's
-//! analytics catalog names them (`games/shinobi-society/docs/tooling/analytics.md`, Browser events),
-//! among them play's pace each minute ([`Minute`], `perf`).
+//! What the client says of how it is played, to the page's analytics (a script of the page's own,
+//! loaded before the client: `window.integraAnalytics.track(kind, props)`), which keeps it and
+//! sends it to the server in batches, never waited on. An event is a `kind` and its `props`, as
+//! the game's analytics catalogue names them, among them play's pace each minute ([`Minute`],
+//! `perf`); how the server takes them is `docs/architecture/analytics.md`, *Browser events*.
 //!
 //! It never holds the client up nor stops it: a page (or a worker) without the script, a script
 //! that throws, a value that will not convert, are all the same nothing. Headless there is no page

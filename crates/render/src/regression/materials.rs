@@ -19,7 +19,8 @@ fn materials_hold_the_standard() {
     const SIZE: u32 = 256;
     // A bigger module keeps at least this share of a smaller one's detail.
     const MODULE_KEEPS: f32 = 0.4;
-    let Some(renderer) = renderer(SIZE) else { return };
+    let Some(mut renderer) = renderer(SIZE) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     // A wall at z = 0 seen from 1.2 m, and the ground seen from above.
     let wall =

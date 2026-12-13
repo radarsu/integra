@@ -99,23 +99,23 @@ the same times at the same ticks, whenever and wherever it runs.
 - **Drivers without a clock send none.** Tests, `integra sim`, `rpc` and forks never send a
   `Time`, so rules must work without one, as they work without any message.
 
-Shinobi Society uses both for the map between its villages (`realm.rs`, `atlas.rs`). The map has
+Shinobi Society, for example, uses both for the map between its villages. The map has
 one authority, the `realm` partition: hosted and saved like the villages, and entered by nobody
 (`Closed` to every identity, no listing; only an operator's `visit` goes there). Villages are
 known by number: village `n` is the partition `village-<n>`, and letters to it are addressed so.
 A copy built for a `visit` (`realm@<seed>`, `sand-valley@<seed>`) or a valley nobody founded is
 not the realm or a village to the others: the realm hears only `village-<n>` partitions, and
-villages only `realm`. Villages post to it through the outbox (`realm::Report`, written as it
+villages only `realm`. Villages post to it through the outbox (a report written as it
 goes): their name, biome, residents and seats when any changes and with every minute's time. The realm keeps each report in its **registry**, places
-each new village and the roads joining neighbours (`atlas`), and on every change and with every
-minute's time sweeps its whole state (mirrored tables: `realm::Registry`, `realm::Roads`, and the
+each new village and the roads joining neighbours, and on every change and with every
+minute's time sweeps its whole state (mirrored tables: the registry, the roads, and the
 holds', secrets' and board's) to every village in the registry, which keeps it as a mirror:
 so every village knows the others' names, biomes and roads, and one that restarted or missed a
 letter is healed within a minute. Each village turns its day on the first `Event::Time` of a new
 UTC day, once however many days the server was down.
 
 Travel is a move like any other, and only between neighbours: a `Road` act riding on a player's
-command takes them from a village to the territory on one of its roads (an instance built on demand,
-`territories.rs`), and walking out through a territory's way out (or a `Village` act) takes them to
+command takes them from a village to the territory on one of its roads (an instance built on demand),
+and walking out through a territory's way out (or a `Village` act) takes them to
 one of its two villages. `Hosting::departures` reports them with an arrival code, and the destination
 takes them in, as a resident come home or a guest.

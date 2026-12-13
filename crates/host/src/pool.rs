@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(helpers(GRAIN / 10, GRAIN / 10, 10), 0);
         assert_eq!(helpers(GRAIN / 10, GRAIN / 10, 11), 1);
         assert_eq!(helpers(GRAIN / 10, GRAIN / 10, 45), 4);
-        // One long task beside light ones (a village and its realms): the caller runs the long
+        // One long task beside light ones (a busy place beside quiet ones): the caller runs the long
         // one in the time anyone would, and the rest is not worth a wake.
         assert_eq!(helpers(GRAIN * 2, GRAIN * 6, 4), 2);
         assert_eq!(helpers(GRAIN, GRAIN * 3, 4), 1);

@@ -7,7 +7,7 @@ the rules, so nothing in it needs determinism. It is split where the threads are
 
 ```text
  game client (page's thread)                              │  audio thread (AudioWorklet)
- games/shinobi-society/web/src/audio/sound.rs: what changed, what lasts        │  crates/web/src/speaker.js (integra_web::speaker)
+ the game's sound module: what changed, what lasts        │  crates/web/src/speaker.js (integra_web::speaker)
    → integra_audio::Audio (the director)                  │    → integra_audio::Mixer
        hear · rank · virtualize · occlusion · space       │        voices → buses → reverb
        → command words, one postMessage a frame ──────────┼─►      → world filter → look-ahead limiter
@@ -15,7 +15,7 @@ the rules, so nothing in it needs determinism. It is split where the threads are
  integra_audio::wav: recordings (embedded WAV) → PCM ─────┘
 ```
 
-- **Sounds as data.** `games/shinobi-society/data/sounds/` holds the buses, the sounds (which recipe
+- **Sounds as data.** A game's sound data holds the buses, the sounds (which recipe
   and variants, or which recordings; bus, volume and variation, how they spread, priority,
   limits) and the recipes they are made from, and *events*: the names the client fires
   (`step.grass`, `shot.flame.fly`, `burst.explosion`), each naming its sound, several (one drawn
@@ -36,12 +36,10 @@ the rules, so nothing in it needs determinism. It is split where the threads are
   samples not loaded, its cooldown holding it) may be played *within* a while
   (`play_event_within`): the director tries it again each frame until it starts or is too late.
   A sample is a **recording**:
-  real sound edited from CC0 sources, 16-bit WAV under `sounds/recordings/` (sources listed
-  beside them), compiled into the game and decoded at load (`integra_audio::wav::decode`), played
+  real sound edited from CC0 sources, 16-bit WAV (sources listed beside them), compiled into the game and decoded at load (`integra_audio::wav::decode`), played
   at its own rate. The engine can also synthesize a sample from a recipe while the client loads,
-  one per load step, at the speakers' own rate; the game's remaining recipes are a legacy that
-  reads as a toy next to its recordings, replaced as each sound is reworked
-  (the game's own *Sound* page).
+  one per load step, at the speakers' own rate (Shinobi Society keeps only a few recipes, as a
+  legacy that reads as a toy next to its recordings, replaced as each sound is reworked).
 - **The director decides, the mixer only mixes.** Each frame the director hears every voice from
   the listener (`spatial::hear`: distance, both ears' gain, delay and low-pass, Doppler,
   occlusion) and ranks the audible by priority and loudness: the first `voices` (40) are mixed,
@@ -56,10 +54,10 @@ the rules, so nothing in it needs determinism. It is split where the threads are
   `integra-audio` built with `worklet` (an 82 KB module, no imports, no glue) and renders
   128-frame blocks there, so a frame the page spends generating a map never breaks the sound. It allocates nothing while rendering; every parameter glides block by block so
   nothing clicks. Its limiter looks a few milliseconds ahead (the mix comes out that much late),
-  so a blast is turned down smoothly before it lands instead of pumping everything at it. Natively (`integra play --audio`) the same mixer runs in-process and writes
+  so a blast is turned down smoothly before it lands instead of pumping everything at it. Natively (a game's `integra play --audio`) the same mixer runs in-process and writes
   what it renders to a WAV file.
 - **Generic in form.** The engine knows buses, sounds, events, listeners, emitters and spaces;
-  footsteps, jutsu and monsters are the game's events. The game supplies geometry through two
+  footsteps, skills and monsters are the game's events. The game supplies geometry through two
   closures: how occluded a line is (the world's solids and the land's heightfield) and how far a
   ray goes (the probe that turns the space around the listener into the reverb).
 - **Its cost is held.** `cargo bench -p integra-audio --bench mix` mixes 48 moving voices in space

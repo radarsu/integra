@@ -52,9 +52,7 @@ fn text_out_of_layout_is_shaped_when_its_panel_enters_or_leaves() {
     }"#;
     let files = |path: &str| match path {
         "test.json" => Some(doc.to_vec()),
-        "test.ttf" => {
-            Some(include_bytes!("fixtures/SasameSerif-Medium.ttf").to_vec())
-        }
+        "test.ttf" => Some(include_bytes!("../../fixtures/SasameSerif-Medium.ttf").to_vec()),
         _ => None,
     };
     let mut ui = Ui::load("test.json", &files).unwrap();

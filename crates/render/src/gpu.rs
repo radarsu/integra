@@ -656,9 +656,21 @@ impl Gpu {
 
     pub(crate) async fn headless_on(width: u32, height: u32, backend: HeadlessBackend) -> Result<Gpu, RenderError> {
         let policy = AdapterPolicy::from_env();
+        // (Only CPU adapters may be opened: the slot is waited for before any is enumerated.)
+        #[cfg(test)]
+        if policy == AdapterPolicy::CpuOnly {
+            software::take();
+        }
         prefer_software(policy);
         let wanted = std::env::var("INTEGRA_ADAPTER").ok().map(|s| s.to_lowercase());
-        let choose = |infos: &[wgpu::AdapterInfo]| choose_adapter(infos, policy, wanted.as_deref());
+        let choose = |infos: &[wgpu::AdapterInfo]| -> Result<usize, String> {
+            let chosen = choose_adapter(infos, policy, wanted.as_deref())?;
+            #[cfg(test)]
+            if infos[chosen].device_type == wgpu::DeviceType::Cpu {
+                software::take();
+            }
+            Ok(chosen)
+        };
         let instance = match backend {
             HeadlessBackend::Wgpu => wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
@@ -693,6 +705,63 @@ impl Gpu {
     pub fn adapter_name(&self) -> String {
         let info = self.adapter.get_info();
         format!("{} ({:?})", info.name, info.backend)
+    }
+}
+
+/// Tests' share of a software rasteriser. On a CPU adapter (lavapipe, llvmpipe) every pipeline
+/// keeps its shaders in host memory as the driver's IR, twice over (the pipeline's and the
+/// compiled stage's): a renderer with the world's passes holds about 2 GB and takes some 40 s of
+/// one core to build. So however many test threads run, at most [`software::SLOTS`] tests hold
+/// such a GPU at once: a test takes a slot as it opens its first (before enumerating the adapters
+/// where only CPU ones may be opened) and keeps it, for however many more it opens, until its
+/// thread ends (every test runs on a thread of its own).
+#[cfg(test)]
+pub(crate) mod software {
+    use std::cell::OnceCell;
+    use std::sync::{Condvar, Mutex, MutexGuard};
+
+    /// Two: a few GB at most for the tests' renderers, and two cores building them.
+    pub(crate) const SLOTS: usize = 2;
+
+    static TAKEN: Mutex<usize> = Mutex::new(0);
+    static FREED: Condvar = Condvar::new();
+
+    fn taken() -> MutexGuard<'static, usize> {
+        TAKEN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct Slot;
+
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            // What the test's GPUs freed goes back to the system before the next test builds:
+            // glibc keeps what is freed for its arena's next allocations, and the next test's
+            // renderer may be built on another arena, so every arena would keep its most.
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            {
+                unsafe extern "C" {
+                    fn malloc_trim(pad: usize) -> i32;
+                }
+                // SAFETY: glibc's `malloc_trim` only gives free memory back; it takes its own locks.
+                unsafe { malloc_trim(0) };
+            }
+            *taken() -= 1;
+            FREED.notify_one();
+        }
+    }
+
+    thread_local! {
+        static HELD: OnceCell<Slot> = const { OnceCell::new() };
+    }
+
+    /// This test's slot: waits for one the first time, and holds it until the thread ends.
+    pub(crate) fn take() {
+        HELD.with(|held| {
+            held.get_or_init(|| {
+                *FREED.wait_while(taken(), |t| *t >= SLOTS).unwrap_or_else(|e| e.into_inner()) += 1;
+                Slot
+            });
+        });
     }
 }
 

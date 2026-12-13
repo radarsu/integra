@@ -59,7 +59,7 @@
 //!   near enough, say), and words reach a client as the signals of the tick they were said in,
 //!   through its view, with the states it is sent (*Signals*). They are input: recorded, replayed.
 //! - **Home**: to everyone playing whose character the same place calls home
-//!   (`integra_kernel::Hosting::homes`: a village's residents, a guild's members), wherever in
+//!   (`integra_kernel::Hosting::homes`: a town's residents, a guild's members), wherever in
 //!   the fleet they play. These never enter a world: the server hands them to the fleet's control
 //!   plane, which knows who plays where and who lives where, and it passes them, cleaned up
 //!   (`integra_kernel::words::clean`) and under the speaker's character name, to every node one

@@ -8,7 +8,8 @@ use super::*;
 /// camera's own view too, and the picture is the same as with nothing behind the wall at all.
 #[test]
 fn the_gpu_culls_what_the_camera_cannot_see() {
-    let Some(renderer) = renderer(64) else { return };
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
     if renderer.tier() < Tier::High {
         return;
     }
@@ -99,7 +100,8 @@ fn counted_frame(renderer: &mut Renderer, frame: &Frame) -> CullStats {
 /// them.
 #[test]
 fn an_impostor_stands_in_for_its_prop() {
-    let Some(renderer) = renderer(64) else { return };
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let cube = cube_mesh(renderer, Shading::Stone);
     assert!(renderer.impostors.is_none(), "nothing held for impostors before the first bake");
@@ -141,7 +143,8 @@ fn an_impostor_stands_in_for_its_prop() {
 /// targets made anew at another size, each followed by frames that must not name what went.
 #[test]
 fn what_is_let_go_is_destroyed_and_the_frames_after_draw_without_it() {
-    let Some(renderer) = renderer(64) else { return };
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let draw = |renderer: &mut Renderer, models: &[ModelInstance], batches: &[MeshBatch]| {
         renderer.render_image(&Frame { meshes: batches, ..frame(models) }).expect("draws");
@@ -190,7 +193,8 @@ fn what_is_let_go_is_destroyed_and_the_frames_after_draw_without_it() {
 /// under the texture-size cap, where the adapter decodes BC (lavapipe does; others skip).
 #[test]
 fn a_compressed_surface_uploads() {
-    let Some(renderer) = renderer(16) else { return };
+    let Some(mut renderer) = renderer(16) else { return };
+    let renderer = &mut renderer;
     if !renderer.compressed_formats().contains(&Compressed::Bc7) {
         return eprintln!("skipped: the adapter ({}) decodes no BC7", renderer.adapter_name());
     }
@@ -243,7 +247,8 @@ fn textured_cube(renderer: &mut Renderer, rgb: [u8; 3]) -> (MeshId, SurfaceMapsI
 /// looks as it does.
 #[test]
 fn a_textured_mesh_is_drawn_in_its_maps_and_baked_with_them() {
-    let Some(renderer) = renderer(64) else { return };
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let at = [placed(0.0, 1.0, 0.0)];
     let sky = renderer.render_image(&frame(&[])).expect("draws");
@@ -287,7 +292,8 @@ fn a_textured_mesh_is_drawn_in_its_maps_and_baked_with_them() {
 /// image's first row (a scan drawn upside down in its maps reads as noise).
 #[test]
 fn a_textured_mesh_samples_its_maps_the_right_way_up() {
-    let Some(renderer) = renderer(64) else { return };
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     // The top half of the image red, the bottom half green.
     let side = 64usize;
@@ -328,7 +334,8 @@ fn a_textured_mesh_samples_its_maps_the_right_way_up() {
 #[test]
 fn an_lod_set_draws_what_sets_sorted_by_hand_draw() {
     use crate::static_mesh::lods::{UNKNOWN, pick, placed as origin};
-    let Some(renderer) = renderer(64) else { return };
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let cube = |renderer: &mut Renderer, color: [f32; 3]| {
         let data = mesh::cube();

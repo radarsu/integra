@@ -3,7 +3,7 @@ use crate::source::Plain;
 use integra_kernel::math::Aabb;
 use integra_spatial::{Hull, Segment};
 
-/// A shinobi-sized walker: steps half a metre, walks any land, drops three metres.
+/// A person-sized walker: steps half a metre, walks any land, drops three metres.
 const WALKER: Profile =
     Profile { radius: 0.4, height: 1.8, step: 0.5, slope: 1.0, drop: 3.0, climb: 0.0, cling: false, jump: 0.0 };
 

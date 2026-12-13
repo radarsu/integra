@@ -1,14 +1,14 @@
 # Weather
 
-The weather jutsu's map-wide sky: a `Weather` in the world, its kinds as files, and what it changes for rules and clients.
+A weather over a whole map's sky, as a game builds it on the engine (the reactions table, the renderer's weather, deterministic hashes): a weather in the world, its kinds as files, and what it changes for rules and clients. Shinobi Society's is the example throughout.
 
-A weather jutsu (`effect::WEATHER`, `games/shinobi-society/rules/src/world/weather/`) turns the whole map's sky
+In Shinobi Society a weather jutsu (a skill anyone may call) turns the whole map's sky
 for most of a minute: a `Weather` in the world (who called it, which kind, when it began and how
 long it lasts, the wind it blows, a seed, when it calls its next bolt), one at a time, everyone
 sent it. A kind is named in world state by the stable id of its file's name (`Kind::def`, a
 `DefId`), never by its place among the files, so adding a weather file leaves a stored world's
-sky (and a bolt, a monster's act's sky, a weather jutsu) what it was. Each kind is a file of
-`weather/` (how far anyone sees under it, its wind and how hard bodies feel it, how it rises and
+sky (and a bolt, a monster's act's sky, a weather jutsu) what it was. Each kind is a file of the
+game's weather data (how far anyone sees under it, its wind and how hard bodies feel it, how it rises and
 dies away, and what it does), and everything it does to the map goes through the elements' table:
 
 ```text
@@ -22,10 +22,10 @@ sight · winds ─► views and monsters see no further; controls steer towards 
 ```
 
 - **Surfaces appear and disappear, sparsely.** A weather never covers the map cell by cell (a 192 m
-  village is 150k cells, megabytes a state): it scatters patches (puddles, drifts, fog banks) a few
+  map is 150k cells, megabytes a state): it scatters patches (puddles, drifts, fog banks) a few
   times a second over all of it and lets their materials' own lives end them, and works on what is
   already there by chance per cell, so what it leaves is a few thousand cells at most; falls stop
-  while the field holds `FIELD_BUDGET` chunks. How the whole map *looks* wet or white is drawn
+  while the field holds as many chunks as the game's budget allows. How the whole map *looks* wet or white is drawn
   (the renderer's `Weather`), not simulated.
 - **Deterministic like the field.** Spots, chances and strikes are hashes of the weather's seed, its
   age and a counter, never the world's generator, so clients predict the puddle under their feet
@@ -33,10 +33,10 @@ sight · winds ─► views and monsters see no further; controls steer towards 
 - **Counters are rules, not code.** What one weather left is the next one's to deal with through the
   table: rain washes snow into slush, snow freezes puddles and the wet, a gale dries puddles and
   blows fog away, a flame melts drifts and burns fog off, lightning runs through what rain left.
-- **Time and persistence.** Its age is the map's time since it began (`Weather::age`), so it ages
+- **Time and persistence.** Its age is the map's time since it began, so it ages
   only on ticks the map moves (Izanagi's stillness holds it, and Izanagi brings it back as it
-  was), and nothing of it is counted down: a tick that neither drifts its clouds nor calls a bolt
+  was: [*Turning back time*](time.md)), and nothing of it is counted down: a tick that neither drifts its clouds nor calls a bolt
   writes nothing of it. The system is skipped while there is neither a sky nor a bolt. A stored
-  village drops its weather and bolts when it loads.
+  place drops its weather and bolts when it loads.
 - **A mechanism.** It can be switched off per level and compiled out (the `weather` feature);
-  everything else reaches it through `weather/mod.rs` alone ([*Mechanisms*](mechanisms.md)).
+  everything else reaches it through its module's functions alone ([*Mechanisms*](mechanisms.md)).

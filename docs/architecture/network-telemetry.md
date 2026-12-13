@@ -42,8 +42,7 @@ a named cause (`crates/server/src/telemetry.rs`):
   the page's. A simulated link's delay (`--sim-latency-ms`) is counted as the link's, never as the
   server's.
 
-The big-fight bench (`cargo bench -p shinobi-society --bench netcode`,
-`games/shinobi-society/docs/tooling/fight-netcode.md`) plays the same pipeline without sockets or
+A game's big-fight bench (Shinobi Society has one) plays the same pipeline without sockets or
 a clock, deterministic but for what it times, at several fight sizes and with each mechanism off.
 
 ## What each rule costs
@@ -63,8 +62,8 @@ The simulation's own time is told the same way, rule by rule, always on
   the schedule's order) adds up to the step. The clock is a `FnMut() -> u64` in the caller's
   unit: the kernel has none of its own (`std::time::Instant` panics on wasm32-unknown-unknown)
   and nothing it computes reads what the clock said, so a metered step leaves exactly the world
-  the plain one does (`crates/kernel/tests/metering.rs`; a battle of the game, tick by tick, in
-  `tests/game/rule_costs.rs`). The plain step is its own loop: not metering costs nothing.
+  the plain one does (`crates/kernel/tests/metering.rs`; a battle of Shinobi Society's, tick by tick, in its
+  rule-costs test). The plain step is its own loop: not metering costs nothing.
 - **The server meters every partition's tick, whole.** `Hosted::tick` reads one `Instant` the
   same way around the step (`Authority::step_metered`), on the partition's thread: deciding the
   input (`input`: the queues, and the bots think here), the step's ops and systems, the world's
@@ -73,7 +72,7 @@ The simulation's own time is told the same way, rule by rule, always on
   screenings and the sessions' next states (`history`), and this telemetry's own keeping
   (`metering`, a tick behind: it ends the tick); a part that did not run that tick is not
   timed. The parts add up to the partition's tick. Every tick goes to its **level's** table
-  (every battle on one field together, every village of one map), an `integra_host::Costs`: per
+  (every battle on one field together, every place of one map), an `integra_host::Costs`: per
   system and per part a `Histogram` of what it cost on each tick it ran (ns), since the server
   started and of the current window, and the same of the partition's whole tick. A count in a
   histogram is a line of memory the step has since pushed out of the nearest cache, and one
@@ -117,9 +116,9 @@ The simulation's own time is told the same way, rule by rule, always on
   weighs as many times. `share_of_all` is of CPU time summed over the stepping threads, not of
   the simulation thread's wall-clock tick (`ticks.simulation_ms` has that).
 - **What it costs to keep.** A reading of the clock for each system that ran (an `Instant`'s,
-  26–28 ns here), a word kept for each, and later its count in a histogram. On the standard
-  fight at 10 clients, where 84 systems run a tick (`cargo bench -p shinobi-society --bench
-  netcode -- --metering`, 2026-11-10, a shared 16-core machine): 2.3 µs of clock and 1.0 µs of
+  26–28 ns here), a word kept for each, and later its count in a histogram. On Shinobi
+  Society's standard fight at 10 clients, where 84 systems run a tick (its big-fight bench
+  metered, 2026-11-10, a shared 16-core machine): 2.3 µs of clock and 1.0 µs of
   keeping a partition-tick, 3.4 µs reckoned from those parts timed alone, which is 0.6% of
   that fight's step at its fastest (546 µs) and 0.3% of its mean on the loaded machine (1 ms).
   Measured whole (the same ticks stepped plain, metered and plain again in turns, each tick's
@@ -131,7 +130,7 @@ The simulation's own time is told the same way, rule by rule, always on
   microseconds, a larger share of a far smaller step, and a partition nobody is in pays
   nothing (it does not step).
 
-**Player analytics** (`crates/analytics`, `games/shinobi-society/docs/tooling/analytics.md`) is
+**Player analytics** (`crates/analytics`, [*Player analytics*](analytics.md)) is
 telemetry of what players do rather than of the network, built so it can never touch play. The
 rules only emit facts (`integra_kernel::analytics::Fact`), which are *private* signals: tick
 output, never world state, taken out before anything is sent to a client, so emitting one changes
@@ -140,5 +139,5 @@ travel events, into JSON lines handed to a sink (`integra_analytics::Sink::offer
 into a bounded queue, which drops and counts the event when full and never blocks the simulation;
 one writer thread of the sink's own appends them, and stops analytics, not the game, if a write
 fails. Everything heavier (compaction into Parquet, mining the recordings by replaying them, the
-queries and the dashboard) is another program in another container
-(`games/shinobi-society/analytics`), read-only on the recordings and capped to one CPU.
+queries and any dashboard) is a game's own program in another process, read-only on the
+recordings (Shinobi Society's runs in a container of its own, capped to one CPU).

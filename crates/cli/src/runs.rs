@@ -397,9 +397,11 @@ mod tests {
         }
     }
 
-    struct Toy;
+    /// A game of two rules whose costs differ, for `costs` to tell apart (`integra_toy` costs too
+    /// little to measure).
+    struct Costed;
 
-    impl Game for Toy {
+    impl Game for Costed {
         type Command = u32;
         const NAME: &'static str = "costed";
         const TICK_HZ: u32 = 20;
@@ -425,7 +427,7 @@ mod tests {
     fn a_recording_replayed_says_what_each_system_cost() {
         let dir = std::env::temp_dir().join(format!("integra-cli-costs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut partition = Partition::<Toy>::new(3);
+        let mut partition = Partition::<Costed>::new(3);
         let mut recorder = Recorder::create(&dir, &partition, Some(3), 16, "a test").expect("a run");
         for _ in 0..40 {
             let input = TickInput::new(partition.tick());
@@ -434,7 +436,7 @@ mod tests {
         }
         recorder.finish(&partition).expect("finished");
 
-        let report = costs::<Toy>(&dir, None, false).expect("costed");
+        let report = costs::<Costed>(&dir, None, false).expect("costed");
         assert_eq!(report["ok"], true, "{report}");
         assert_eq!(report["matches_recording"], true, "metering changes nothing: {report}");
         assert_eq!(report["final_hash"], json!(partition.hash()));
@@ -450,13 +452,13 @@ mod tests {
         let shares: f64 = parts.iter().map(|p| p["share"].as_f64().expect("a share")).sum();
         assert!((shares - 1.0).abs() < 0.01, "the systems are the step: {report}");
         // The same replay as `integra replay` checks, hash by hash.
-        assert_eq!(replay::<Toy>(&dir, None).expect("replayed")["ok"], true);
+        assert_eq!(replay::<Costed>(&dir, None).expect("replayed")["ok"], true);
 
         // Up to a tick: that many ticks, and the hash the recording kept there.
-        let report = costs::<Toy>(&dir, Some(10), false).expect("costed");
+        let report = costs::<Costed>(&dir, Some(10), false).expect("costed");
         assert_eq!((report["ticks"].as_u64(), report["matches_recording"].as_bool()), (Some(10), Some(true)));
         // As a table for a person: printed, nothing more answered.
-        assert_eq!(costs::<Toy>(&dir, None, true), Ok(Value::Null));
+        assert_eq!(costs::<Costed>(&dir, None, true), Ok(Value::Null));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -473,6 +475,8 @@ mod tests {
         let _ = world.resource::<Random>();
     }
 
+    /// A game of a rule that only reads, one that draws a number every tick and one that takes the
+    /// numbers every tick but draws only every fourth, for `writes` to tell apart.
     struct Counted;
 
     impl Game for Counted {

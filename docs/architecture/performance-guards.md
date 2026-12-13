@@ -12,8 +12,10 @@ own idiom, and every result is held to a guard.
 bench/src/cases/<group>.rs   integra's side of each case: its sizes, its check value, its workload
 bench/src/bevy/<group>.rs    Bevy's side (native)
 bench/js/cases/<group>.mjs   three.js's and PlayCanvas's sides (web)
+bench/fixtures/              the inputs the engine's cases read, owned by the bench (SOURCES.md)
 bench/guards.json            per case and competitor: win | par (and why), floors
 scripts/bench.sh             builds both arenas, runs them, judges: exit 1 on any broken guard
+games/shinobi-society/tools/bench/   the game's own cases, joined to both arenas when it is present
 ```
 
 - **Two arenas, like with like.** *Native*: integra against Bevy, both Rust, both built with the
@@ -24,16 +26,34 @@ scripts/bench.sh             builds both arenas, runs them, judges: exit 1 on an
   run, so no boundary is timed.
 - **The same work.** Every engine's run returns a check value (a count, a sum of what it
   computed); before anything is timed they must agree (`Agree::Exact` or within a stated
-  tolerance), or the case is refused. Where the game has data, the cases use it: the sculpted
-  body, the captured motion, the HUD, the valley's terrain, its pines; sizes are a village's (a few
+  tolerance), or the case is refused. The engine's cases work on real content the bench owns
+  (`bench/fixtures/`, each file's source and terms in its `SOURCES.md`): a sculpted body, captured
+  motion with a gait and a held action, a valley's terrain recipe and its pine, a HUD's font, a
+  flipbook and its colour ramp. They are snapshots of the game's data, kept as they are when the
+  game's copy changes, so a case's workload only changes on purpose. Sizes are a village's (a few
   thousand entities, 100 figures, 20k scattered props, a 257² map). What only integra's side can
   produce (a skeleton and its keyframes, a map's heights) is handed to the others
   (`cases::fixture_json`), so all of them work on the same data.
+- **The engine alone, or with the game.** The engine's cases read nothing of a game, so `bench/`
+  builds and runs in an export of the engine alone. A case whose point is the game's live content
+  is the game's: walkers in its village as its architecture builds the town (`physics.character`),
+  its HUD every frame of a fight (`ui.frame`), its Great Fireball and a siege of its effects
+  (`vfx.burst`, `vfx.siege`, `vfx.siege_expanded`, `vfx.weigh`, `vfx.price`). Those live with the
+  game in `games/shinobi-society/tools/bench`, a Cargo workspace of its own that links the bench
+  crate and joins its cases to the engine's (`integra_bench::join`): its binary is the native
+  arena, its WebAssembly module the web one, and `js/sides.mjs` there gives three.js's side of the
+  village walk (`run.mjs --sides`). `scripts/bench.sh` runs the game's arena whenever the game is
+  present, so a run in this repository times every case; without the game, or with
+  `--engine-only`, it runs the engine's alone. Every report names the game its build joined
+  (`"game"`), and `guards.json` marks the game's guards (`"game": "shinobi-society"`): those are
+  owed only by an arena that ran with that game, and a run of the engine alone lists them as not
+  held instead of failing, while a case marked for the game that ran without it fails, as does any
+  case that ran without a guard.
 - **Fair timing.** Warm up, calibrate runs per sample (≥ 20 ms), then 15 samples interleaved across
   engines (A B C, B C A, …) so the machine's drift hits everyone alike; the score is the ratio of
   medians (competitor ÷ integra: above 1, integra is faster). Run it on a quiet machine: other
   heavy work makes every number noisy. Inside Intentic the timing steps
-  (`integra-bench`, `js/run.mjs`) run under `quiet --`, the sandbox's exclusive lane; the builds before
+  (the native arena, `js/run.mjs`) run under `quiet --`, the sandbox's exclusive lane; the builds before
   them do not.
 - **Guards are strict.** `win` needs at least 1.2×; `par` at least 0.95×, allowed only where
   integra does more (foot IK, baked occlusion, hydrology) and the reason is written next to it.
@@ -50,7 +70,7 @@ scripts/bench.sh             builds both arenas, runs them, judges: exit 1 on an
   bumped on purpose: re-pin, re-run, fix what they overtook, re-ratchet. Mechanisms no competitor
   has (snapshot hashes and deltas, prediction, recordings, cloth, hair, reactions, scatter, ground
   cover…) are not guarded, and listed as such.
-- **Kernel optimizations are tracked** in `bench/OPTIMIZATIONS.md`. Its
+- **Kernel optimizations are tracked** in [bench/OPTIMIZATIONS.md](../../bench/OPTIMIZATIONS.md). Its
   *bar* governs that work: research the best algorithm known today (or design a better one). The
   best of three.js, PlayCanvas and Bevy is the floor, and integra may not lose to it on any metric
   in an apples-to-apples comparison. The file lists every
@@ -67,22 +87,28 @@ scripts/bench.sh             builds both arenas, runs them, judges: exit 1 on an
   skinning palettes). Effects are the exception that is guarded without a GPU: `integra vfx
   bench` measures every effect, every kind of primitive and a sweep of each counted unit on the
   bench computer's GPUs (reports in `bench/gpu/vfx/`), those sweeps calibrate a model of what an
-  effect costs in milliseconds (`integra_vfx::GpuModel`), and the game's tests hold every effect
-  file to a ceiling in those milliseconds at every quality (the guide,
-  `games/shinobi-society/docs/presentation/vfx/budgets.md`).
+  effect costs in milliseconds (`integra_vfx::GpuModel`). A game holds its own effects to it: each
+  effect file gets a ceiling in those milliseconds at every quality, and the game's tests fail
+  any effect over its ceiling (Shinobi Society's guide to them is its VFX budgets, in its
+  presentation docs).
 
-**Characters in a town.** `physics.character` walks 64 walkers for 300 ticks through the wood
-city's planned town, each on a fixed script of runs, turns and jumps with the game's walker and
-tuning. integra sweeps each through the hulls `pieces_in` gathers near it and over the graded land
-(`move_character`); three moves a `Capsule` through an `Octree` of the same hulls' triangles and the
-same ground, as `games_fps.html` does (five substeps a tick, move, then push out). Neither Bevy nor
-PlayCanvas ships a character controller. Each side also audits its own motion once, untimed
-(walker-ticks ending with the body's centre in a hull, and moves that pass through one), reported
-as the side's notes beside its timing; integra's side refuses to run if any walker ever ends a
-tick in a solid (`integra_physics::embedded`). At walking and jumping speeds three's substepped
-push-out stays clean too, so the guard is a plain `win` on cost (about 18× in V8); integra's zero
-holds at any speed by its sweep, where a push-out is clean only while a tick moves less than the
-capsule's radius.
+**Characters in a town.** `physics.character` (the game's case: it runs with the game) walks 64
+walkers for 300 ticks through the wood city's town as the game plans and builds it, each on a
+fixed script of runs, turns and jumps with the game's walker and tuning. integra sweeps each
+through the hulls `pieces_in` gathers near it and over the graded land (`move_character`); three
+moves a `Capsule` through an `Octree` of the same hulls' triangles and the same ground, as
+`games_fps.html` does (five substeps a tick, move, then push out), but 8 levels deep rather than
+16: the town's touching hulls lay faces on one another, and three's Octree splits a node holding
+more than 8 triangles to its last level, which at 16 levels takes more than 3.5 GB of heap. Neither
+Bevy nor PlayCanvas ships a character controller. In WebAssembly the town is planned from the
+game's data installed in the module, as the browser installs it (the native program writes it with
+`--data-part`; the game's `js/sides.mjs` installs it). Each side also audits its own motion once,
+untimed (walker-ticks ending with the body's centre in a hull, and moves that pass through one),
+reported as the side's notes beside its timing; integra's side refuses to run if any walker ever
+ends a tick in a solid (`integra_physics::embedded`). At walking and jumping speeds three's
+substepped push-out stays clean too, so the guard is a plain `win` on cost (about 9× in V8 on the
+town as it stands); integra's zero holds at any speed by its sweep, where a push-out is clean only
+while a tick moves less than the capsule's radius.
 
 **Destructible matter at 20 players.** The figures below were measured on the hamlet
 Sasame Hollow; the bench (`matter_load`) runs on `walled-pass`. `sasame-hollow` (seed 5: its ground stamped with matter,

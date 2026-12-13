@@ -120,7 +120,7 @@
 //! ordered totally (cost, then node), no hash-map iteration, no threads. The server and every
 //! browser plan the same town bit for bit ([`Settlement::fingerprint`] is what a check compares).
 //! Dressing is not planning: it may use any float math, and what it draws at random is seeded
-//! by each building's stable key, so every client still draws the same village.
+//! by each building's stable key, so every client still draws the same town.
 //! A town is referenced, not sent: a game keeps what it was planned from and regenerates it; or one
 //! process hands another the town it planned, all but its recipe and its hooks ([`Bare`]), a town
 //! the other can read but never dress ([`Settlement::dressable`]).

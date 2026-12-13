@@ -361,7 +361,7 @@ mod tests {
         assert!(received.borrow().is_none());
         let started = Screening::Started {
             key: 1,
-            partition: "village".into(),
+            partition: "square".into(),
             live: true,
             delay_ms: 0,
             from: 0,

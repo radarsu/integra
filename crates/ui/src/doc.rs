@@ -17,8 +17,8 @@
 //! each repeating its own copies. The document's own tokens and templates take precedence over a
 //! kit's (a document restyles a component by redefining it); two kits defining the same name are
 //! an error. A name may be built of others (`@{@{hue}-hi}`: an argument's value, then `-hi`), and a
-//! token's value may name another token (`"chakra-hue-0": "azure"`, so `@{@{chakra-hue-@{n}}-hi}` is
-//! the first chakra segment's bright azure). Whatever `@{…}` is left once templates and tokens are
+//! token's value may name another token (`"meter-hue-0": "azure"`, so `@{@{meter-hue-@{n}}-hi}` is
+//! the first meter segment's bright azure). Whatever `@{…}` is left once templates and tokens are
 //! filled in is an error too, so a misspelt token or a missing argument is caught when the document
 //! loads.
 //!
@@ -556,7 +556,7 @@ const NESTING: usize = 8;
 fn substitute(json: &Json, args: &Map<String, Json>) -> Json {
     match json {
         Json::String(s) => {
-            // A name may be built of others (`@{@{hue}-hi}`, `@{chakra-hue-@{n}}`) and a token may
+            // A name may be built of others (`@{@{hue}-hi}`, `@{meter-hue-@{n}}`) and a token may
             // name another: filled in again until nothing changes, inner names first.
             let mut out = s.clone();
             for _ in 0..NESTING {

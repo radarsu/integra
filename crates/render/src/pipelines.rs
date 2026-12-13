@@ -678,6 +678,7 @@ mod tests {
         pollster::block_on(renderer.set_settings(settings));
         assert_eq!(built(&renderer), [true; 3], "switched on again");
 
+        drop(renderer);
         // A preview's renderer: none, nor with the world's essential passes; then with its rest.
         let gpu = pollster::block_on(Gpu::headless(32, 32)).expect("a second headless device");
         let mut preview = pollster::block_on(Renderer::new_preview(gpu, Settings::default()));

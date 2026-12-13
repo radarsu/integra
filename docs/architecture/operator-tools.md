@@ -19,7 +19,7 @@ use is checked against it:
 ```text
 Game::tools ─► tool::describe (JSON Schema per parameter, an example) ─┬► integra tools / schema, rpc `tools`
                                                                       ├► GET /api/tools (+ the server's own: bots)
-                                                                      └► ServerMsg::Tools to admins ─► the client's www/dev.js panel
+                                                                      └► ServerMsg::Tools to admins ─► the client's dev panel
 Op { actor, tool, args } ◄── rpc `op` · POST /api/op · ClientMsg::Op (admins) ── Tool::check (on the server, and again in the world)
 TickInput.ops ─► Partition::step: Game::apply, in order, at the start of the tick ─► then the systems ─► reports to whoever asked
 ```
@@ -31,7 +31,7 @@ TickInput.ops ─► Partition::step: Game::apply, in order, at the start of the
   state, and a game counts its tools' changes to a player in `Game::disturbance`, so a teleport is
   a hit, not a misprediction.
 - **What lasts is rules.** A tool that leaves something on a player (Shinobi Society's immortality,
-  free skills: `dev::Dev`) leaves world state that a system keeps up every tick, so every client
+  free skills) leaves world state that a system keeps up every tick, so every client
   predicts it exactly; nothing about a tool lives outside the world.
 - **Drivers add their own.** What only a driver can do (seat bots, move a player between worlds)
   is a driver tool, in the same catalog format, done at once and never in the world's input: the
@@ -43,8 +43,8 @@ TickInput.ops ─► Partition::step: Game::apply, in order, at the start of the
   go, like an instance, once nobody has been in it for `release::LET_GO_AFTER`. The
   move hands over what `Hosting::transit` says (a game's arrival code, as a departure's), so a world
   the operator is taken to treats them as a traveller, not a newcomer.
-- **The panel is data too.** The client's `www/dev.js` (`games/shinobi-society/web/www/`) builds its forms from the catalog it is sent and is
-  loaded only after the server sends one, so players who are not admins never load it.
+- **The panel is data too.** A client's dev panel (in Shinobi Society, a script of its page) builds its
+  forms from the catalog it is sent and is loaded only after the server sends one, so players who are not admins never load it.
 - **One way into a value.** A tool that changes one field of a component, a resource or a
   definition's row by a dotted path (`pos.y`; a key into a list is its index,
   `attacks.11.max_range`) goes through `integra_kernel::set_at`, which also keeps an integer an

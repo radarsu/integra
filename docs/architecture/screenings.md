@@ -3,7 +3,7 @@
 Episodes a game calls worth watching, and how a client watches one live or replayed instead of its own world.
 
 An *episode* is a stretch of a partition's play the game calls worth watching (`Observed::episodes`:
-Shinobi Society's battles, `games/shinobi-society/docs/combat/battles.md`), each with its participants
+Shinobi Society's battles), each with its participants
 and their sides. A client may watch one instead of its own world, live or replayed, while its
 actor stands still where it is (it sends no inputs; the server sees a stalled link). The server
 asks every partition for its episodes every 15 ticks; one it no longer lists has ended. What a

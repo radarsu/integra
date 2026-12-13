@@ -11,7 +11,6 @@ fn an_inset_is_transparent_round_what_it_draws_and_changes_nothing_else() {
     let base = Settings { shadow_resolution: 64, image_samples: 1, hero_shadows: 1, ..Settings::default() };
     let open = || match pollster::block_on(Renderer::headless(64, 64, base)) {
         Ok(renderer) => {
-            let renderer = Box::leak(Box::new(renderer));
             renderer.capture_errors();
             Some(renderer)
         }
@@ -20,15 +19,12 @@ fn an_inset_is_transparent_round_what_it_draws_and_changes_nothing_else() {
             None
         }
     };
-    let (Some(alone), Some(with)) = (open(), open()) else { return };
-    let mut scenes = Vec::new();
-    for renderer in [&mut *alone, &mut *with] {
+    let scene = |renderer: &mut Renderer| {
         let stone = cube_mesh(renderer, Shading::Plain);
         let grid: Vec<MeshInstance> =
             (0..16).map(|i| placed((i % 4) as f32 * 0.9 - 1.4, 0.5, (i / 4) as f32 * -0.9)).collect();
-        scenes.push((ball(renderer), renderer.upload_mesh_instances(stone, &grid)));
-    }
-    let mut inset = with.inset_image(48, 80);
+        (ball(renderer), renderer.upload_mesh_instances(stone, &grid))
+    };
     let ground = [Instance::new([0.0, -0.05, 0.0], [12.0, 0.05, 12.0], [0.5, 0.5, 0.45])];
     let lamps = [Lamp {
         shadow: true,
@@ -47,8 +43,8 @@ fn an_inset_is_transparent_round_what_it_draws_and_changes_nothing_else() {
             dissolve: ModelInstance::SOLID,
         }
     };
-    let mut figure = Vec::new();
-    for k in 0..8 {
+    // Frame `k` of the world, drawn by `renderer` and read back.
+    let draw = |renderer: &mut Renderer, k: usize, model, grid| {
         let camera = Camera {
             eye: [k as f32 * 0.05, 2.0, 6.0],
             target: [0.0, 0.5, 0.0],
@@ -57,52 +53,53 @@ fn an_inset_is_transparent_round_what_it_draws_and_changes_nothing_else() {
             far: 60.0,
             up: Camera::UP,
         };
-        let mut images = Vec::new();
-        for (i, (renderer, &(model, grid))) in [&mut *alone, &mut *with].into_iter().zip(&scenes).enumerate() {
-            let models = [ball_at(model, (k / 2) as f32 * 0.3 - 1.0)];
-            let batches = [MeshBatch::Retained(grid)];
-            let effects = Effects { lamps: &lamps, ..Effects::NONE };
-            let world = Frame {
-                camera,
-                boxes: &ground,
-                models: &models,
-                meshes: &batches,
-                effects,
-                time: k as f32 / 30.0,
-                ..frame(&[])
-            };
-            renderer.draw(&world).expect("draws");
-            images.push(renderer.read_image().expect("reads back"));
-            if i == 1 {
-                // The figure alone, up close, in the portrait's light, the eye not adapting.
-                let lighting = Lighting {
-                    grade: Grade { bloom: 0.0, vignette: 0.0, ..Lighting::portrait().grade },
-                    ..Lighting::portrait()
-                };
-                let figure_frame = Frame {
-                    camera: Camera {
-                        eye: [0.0, 1.0, 3.2],
-                        target: [0.0, 1.0, 1.0],
-                        fov_y: 0.7,
-                        near: 0.1,
-                        far: 20.0,
-                        up: Camera::UP,
-                    },
-                    models: &[ball_at(model, 0.0)],
-                    lighting,
-                    lens: crate::Lens { exposure: crate::Exposure::OFF, focus: None },
-                    time: k as f32 / 30.0,
-                    ..frame(&[])
-                };
-                renderer.render_inset(&mut inset, &figure_frame).expect("the inset draws");
-                figure = renderer.read_inset(&mut inset).expect("the inset reads back");
-            }
-        }
-        assert!(
-            images[0] == images[1],
-            "frame {k}: drawing an inset changed the next frame by {}",
-            mean_difference(&images[0], &images[1])
-        );
+        let models = [ball_at(model, (k / 2) as f32 * 0.3 - 1.0)];
+        let batches = [MeshBatch::Retained(grid)];
+        let effects = Effects { lamps: &lamps, ..Effects::NONE };
+        let world =
+            Frame { camera, boxes: &ground, models: &models, meshes: &batches, effects, time: k as f32 / 30.0, ..frame(&[]) };
+        renderer.draw(&world).expect("draws");
+        renderer.read_image().expect("reads back")
+    };
+    // The renderer alone, then one drawing an inset after each frame, one renderer at a time (each
+    // holds its own pipelines); their frames are compared after.
+    let Some(mut alone) = open() else { return };
+    let (model, grid) = scene(&mut alone);
+    let by_alone: Vec<Vec<u8>> = (0..8).map(|k| draw(&mut alone, k, model, grid)).collect();
+    assert!(alone.take_errors().is_empty(), "{:?}", alone.take_errors());
+    drop(alone);
+    let Some(mut with) = open() else { return };
+    let (model, grid) = scene(&mut with);
+    let mut inset = with.inset_image(48, 80);
+    let mut figure = Vec::new();
+    let mut by_with = Vec::new();
+    for k in 0..8 {
+        by_with.push(draw(&mut with, k, model, grid));
+        // The figure alone, up close, in the portrait's light, the eye not adapting.
+        let lighting = Lighting {
+            grade: Grade { bloom: 0.0, vignette: 0.0, ..Lighting::portrait().grade },
+            ..Lighting::portrait()
+        };
+        let figure_frame = Frame {
+            camera: Camera {
+                eye: [0.0, 1.0, 3.2],
+                target: [0.0, 1.0, 1.0],
+                fov_y: 0.7,
+                near: 0.1,
+                far: 20.0,
+                up: Camera::UP,
+            },
+            models: &[ball_at(model, 0.0)],
+            lighting,
+            lens: crate::Lens { exposure: crate::Exposure::OFF, focus: None },
+            time: k as f32 / 30.0,
+            ..frame(&[])
+        };
+        with.render_inset(&mut inset, &figure_frame).expect("the inset draws");
+        figure = with.read_inset(&mut inset).expect("the inset reads back");
+    }
+    for (k, (a, b)) in by_alone.iter().zip(&by_with).enumerate() {
+        assert!(a == b, "frame {k}: drawing an inset changed the next frame by {}", mean_difference(a, b));
     }
     let (width, height) = with.inset_size(&inset);
     assert_eq!((width, height), (48, 80));
@@ -118,7 +115,5 @@ fn an_inset_is_transparent_round_what_it_draws_and_changes_nothing_else() {
     assert!(figure.chunks(4).all(|p| p[..3].iter().all(|&c| c <= p[3])), "premultiplied");
     assert!(figure.chunks(4).any(|p| p[3] > 0 && p[3] < 255), "the edge is antialiased");
     with.release_inset(inset);
-    for renderer in [alone, with] {
-        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
-    }
+    assert!(with.take_errors().is_empty(), "{:?}", with.take_errors());
 }

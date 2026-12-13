@@ -82,7 +82,8 @@
 //! quality's reference GPU by lines fitted to timings of each thing alone ([`GpuModel`]), so a tool can
 //! report it and a test can hold every effect file to a budget without a GPU. **What is likely wrong with it** is found
 //! from the data alone ([`lint`]): the mistakes an author who cannot see the result makes, each with
-//! what to change. With the `schema` feature, `schema()` is the JSON Schema of an effect file.
+//! what to change. With the `schema` feature, `schema()` is the JSON Schema of an effect file and
+//! `fits_schema` checks a file against it.
 
 mod body;
 mod color;
@@ -124,5 +125,5 @@ pub use crate::library::{
 pub use crate::lint::{Finding, Severity, lint};
 pub use crate::sim::{Collide, Event, FLOWS, Flow, HITS, Hit, Kept, MOST_IN_FRAME, MOST_IN_POOL, Run, STEP, Sim, Sims, curl, flight, most_in_frame, most_in_pool};
 #[cfg(feature = "schema")]
-pub use crate::schema::schema;
+pub use crate::schema::{fits_schema, schema};
 pub use crate::textures::{Decoded, Layers, bc7_file, layers_of};

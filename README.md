@@ -145,7 +145,7 @@ simulation; a game's rules know nothing of either. The server links a game's rul
 browser client adds its presentation. [ARCHITECTURE.md](ARCHITECTURE.md) is the full picture.
 
 <details>
-<summary><b>All 38 crates</b></summary>
+<summary><b>All 39 crates</b></summary>
 
 | Layer | Crate | What it is |
 |---|---|---|
@@ -185,6 +185,7 @@ browser client adds its presentation. [ARCHITECTURE.md](ARCHITECTURE.md) is the 
 | | [`web`](crates/web) | A client's page in the browser: connection, staged loading, worker threads, records. |
 | Tools | [`cli`](crates/cli) | Headless tools for agents and humans: simulate, replay, inspect, trace, fork, test netcode, bake and render. JSON in, JSON out. |
 | | [`assets`](crates/assets) | Offline baking: model assets, FLAC recordings, precompressed web roots. |
+| | [`toy`](crates/toy) | The smallest complete integra game, with a data directory of its own: the game the engine's tests play. |
 | | [`stamp`](crates/stamp) | Stamps a program with the git commit it was built from. |
 | | [`unify`](crates/unify) | Pins third-party features so each crate compiles once per checkout. |
 
@@ -239,7 +240,12 @@ Competitors are the floor, not the target. Every kernel is measured apples to ap
 same inputs, same accuracy and guarantees) against Bevy natively and against three.js and
 PlayCanvas in WebAssembly, and a speedup may not loosen accuracy, determinism or edge cases.
 [Performance guards](docs/architecture/performance-guards.md) explains the arenas, the guards and
-the frame budgets.
+the frame budgets. The arenas are in [`bench/`](bench), with fixtures of their own, and run here:
+
+```sh
+scripts/bench.sh --quick       # both arenas, judged against bench/guards.json (a smoke check)
+scripts/bench.sh               # the full run; exits non-zero when a guard is broken
+```
 
 ## Getting started
 
@@ -248,7 +254,7 @@ target), so `rustup` installs what is needed on first use.
 
 ```sh
 cargo check --workspace          # every crate, native
-cargo test --workspace           # the engine's tests, with a toy game where a test needs one
+cargo test --workspace           # the engine's tests; a game-level test plays crates/toy
 cargo doc --workspace --open     # API docs
 ```
 
@@ -303,6 +309,7 @@ under [docs/architecture/](docs/architecture/):
 ## Status
 
 integra is in active development and this repository is a private preview of the engine alone.
-Shinobi Society, its game data and the benchmark arenas live in the game's own repository; the
-docs mention them where the engine was shaped by them. No license has been chosen yet, so all
+Shinobi Society and its game data live in the game's own repository; the docs mention it where it
+shaped the engine, and nothing here needs it: the engine's tests play its own toy game, and the
+bench times the engine on fixtures of its own. No license has been chosen yet, so all
 rights are reserved.

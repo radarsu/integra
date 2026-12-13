@@ -376,6 +376,26 @@ impl Rows {
         self.dead * 2 > self.ids.len()
     }
 
+    /// Merge two sorted lists. Keep row numbers stable until the end so we only have to
+    /// compact the payload and index once. As with `kill`, return whether to compact.
+    fn kill_sorted(&mut self, ids: &[EntityId]) -> bool {
+        let mut compact = false;
+        let mut next = 0;
+        for row in 0..self.ids.len() {
+            let id = self.ids[row];
+            while next < ids.len() && ids[next] < id {
+                next += 1;
+            }
+            if next == ids.len() {
+                break;
+            }
+            if ids[next] == id && !self.is_gone(row) {
+                compact = self.kill(row);
+            }
+        }
+        compact
+    }
+
     fn revive(&mut self, row: usize) {
         self.layout.changed();
         self.gone[row / 64] &= !(1 << (row % 64));
@@ -777,6 +797,8 @@ pub(crate) trait AnyColumn: Any + Send + Sync {
     /// That stamp with the digest kept of what the column holds.
     fn stamped(&self) -> &Stamped;
     fn remove_entity(&mut self, id: EntityId) -> bool;
+    /// Remove the given IDs (ascending and unique).
+    fn remove_entities(&mut self, ids: &[EntityId]);
     /// Make the rows of `ids` what `from` (a column of the same component) holds of them: its
     /// value, or no row where it has none. A row that is that already is not touched, nor is the
     /// stamp when none changes.
@@ -861,6 +883,30 @@ impl<T: Component> AnyColumn for Column<T> {
 
     fn remove_entity(&mut self, id: EntityId) -> bool {
         self.remove(id).is_some()
+    }
+
+    fn remove_entities(&mut self, ids: &[EntityId]) {
+        let Some(&last) = self.rows.ids.last() else { return };
+        let Some(&first) = ids.first() else { return };
+        if self.rows.sorted && (last < first || self.rows.ids[0] > ids[ids.len() - 1]) {
+            return;
+        }
+        // Prefer point lookups to scanning more than four rows per ID. Unordered columns
+        // already have an index and cannot be merged.
+        if !self.rows.sorted || self.rows.ids.len() > ids.len().saturating_mul(4) {
+            for &id in ids {
+                self.remove(id);
+            }
+            return;
+        }
+        let before = self.rows.dead;
+        let compact = self.rows.kill_sorted(ids);
+        if self.rows.dead != before {
+            self.stamp.changed();
+            if compact {
+                self.compact();
+            }
+        }
     }
 
     fn adopt(&mut self, from: &dyn AnyColumn, ids: &[EntityId]) {

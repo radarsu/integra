@@ -227,7 +227,7 @@ pub enum Start {
     /// The surface it starts under, at once (`Some(0)`): whether a way from there is open (a body
     /// buried in the ground sees out of it nowhere; a camera in it is in the ground).
     Meets,
-    /// Nothing (`None`): it passes out of what it starts in (a kunai drawn out of the ground).
+    /// Nothing (`None`): it passes out of what it starts in (a blade drawn out of the ground).
     Passes,
 }
 

@@ -298,18 +298,44 @@ impl Adjacency {
 /// Each vertex's first vertex at the same position (`remap`) and the next one there, round in a
 /// ring (`wedge`).
 fn positions_shared(vertices: &[MeshVertex]) -> (Vec<u32>, Vec<u32>) {
-    let key = |i: u32| vertices[i as usize].position.map(f32::to_bits);
-    let mut sorted: Vec<u32> = (0..vertices.len() as u32).collect();
-    sorted.sort_by_key(|&i| (key(i), i));
-    let mut remap = vec![0u32; vertices.len()];
-    let mut wedge = vec![0u32; vertices.len()];
-    for group in sorted.chunk_by(|&a, &b| key(a) == key(b)) {
-        for (k, &v) in group.iter().enumerate() {
-            remap[v as usize] = group[0];
-            wedge[v as usize] = group[(k + 1) % group.len()];
-        }
+    // Visit in index order so every ring has the same first vertex and winding as a sort
+    // by (position bits, index). A slot stores the tail plus one, whose successor is the head.
+    let buckets = (vertices.len() * 2).next_power_of_two();
+    let mut tails = vec![0u32; buckets];
+    let mut remap = Vec::with_capacity(vertices.len());
+    let mut wedge = Vec::with_capacity(vertices.len());
+    for (i, vertex) in vertices.iter().enumerate() {
+        let key = vertex.position.map(f32::to_bits);
+        let [x, y, z] = key.map(u64::from);
+        let mut slot = integra_math::random::mix(x ^ (y << 21) ^ z.rotate_left(42)) as usize & (buckets - 1);
+        let mut step = 1;
+        let first = loop {
+            let tail = tails[slot];
+            if tail == 0 {
+                break i as u32;
+            }
+            let last = tail as usize - 1;
+            if vertices[last].position.map(f32::to_bits) == key {
+                break std::mem::replace(&mut wedge[last], i as u32);
+            }
+            // Triangular probing visits every slot of a power-of-two table.
+            slot = (slot + step) & (buckets - 1);
+            step += 1;
+        };
+        tails[slot] = i as u32 + 1;
+        remap.push(first);
+        wedge.push(first);
     }
     (remap, wedge)
+}
+
+#[test]
+fn shared_positions_keep_exact_bits_and_wedge_order() {
+    let positions = [0.0, 3.0, -0.0, 3.0, 0.0, 1.0, 3.0, -0.0];
+    let vertices = positions.map(|x| crate::vertex([x, 0.0, 0.0], [0.0, 1.0, 0.0], 0, x, 0.0, true, crate::SMOOTH));
+    let (first, next) = positions_shared(&vertices);
+    assert_eq!(first, [0, 1, 2, 1, 0, 5, 1, 2]);
+    assert_eq!(next, [4, 3, 7, 6, 0, 5, 1, 2]);
 }
 
 /// Each vertex's kind and, for border and seam vertices, the next (`loop`) and previous
@@ -498,7 +524,9 @@ pub fn simplify(mesh: &Mesh, levels: &[(usize, f32)]) -> Vec<(Mesh, f32)> {
                 }
                 c.error = ei.min(ej);
             }
-            collapses.sort_by(|a, b| a.error.total_cmp(&b.error).then(a.from.cmp(&b.from)).then(a.to.cmp(&b.to)));
+            // Ties already name the same directed edge. No scratch buffer or stable order needed.
+            collapses
+                .sort_unstable_by(|a, b| a.error.total_cmp(&b.error).then(a.from.cmp(&b.from)).then(a.to.cmp(&b.to)));
 
             let goal = (indices.len() - target) / 3;
             collapse_remap.iter_mut().enumerate().for_each(|(i, r)| *r = i as u32);

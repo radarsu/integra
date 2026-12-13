@@ -12,7 +12,7 @@ world(t+1) = schedule(world(t), input(t))
    reserved `EntityId::WORLD` entity) are the only state. Systems are plain `fn`s with nowhere to
    hide any.
 2. **State is plain data.** A component is a fixed-layout `Pod` value with a stable schema name
-   (`"shinobi.Body"`) and version. A snapshot is a byte copy, a fork is a clone, a hash is a hash of
+   (`"integra.Departing"`) and version. A snapshot is a byte copy, a fork is a clone, a hash is a hash of
    those bytes, column by column (`StateHash`: a world rehashes only the columns that changed).
 3. **State is canonical.** Iteration and snapshots sort by `EntityId`, ids are never reused:
    the same logical world always has the same bytes, whatever history produced it.
@@ -56,8 +56,8 @@ state is named by a stable id (the `DefId` of its file's name), never by its pla
 
 ```text
                  ┌──────────────────────────── presentation ───────────────────────────┐
-                 │ games/shinobi-society/web (client)  crates/render ◄ crates/ui        │
-                 │ games/shinobi-society/presentation (HUD, sounds, feel, characters)   │
+                 │ a game's client (games/<game>)  crates/render ◄ crates/ui            │
+                 │ a game's presentation (HUD, sounds, feel, characters)                │
                  │ crates/web (browser platform: connection, loading, page, records)    │
                  └──────────────┬───────────────────────────────────────────────────────┘
                                 │ predicted world (read only)
@@ -69,16 +69,16 @@ state is named by a stable id (the `DefId` of its file's name), never by its pla
         └───────────────┬────────────────────────────────┴─────────────────────┘
                         │ Partition<G>: step · snapshot · restore · fork · hash · inspect
               ┌─────────┴──────────┐        ┌──────────────────────┐
-              │ crates/kernel      │◄───────│ games/shinobi-society│
+              │ crates/kernel      │◄───────│ a game's rules       │
               │ deterministic core │  Game  │ (rules, level, bot)  │
               └────────────────────┘        └──────────────────────┘
 ```
 
 Dependencies only point down. The kernel knows nothing of networks, files, clocks or pixels; the
 renderer knows nothing of the simulation; the game's rules know nothing of either. What a game
-computes only to be shown or heard is a crate of its own above its rules
-(`games/shinobi-society/presentation`: the HUD's values, the minimap, nameplates, the sounds, how
-impacts feel, the characters' models, with the data they draw on), which reads the rules and is
+computes only to be shown or heard is a crate of its own above its rules (Shinobi Society's
+presentation: the HUD's values, the minimap, nameplates, the sounds, how impacts feel, the
+characters' models, with the data they draw on), which reads the rules and is
 never read by them: the server links the rules alone, and editing a sound or a UI document
 rebuilds neither the rules nor the server.
 
@@ -118,13 +118,13 @@ and `integra-structures` (destructible structures: support collapse in one pass 
 lifetimes as deadlines, `deadline` and `expired`).
 
 The last six operate on plain geometry, definitions and host-owned state. They do not name a game
-or depend on its components. Shinobi keeps its existing component schemas and supplies adapters:
+or depend on its components. A game keeps its own component schemas and supplies adapters:
 physics receives time steps, collision response (the steepest face a walker stands on:
-`CharacterSettings::walkable`, 0.5 in the game's `movement::motion::WALKABLE`) and terrain policy;
-the navigation receives the solids and the ground as a `Source` and the walkers as `Profile`s
-(`world::navigation`), and keeps nothing of the world's (every walker of the rules finds its way on
-it: monsters, the server's bots, a battlefield's bots; seals are barriers in it; a level names no
-ways of its own; monsters steer round each other, `Scene::steer` on `steer::avoid`); the camera receives the obstacles, rooms
+`CharacterSettings::walkable`) and terrain policy; the navigation receives the solids and the
+ground as a `Source` and the walkers as `Profile`s, and keeps nothing of the world's (in Shinobi
+Society every walker of the rules finds its way on it: monsters, the server's bots, a
+battlefield's bots; its seals are barriers in it; a level names no ways of its own; monsters steer
+round each other with `steer::avoid`); the camera receives the obstacles, rooms
 and doorways around it (`Surroundings`); abilities
 receive opaque condition/tag bits and a resource budget, and play the moves the game writes as
 data in its own words (its tags, inputs and tempo channels); structures receive a material catalog
@@ -142,8 +142,8 @@ runs the same steps. `Timeline::until(set, tempo, now, tags)` and `Timeline::ove
 stored facts when a move leaves a set of tags (a blow lands) and when it is over (its actor is free),
 a held phase reckoned held until full, so whoever shows the move is told when without working its
 phases out again. So for all state that changes with time: the tick it began or ends is stored
-(a monster's `mood_since`, an earth wall's `crumbles_at`, a channel's `began`, a weather's `began`,
-a sentry's `ready_at`), so a row is written when something happens, not every tick it lasts.
+(when a monster's mood began, when a wall crumbles, when a channel or a weather began, when a
+sentry is ready again), so a row is written when something happens, not every tick it lasts.
 Durations follow tempo channels the game names (a weapon's file timings at the world's pace, as an
 upgrade makes them), scaled by exact integer rounding. What a hit strikes is
 `integra_spatial::reach`: a sector, an arc swept between two facings, a disc or a strip over the
@@ -152,13 +152,13 @@ a lane (a path's lanes), or a capsule. Over candidate bodies indexed once (`Targ
 keeps with its world keyed on the stamps of the columns it read), broadphase first; the caller says
 who may be struck, asked only of those a shape holds, before sight is traced through its occluder;
 answers in key order. A zone a game telegraphs is the shape its attack strikes.
-Shinobi Society's weapons are `data/skills/<id>.json`'s `moves` (`combat::moves`), played for
-every weapon by `combat::weapons`; what data cannot say (a flash step, a flight, a ricochet) is a
-hook its module registers by effect (`weapons::Hooks`), never a central `match`. A monster's
-attack phases end on what happens in the world (a leap until it lands, a string of beats), so its
-own step runs them, on the same `Timeline` restarted as each phase begins (`Timeline::restart`,
-counted from its next step): its clock is facts too (`Monster::clock`, `Monster::timer`).
-The game owns water walking, flight, chakra, effects, construction permission, travel and content.
+Shinobi Society's weapons are moves in its skill files, played for every weapon by one module;
+what data cannot say (a flash step, a flight, a ricochet) is a hook a module registers by effect,
+never a central `match`. An attack whose phases end on what happens in the world (a monster's
+leap until it lands, a string of beats) is run by its owner's own step, on the same `Timeline`
+restarted as each phase begins (`Timeline::restart`, counted from its next step): its clock is
+stored facts too. What is a game's own stays the game's (Shinobi Society's water walking, flight,
+chakra, effects, construction permission, travel and content).
 Spatial indexes are derived read-only data; rebuilding one cannot change a query's answer. A planned
 town's own index answers a region, a segment or a point of the ground (`Settlement::pieces_in`,
 `pieces_along`, `pieces_at`), a building is found by its stable key through a sorted table
@@ -169,10 +169,10 @@ world state laid over it through the engine's edit layer (`integra_settlement::{
 Standing}`: which buildings changed and which pieces each owns, queries that leave out what no
 longer stands as planned), a building's blueprint is `Settlement::blueprint` with the game's rubble
 policy, and a piece with no state of its own stands whole (`integra_structures::states`).
-A shot's tick is one pure `projectiles::Shot::step` (swelling, slowing, flight) shared by live
-shots, previews and a breath; bodies are swept over the whole tick (`integra_spatial::sweep`,
-earliest first, ties by entity id), the world checked every `SHOT_STEP`. What a skill's effect is
-lives in one row (`skills::spec::EffectSpec`): its use, kind, cast, sizing and units.
+A shot's tick is one pure step (swelling, slowing, flight) shared by live shots, previews and a
+breath; bodies are swept over the whole tick (`integra_spatial::sweep`, earliest first, ties by
+entity id), the world checked at a fixed step along it. What a skill's effect is lives in one row
+of the game's (in Shinobi Society: its use, kind, cast, sizing and units).
 
 The server and the CLI are libraries generic over the game. `integra_kernel::Game` is only the
 simulation core, all a `Partition` needs to run, replay and fork a world: the schema, the
@@ -226,11 +226,9 @@ corrections):
   The CLI takes both, `integra_cli::main::<G, P>()`.
 
 None of them run inside the simulation; a village, a resident, a founder are the game's words for
-what they answer. The binaries that bind them to a game live with it: the server in
-`games/shinobi-society/server`, which links the rules and nothing of the client, the CLI in
-`games/shinobi-society/native`, and the browser client in `games/shinobi-society/web`; so does
-the game's presentation, `games/shinobi-society/presentation`. No crate under `crates/` depends on
-a game except in tests.
+what they answer. The binaries that bind them to a game live with it, under `games/<game>/`: its
+server, which links the rules and nothing of the client, its CLI and its browser client; so does
+the game's presentation. No crate under `crates/` depends on a game except in tests.
 
 Under the browser client is the browser's platform, `crates/web` (`integra-web`). `crates/client`
 stays pure (no I/O, no clock), which is why the transport is a crate of its own:
@@ -287,8 +285,8 @@ stays pure (no I/O, no clock), which is why the transport is a crate of its own:
   (`journal`), and its heap, counted by an allocator the program installs (`heap::Counting`).
 
 Browser parts are wasm32 only; the rest builds everywhere, so a headless client keeps the same
-records. Its own twins of the browser's parts (`games/shinobi-society/web/src/native/`: net,
-loading, platform) share their rules (`net::Shared`, `loading::State`).
+records. A game's client keeps its own twins of the browser's parts off the browser (net, loading,
+platform), which share their rules (`net::Shared`, `loading::State`).
 Asks a player makes once ride the commands on `integra_client::Riding`, under a `Serial`
 (non-zero, wraps, never the one the world carried out last) where the rules must tell a new ask
 from a repeat.
@@ -320,56 +318,55 @@ data. A tool reads its arguments as declared (`tool::Args`, `Param::list`): a de
 on its parameter. A game's definitions of one kind, one file each, are an `integra_data::Catalog`;
 fixed-size text in plain data is `integra_kernel::Text<N>`; charges that come back one at a time are
 an ability's cooldown (`integra_abilities::Definition`), never a count plus a countdown of the
-game's own. The game lists its plugins once, sorted by name (`PLUGINS` in
-`games/shinobi-society/rules/src/lib.rs`), and builds its `Schema`, its `Schedule` and its tool
+game's own. The game lists its plugins once, sorted by name (Shinobi Society's `PLUGINS`), and
+builds its `Schema`, its `Schedule` and its tool
 catalog from them with `Rules`. A system is placed by what it runs after or before
 (`rules.system("dives", dives).after("tethers")`), and `Rules` resolves every such constraint to one
 total order, the same in every build (ties go to registration order; an unknown name or a cycle
 panics when the rules are built). A system that has nothing to do unless some entity has a component
 of its feature says so (`.when_any::<Pool>()`, `Placement::when_any`, or one of several:
-`.when_any_of::<(Kunai, Returning)>()`; its `Guard` in `crates/kernel/src/schedule.rs`): the
+`.when_any_of::<(Arrow, Returning)>()`; its `Guard` in `crates/kernel/src/schedule.rs`): the
 schedule skips it on every tick no entity has one when its turn comes, a row count read from world
 state alone, so every replica skips on the same ticks and a mechanism nobody in the world is using
-costs nothing a tick (the `mechanisms` bench holds those systems in an idle world to a budget, and
+costs nothing a tick (Shinobi Society's `mechanisms` bench holds those systems in an idle world to a budget, and
 checks that running them anyway changes nothing). A system gets one guard, and only if it does
 nothing at all without one (no state changed, no signal, no timer or resource advanced): one that
 also acts without it (spawns from a resource or a level, ticks a clock) is left unguarded. Which
 columns a rule writes for nothing (a new stamp, the same bytes) is the kernel's `WriteAudit`
-(`Schedule::run_audited`, or `WriteAudit::seen` after `Partition::step_watched`); the game's
-`tests/game/rule_writes.rs` plays a busy level and every level audited, and fails on a rule that
-does so on more than one tick in fifty, every rule held to the same share with no exemption list. A
+(`Schedule::run_audited`, or `WriteAudit::seen` after `Partition::step_watched`); a game's test
+plays a busy level and every level audited, and fails on a rule that does so on more than one
+tick in fifty (Shinobi Society's does), every rule held to the same share with no exemption list. A
 state read on both sides of the system that counts it stores its end ticks and a phase written only
-on the tick it changes (`counter::Countering`). So adding a feature adds a module and one line, and
+on the tick it changes (in Shinobi Society, a counter's phase). So adding a feature adds a module and one line, and
 two features added at once touch different files. State every feature reads (bodies, players,
-blocks, the level's tuning, the command) is the game's `components`; everything else lives with the
-feature that owns it.
+blocks, the level's tuning, the command) is the game's shared components; everything else lives
+with the feature that owns it.
 
-The client follows the same shape. `App` (`games/shinobi-society/web/src/app/`) is split by
-concern (the cast, the session, connecting, entering, the camera, aiming, the view, panels, the
-flight log), and what a feature draws over the world every frame (shapes, particles, models,
-the elements' effects, lights, guides, labels, the sky, and what it makes heard) is a `Layer` in
-that feature's module, listed in `layers::all()`: the frame hands every layer the same `Drawing`
-(the world drawn, where every figure and monster is, you, the camera's eye, the frame's time, the
-command, the weather blended) at fixed points of the frame (the order is in `layers`' docs), so a
-new one needs no field of `App` and no line in its frame. Every effect flings and retires what it
+A game's client follows the same shape. Shinobi Society's `App` is split by concern (the cast, the
+session, connecting, entering, the camera, aiming, the view, panels, the flight log), and what a
+feature draws over the world every frame (shapes, particles, models, the elements' effects,
+lights, guides, labels, the sky, and what it makes heard) is a `Layer` in that feature's module
+(the game's trait, kept in one order by `integra_web::layers`), listed once: the frame hands every
+layer the same drawing (the world drawn, where every figure and monster is, you, the camera's eye,
+the frame's time, the command, the weather blended) at fixed points of the frame, so a new one
+needs no field of `App` and no line in its frame. Every effect flings and retires what it
 throws the engine's way: `integra_render::motion` (arcs, drag, drops, glints) and
 `integra_render::bursts` (a list on its own clock, its `Dice`; `Bursts::until` runs one on the page
-clock). A weapon's blows are data: its skill file's `look.vfx` binds `blow`, `finisher`, `charged`
-and `slam`, played by `combat/weapons/blows.rs` at the contact, handed `tint`, `pale`, `hit` and
-`landed`, sized by `Effects::sized_by`. An effect's phase reads the frame's page clock,
-`Drawing::clock()` (seconds, wrapped hourly); what follows a target eases by
-`integra_math::ease::approach(dt, tau)`; a blow's numbers are `combat::weapons::impact_dice` (a `Dice`
-keyed by the impact), and how a status looks is read once (`world::elements::status_colour`). How a
-monster's materials glow (eyes, seal lights, stripes, claws, markings, lanterns) is its body file's
-`glows`: its own colour pushed towards another and brightened by named curves of its animation graph
+clock). A weapon's blows are data too: its skill file binds an effect to each moment of a blow (a
+blow, a finisher, a charged blow, a slam), played at the contact and handed its colours and
+numbers. An effect's phase reads the frame's page clock (seconds, wrapped hourly); what follows a
+target eases by `integra_math::ease::approach(dt, tau)`; a blow's numbers are a `Dice` keyed by
+the impact, and how a status looks is read once. How a monster's materials glow (eyes, seal
+lights, stripes, claws, markings, lanterns) is data in its body file: its own colour pushed
+towards another and brightened by named curves of its animation graph
 (`integra_model::anim::graph` curves: rules per layer by state and condition, read with
 `Graph::sample`), not a function per kind. What a feature shows of a happening (a blast,
 a shell bursting, dust shaken off) is an effect from data, played through its layer's `vfx`
 (`integra_vfx`: handed its colours and numbers as inputs, `Instance::inputs`, and the wind where it
 plays, `Instance::wind`), held to the frame's effects budget and the player's quality; a play
-outliving what showed it is kept by its layer's key and played on to its end (`vfx::Kept`). Something
+outliving what showed it is kept by its layer's key and played on to its end. Something
 broken into pieces of itself (a boulder, a prop, a building's piece, a falling mass) is cut into
-them on a worker by `integra-fracture` and drawn through the client's pool (`vfx::shatter`), each
+them on a worker by `integra-fracture` and drawn through the client's pool, each
 piece flown, landed and faded by the vertex shader from its age alone, as many as the player's
 preset allows ([*Effects as data*](docs/architecture/effects.md), *Shatter*). What a
 layer hands the renderer stays the renderer's: after a lost context a renderer built anew takes it
@@ -377,7 +374,7 @@ over under the same ids (`Renderer::take_over`), and only what the caller can fe
 (decoded textures, meshes marked `Renderer::release_source`) is uploaded anew, by its holder, when
 `Renderer::restores` changes; no layer re-uploads by hand. Placements gathered each pass are
 `integra_render::Placements<K>` (placed by the caller's key, the rest swept), and a model the client
-bakes is wanted by need from one keyed store, `io::bakery::Shelf`. Which level of detail each
+bakes is wanted by need from one keyed store. Which level of detail each
 instance draws is the renderer's: a set uploaded with its levels (`Renderer::upload_lod_instances`,
 `Lods`: meshes, distances that may grow with scale, a reach, an impostor hand-over) picks each
 instance's level in the GPU cull pass (on the CPU for small sets and WebGL2, re-picked every 2 m),
@@ -394,8 +391,8 @@ crosshair is on dims, `dim_near_middle`). A place of the screen that tells notic
 banner, a corner slip) is `integra_ui::notices` over a JSON catalogue (takeovers, news in turn,
 ambient; `told_in` shares a node), never a feature's own queue. A number is written one way per kind
 by `integra_math::figures::Figure` (clock, countdown, compact, grouped, decimals), named in a UI
-document's text hole (`{left:clock}`) and used by a program's own words (the game's
-`presentation::words`). A UI's values are written in place from what the program holds
+document's text hole (`{left:clock}`) and used by a program's own words (in Shinobi
+Society, its presentation's). A UI's values are written in place from what the program holds
 (`integra_ui::Values::write`, any `serde::Serialize`); a part's hidden shape is its `Default`, so a
 frame names the same names every frame and nothing is built as a tree. Counts drive repeated parts
 (`repeat` bound to a count, numeric conditions), a flash fires on a bound number's change, a node's
@@ -404,8 +401,9 @@ after layout by their real size (`label`, `obstacle`).
 
 ## Engine and game
 
-integra is a generic engine; `games/shinobi-society` is
-the game it is built for first. Engine work is driven by that game but never shaped to it:
+integra is a generic engine; Shinobi Society (`games/shinobi-society`, a 3D game about belonging to
+a village of shinobi, for the web and native) is the game it is built for first. Engine work is
+driven by that game but never shaped to it:
 
 - **Built on demand.** An engine capability (terrain, partitions, persistence, scripting, …) is
   added when Shinobi Society needs it, not speculatively, and only as far as it needs it.
@@ -415,15 +413,23 @@ the game it is built for first. Engine work is driven by that game but never sha
   systems and data under `games/`. The test: would a racing game or a city builder use it as is?
   A town's set dressing names effects (`integra_settlement::dressing::Emit::effect`), never a closed
   list of one game's ambience.
+- **Readable alone.** Engine code and engine docs make sense without `games/`: a comment or a doc
+  may name Shinobi Society as an example where that helps, but never cites a game's file, leans
+  on a game's doc or describes a game's concept as the engine's. An engine test reads what its own
+  crate holds, never a game's data; checking a game's data is the game's tests' job.
+- **Tested on a toy.** An engine test plays the toy game (`crates/toy`, `integra-toy`: the smallest
+  complete game, every trait a driver asks implemented as simply as it can be, with a data
+  directory of its own) or a game made for the one mechanism it tests; never a game under
+  `games/`, which no `crates/*/Cargo.toml` names in any section. What a game itself does is its
+  own tests' job.
 - **Game first, then lift.** When unsure whether something is generic, write it in the game crate
   and move it down into the engine once a second use, or a clearly generic shape, appears.
 - **The contract holds.** Every new capability keeps the invariants above, determinism first.
 
 ## The topics
 
-Each topic lives in its own file under [docs/architecture/](docs/architecture/), the same rule as
-the game's docs: a new engine feature gets a new file there (and a line below), not a paragraph in
-a shared one. Read the one your change touches.
+Each topic lives in its own file under [docs/architecture/](docs/architecture/): a new engine
+feature gets a new file there (and a line below), not a paragraph in a shared one. Read the one your change touches.
 
 The simulation and its server:
 
@@ -437,7 +443,7 @@ The simulation and its server:
 - [operator-tools.md](docs/architecture/operator-tools.md): the typed tools a game lists for developers and agents (`Game::tools`)
 - [durable-partitions.md](docs/architecture/durable-partitions.md): partitions kept in object storage under a lease epoch (`integra_host::Store`)
 - [time.md](docs/architecture/time.md): turning a world back to an earlier moment, and a map's own time standing still
-- [weather.md](docs/architecture/weather.md): the weather jutsu's map-wide sky as world state
+- [weather.md](docs/architecture/weather.md): a weather over a whole map's sky as world state
 - [recordings.md](docs/architecture/recordings.md): a recording's files, and replays and forks from them
 - [screenings.md](docs/architecture/screenings.md): episodes worth watching, watched live or replayed instead of one's own world
 
@@ -445,6 +451,7 @@ The client and the network:
 
 - [prediction.md](docs/architecture/prediction.md): client prediction and reconciliation, corrections, aiming, and what is drawn on which clock
 - [network-telemetry.md](docs/architecture/network-telemetry.md): every millisecond and byte given a named cause; what each rule costs
+- [analytics.md](docs/architecture/analytics.md): player analytics written beside the play, never in its way: the server's events, the rules' facts and a page's (`crates/analytics`)
 - [client-records.md](docs/architecture/client-records.md): the flight log and journal that show what the player saw
 - [loading.md](docs/architecture/loading.md): loading in stages, what the world drawn needs and how soon, memory budgets, work off the page's thread
 

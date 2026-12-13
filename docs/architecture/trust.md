@@ -17,9 +17,9 @@ The server is the only authority; clients are untrusted input devices.
   is within reach, in sight and free, so naming a far or hidden object gains nothing either.
 - **Hidden information stays on the server.** `Game::view(world, viewer)` is the world as that
   player may know it, and it is all their client receives, with the signals of the ticks since its
-  last state that the same view lets it know (`ReplicationView::signals`). Shinobi Society
-  (`games/shinobi-society/rules/src/visibility.rs`) sends other players and orbs only within
-  `Tuning::vision_range` and line of sight past the level's blocks; players out of sight are
+  last state that the same view lets it know (`ReplicationView::signals`). Shinobi Society,
+  for one, sends other players and orbs only within its vision range and line of sight past the
+  level's blocks; players out of sight are
   redacted, and the random generator is blanked. Hiding is closed by default: every component
   says who may be sent it where it is registered (`integra_kernel::View`: always, only while its
   entity is in sight, only to its owner, or never; `Rules::component::<T>(view)`), so a component
@@ -32,13 +32,13 @@ The server is the only authority; clients are untrusted input devices.
   without whom it hunts, a rival's unplayed techniques) is a row shown otherwise, said once in an
   `integra_kernel::Rewrites` that answers the wire's filter, its cache's key and `Game::view`
   alike (`World::rewrite`), so the view sent and the view the tests hold it to cannot drift apart. The kernel applies the policy; whom a view redacts or hides (sight, sides,
-  teams) stays the game's, worked out once per side, not per client. Words work the same way: what a
-  player says is a `shinobi.Speech` signal of the tick it was said in (`speech`), sent only to the
-  speaker and the players within `Tuning::hearing_range` of where it was said, so nobody can
-  overhear from afar; a blow (`shinobi.Impact`) goes only to those sent the one it struck. A modified client cannot reveal
+  teams) stays the game's, worked out once per side, not per client. Words work the same way: in Shinobi
+  Society what a player says is a signal of the tick it was said in, sent only to the speaker and
+  the players within hearing range of where it was said, so nobody can overhear from afar; a blow
+  goes only to those sent the one it struck. A modified client cannot reveal
   what is not on the wire. The simulation itself always steps the full world; views are computed
   after each tick, so determinism and recordings are untouched, and your own movement is still
-  predicted exactly (`games/shinobi-society/rules/tests/game/prediction.rs` runs on views).
+  predicted exactly (a game's prediction tests run on views).
 - **Accounts.** Every connection signs in through the control plane (`integra_control::accounts`):
   a name and password (Argon2id hashes in its database) or the session token an earlier `Welcome`
   handed out (random 256-bit, stored hashed, valid on every node, expiring after `SESSION_IDLE`
@@ -76,7 +76,7 @@ The server is the only authority; clients are untrusted input devices.
   loopback, or a bearer `--admin-token` (`INTEGRA_ADMIN_TOKEN`) when one is set. `/partitions` is
   public and shows only what `Hosting::listing` lets anyone know.
 - **Aim audit.** What a cheat can still do legally is aim better than a person. `integra audit
-  <run>` replays a recording through `Observed::auditor`; Shinobi Society's (`audit.rs`) reports per
+  <run>` replays a recording through `Observed::auditor`; Shinobi Society's reports per
   actor (and account: the server writes `accounts.jsonl` next to each recording) how many shots
   were dead on, snapped onto a target right before firing, or aimed at players the shooter could
   not see. It is evidence for a person to judge: the built-in bots aim perfectly and are flagged.

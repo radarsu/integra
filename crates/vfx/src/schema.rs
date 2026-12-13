@@ -402,6 +402,38 @@ pub fn schema() -> Value {
     })
 }
 
+/// Whether an effect file fits `schema` (this module's [`schema()`], made once by the caller): as
+/// written, or as a library works it out ([`crate::Effect::flat`]). It may hold only the fields the
+/// schema names, and each of its layers only the fields its kind's schema names and all that kind
+/// requires. `Err` says the first that does not.
+pub fn fits_schema(schema: &Value, file: &Value) -> Result<(), String> {
+    let root = file.as_object().ok_or("an effect file is a JSON object")?;
+    if let Some(field) = root.keys().find(|field| schema["properties"].get(field.as_str()).is_none()) {
+        return Err(format!("`{field}` is not a field the schema names"));
+    }
+    let described =
+        schema["properties"]["layers"]["items"]["oneOf"].as_array().ok_or("the schema describes no layers")?;
+    for layer in file["layers"].as_array().ok_or("no `layers`")? {
+        let kind = match layer.get("use") {
+            Some(_) => "use",
+            None => layer["kind"].as_str().ok_or("a layer names no `kind` and `use`s nothing")?,
+        };
+        let title = format!("{kind} layer");
+        let own =
+            described.iter().find(|d| d["title"] == title).ok_or_else(|| format!("the schema has no {kind} layer"))?;
+        let name = layer["name"].as_str().or(layer["use"].as_str()).unwrap_or(kind);
+        let fields = layer.as_object().ok_or_else(|| format!("layer `{name}` is not a JSON object"))?;
+        if let Some(field) = fields.keys().find(|field| own["properties"].get(field.as_str()).is_none()) {
+            return Err(format!("layer `{name}`: `{field}` of a {kind} layer is not in the schema"));
+        }
+        let required = own["required"].as_array().into_iter().flatten().filter_map(Value::as_str);
+        if let Some(missing) = required.into_iter().find(|field| !fields.contains_key(*field)) {
+            return Err(format!("layer `{name}`: a {kind} layer has no `{missing}`, which the schema requires"));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -472,5 +504,99 @@ mod tests {
         assert!(variant(&schema, "light")["properties"]["intensity"]["anyOf"][0]["$ref"].as_str().is_some_and(|r| r.ends_with("/Curve")));
         assert_eq!(variant(&schema, "sprites")["properties"]["scale"]["anyOf"][0]["type"], "number");
         assert_eq!(variant(&schema, "light")["properties"]["intensity"]["anyOf"][1]["pattern"], "^=");
+    }
+
+    const RAMPS: &str = r#"{ "fire": [[0.0, [0, 0, 0]], [0.5, [2.0, 0.6, 0.1]], [1.0, [6, 5, 4]]] }"#;
+    const BOOK: &str = r#"{ "kind": "flipbook", "cols": 8, "rows": 8, "frames": 64, "fps": 30, "loop": true,
+      "layers": ["fire_loop.a.png", "fire_loop.b.png"] }"#;
+    const NOISE: &str =
+        r#"{ "kind": "mask", "tile": true, "channels": ["fbm", "cells", "streaks", "fine"], "layers": ["noise.png"] }"#;
+    const ROCK: &str = r#"{ "scan": "rock.glb", "size": [1.0, 0.5, 0.8], "centre": [0.0, 0.25, 0.0], "radius": 0.6, "triangles": [400, 120] }"#;
+
+    /// A few effect files, every kind of layer among them, a part with params and effects that use
+    /// it.
+    const EFFECTS: [(&str, &str); 5] = [
+        (
+            "fireball",
+            r#"{ "about": "A fireball", "duration": 2.0, "layers": [
+              { "name": "core", "role": "gameplay", "kind": "sprites", "book": "fire_loop", "ramp": "fire",
+                "spawn": { "burst": 3 }, "life": 2.0, "size": 0.5, "glow": 3.0, "frames": 30 },
+              { "name": "wake", "kind": "ribbon", "length": 0.4, "width": [0.6, 0.0],
+                "material": { "texture": "noise", "channel": "streaks", "scroll": [-2, 0], "ramp": "fire", "intensity": 3 } },
+              { "name": "shell", "kind": "mesh", "shape": "sphere", "scale": [0.8, 1.0],
+                "material": { "texture": "noise", "channel": "fbm", "ramp": "fire", "rim": 2, "one_sided": true } },
+              { "name": "light", "role": "gameplay", "kind": "light", "color": [1, 0.5, 0.2], "intensity": [6, 2], "radius": 8 } ] }"#,
+        ),
+        (
+            "shower",
+            r##"{ "about": "A part: sparks.", "part": true, "duration": 0.5, "size": 2,
+              "params": { "count": { "default": 10, "about": "how many sparks" }, "color": "#ff8000", "glow": [4, 0] },
+              "layers": [
+              { "name": "sparks", "role": { "gameplay": 1, "cosmetic": 3 }, "kind": "sprites", "sprite": "spark", "end": 0.1,
+                "offset": [0, 1, 0], "spawn": { "burst": "=count * 2" }, "life": 1, "size": "=size / 20", "color": "$color",
+                "glow": "$glow", "velocity": { "speed": [1, "=duration * 4"] } } ] }"##,
+        ),
+        (
+            "host",
+            r#"{ "duration": 2, "size": 6, "params": { "heat": 2 }, "layers": [
+              { "use": "shower", "with": { "count": "=heat * 3", "color": "2000K" }, "start": 0.5, "offset": [1, 0, 0] },
+              { "use": "shower", "name": "late", "start": 1.8, "scale": 0.5, "role": "cosmetic", "at_least": "medium" },
+              { "name": "smoke", "role": "gameplay", "kind": "volume", "shape": "ball", "offset": [0, 1, 0], "dimensions": [2, 1, 2],
+                "density": [0.5, 1.5], "ramp": "fire", "glow": [2, 0] },
+              { "name": "haze", "kind": "fog", "offset": [0, 1, 2], "radius": [2.0, 5.0], "density": [0.0, 0.8, 0.0] } ] }"#,
+        ),
+        (
+            "burn",
+            r#"{ "duration": 4, "size": 2, "layers": [
+              { "name": "scorch", "kind": "decal", "mark": "scorch", "start": 0.1, "radius": 1.5,
+                "opacity": [0, 1, 1, 0], "glow": [3, 0], "glow_color": [1, 0.3, 0.05] } ] }"#,
+        ),
+        (
+            "rubble",
+            r#"{ "duration": 4, "layers": [
+              { "name": "rocks", "role": { "gameplay": 1, "cosmetic": 3 }, "kind": "debris", "pieces": ["rock"],
+                "spawn": { "burst": 24 }, "life": 3.5, "size": [0.1, 0.25], "shape": { "kind": "disc", "radius": 0.4 },
+                "velocity": { "speed": [3, 6], "direction": "up", "spread": 50 }, "fade": 0.5 } ] }"#,
+        ),
+    ];
+
+    /// Every layer of each effect file, as written and as worked out, has only fields its kind's
+    /// schema names, and all it requires: the schema fits the files the format reads. A game holds
+    /// its own effect files to it the same way, with [`fits_schema`].
+    #[test]
+    fn every_effect_file_fits_the_schema_as_written_and_as_worked_out() {
+        let library = crate::Library::parse(&crate::Sources {
+            textures: vec![("fire_loop", BOOK.as_bytes()), ("noise", NOISE.as_bytes())],
+            ramps: RAMPS.as_bytes(),
+            effects: EFFECTS.iter().map(|(name, text)| (*name, text.as_bytes())).collect(),
+            debris: vec![("rock", ROCK.as_bytes())],
+        })
+        .unwrap();
+        let schema = schema();
+        let kinds: BTreeSet<_> = EFFECTS
+            .iter()
+            .flat_map(|(_, text)| serde_json::from_str::<Value>(text).unwrap()["layers"].as_array().unwrap().clone())
+            .filter_map(|layer| layer["kind"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(kinds, names(KINDS), "every kind of layer is among the files");
+        for (name, text) in EFFECTS {
+            fits_schema(&schema, &serde_json::from_str(text).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let flat = &library.effect(library.id(name).unwrap()).flat;
+            fits_schema(&schema, flat).unwrap_or_else(|e| panic!("{name}, worked out: {e}"));
+        }
+    }
+
+    #[test]
+    fn a_field_the_schema_does_not_name_or_one_it_requires_and_is_missing_does_not_fit() {
+        let schema = schema();
+        let fits = |file: Value| fits_schema(&schema, &file);
+        assert_eq!(fits(json!({ "layers": [{ "kind": "light", "intensity": 1, "radius": 1 }] })), Ok(()));
+        let unknown =
+            fits(json!({ "layers": [{ "name": "lamp", "kind": "light", "intensity": 1, "radius": 1, "glwo": 1 }] }));
+        assert!(unknown.unwrap_err().contains("layer `lamp`: `glwo` of a light layer"));
+        assert!(fits(json!({ "layers": [], "durration": 1 })).unwrap_err().contains("`durration`"));
+        assert!(fits(json!({ "layers": [{ "rate": 1 }] })).is_err(), "a layer of no kind");
+        let without = fits(json!({ "layers": [{ "name": "ring", "kind": "mesh" }] }));
+        assert!(without.as_ref().is_err_and(|e| e.contains("layer `ring`: a mesh layer has no")), "{without:?}");
     }
 }

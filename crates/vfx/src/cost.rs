@@ -976,8 +976,7 @@ pub fn bake(library: &Library, effect: EffectId, quality: Quality, draws: Draws)
 /// by the square: how far it reaches is how far it travels, which its size does not grow); how far
 /// it reaches is still taken from it played still (the client adds how far it travels). Some forty-eight plays in
 /// all (sixty-four for a flight), paid once an effect and a way of drawing it, ahead of its first
-/// play (the client bakes a few samples a frame as the library comes to hold effects,
-/// `shinobi-society/web/src/vfx/mod.rs`).
+/// play (a client bakes a few samples a frame as its library comes to hold effects).
 pub struct Baking {
     effect: EffectId,
     quality: Quality,
@@ -1413,8 +1412,9 @@ impl GpuModel {
     }
 
     /// A quality's own picture, pixels: 1920x1080 times the preset's render scale (`Low` 0.7,
-    /// `Medium` 0.85, `High` 1), and 2560x1440 times 1.25 at `Max` (the game's presets,
-    /// `www/graphics.json`): where its reference GPU was measured and [`Budget::ms`] is held.
+    /// `Medium` 0.85, `High` 1), and 2560x1440 times 1.25 at `Max` (the render scales a game's
+    /// graphics presets are held to): where its reference GPU was measured and [`Budget::ms`] is
+    /// held.
     pub const fn picture(quality: Quality) -> (u32, u32) {
         match quality {
             Quality::Low => (1344, 756),

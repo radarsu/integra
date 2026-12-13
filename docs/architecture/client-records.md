@@ -10,8 +10,7 @@ any client writes in it: the frame's laps and its layers' costs, the netcode's s
 and cues, what looks wrong, `flight::anomalies`, read through the client's own names for its
 events, `anomalies::Vocabulary`, when the log and the journal go to the server, `flight::Reports`,
 the pictures of the last moments, `flight::shots`, and the frames' pace; what each line holds of
-the game, and what it calls its kinds of thing, is the game's, `App::record` in
-`games/shinobi-society/web/src/app/record.rs` and `games/shinobi-society/web/src/flight.rs`): a
+the game, and what it calls its kinds of thing, is the game's): a
 header (game, schema, commit, tick rate, who played where) and a line per frame with the ticks
 predicted and confirmed, the link (in flight, margin at the server, round trip, stalled), the
 command sent, you as predicted, confirmed and drawn, everyone else and every monster as drawn and
@@ -24,53 +23,51 @@ reports them to nobody, so a shader the browser refuses is otherwise only a blac
 keeps the last minute and sends it on F8 (`POST /api/flight`, as the signed-in player; the server
 keeps it next to the session's recording); `integra trace` reads it like a recording.
 
-The same client also runs **without a browser**. `App` asks little of its page, and the modules
-that ask it (`input`, `net`, `assets`, `loading`, `platform`, `login`, `hud`, `chat`, `progress`,
-the creator's form) each have a native twin with the same interface
-(`games/shinobi-society/web/src/native/`; in a browser `net`, `loading` and `platform` are
-`integra_web`'s):
+A game's client can also run **without a browser**, as Shinobi Society's does. Its `App` asks little of
+its page, and the modules that ask it (`input`, `net`, `assets`, `loading`, `platform`, `login`,
+`hud`, `chat`, `progress`, the creator's form) each have a native twin with the same interface
+(in a browser `net`, `loading` and `platform` are `integra_web`'s):
 controls a script holds, a WebSocket on a thread of its own (with added latency on demand), files
-read from its `www/` (`games/shinobi-society/web/www/`), forms and panels as plain data (`page`) the driver fills and reads. Everything
+read from the page's own folder, forms and panels as plain data the driver fills and reads. Everything
 else, prediction, timelines, animation, effects, the HUD and the renderer, is the code the browser
-runs. `integra play` (`games/shinobi-society/native/src/play.rs`, over `shinobi_society_web::native::headless`)
+runs. Its `integra play`
 draws it into an image on the GPU, takes pictures when asked and writes the flight log as it goes,
 so an agent can play, look and measure where no browser can keep up (a software-rendered headless
 Chromium manages a frame a second).
 
 ## `replay-client --layers`
 
-`integra replay-client <journal>` (`games/shinobi-society/native/src/replay_client.rs`, over
-`shinobi_society_web::native::replay`) lives a page's journal again in the same client, headless,
+A game's `integra replay-client <journal>` (Shinobi Society's, the example here) lives a page's
+journal again in the same client, headless,
 and draws the frames asked for (`--shots`, `--shots-every`, every mark). With **`--layers`** each
 of those pictures also says what is on screen as data, for a tool that must read a take rather
-than look at it (the motion capture, `scripts/motion/capture.py`). The renderer is made with
+than look at it (a motion capture, say). The renderer is made with
 `Settings { tags: true, layers: true, .. }` (again after a `context_restored`): the tags image
-and the picture's layers (`docs/architecture/tags.md`). The tags are `High` only: below it the
+and the picture's layers ([*Tags*](tags.md)). The tags are `High` only: below it the
 replay fails before writing anything, with the renderer's error (`` `Settings::tags` is off:
 nothing keeps what this reads ``).
 
 **Who is tagged.** Only while the renderer has its tags on (never in a browser: there no frame is
 marked and no table made) and only on frames drawn, the client keeps a tag table
-(`games/shinobi-society/web/src/tags.rs`, made by `app/tagging.rs` once the frame is assembled):
-one entry per thing drawn, its tag its index plus one, every model of it and every vertex of its
+(made once the frame is assembled): one entry per thing drawn, its tag its index plus one, every model of it and every vertex of its
 guides carrying that tag. `kind` and `name` are:
 
-- `figure`: a shinobi, per entity, all its models (body, what it wears and holds), named as the
-  game knows its character (`social::names::name_of`); `own` says whether it is yours.
-- `monster`: per entity, its models as `combat::impacts::Owners` marks them, named by its kind.
+- `figure`: a character, per entity, all its models (body, what it wears and holds), named as the
+  game knows its character; `own` says whether it is yours.
+- `monster`: per entity, its models as the game marks their owners, named by its kind.
 - `prop`: per entity, a prop drawn as its model, named by its kind; a model the props drew
   without one is the one `props` (a prop drawn as a box or sphere while its model loads is not
   tagged).
 - `model`: a layer's models (`layers::Layers::draw`), per layer and per entity `Owners` marked
   them with (the entity absent where none did), named as the frame's costs name the layer
-  (`kunai::Planted`, `laden::Gear`).
+  (in Shinobi Society `kunai::Planted`, `laden::Gear`).
 - `guide`: per source, its vertices: each layer's (named as above) and each the app draws itself
-  (`monsters::telegraph`, `crosshair::lock_mark`, `hitboxes::draw`, `furnish::guides`,
-  `aiming::draw`).
+  (in Shinobi Society `monsters::telegraph`, `crosshair::lock_mark`, `hitboxes::draw`,
+  `furnish::guides`, `aiming::draw`).
 
 A thing is followed from frame to frame by its kind and entity (a figure, a monster, a prop) or its
 kind and name (a guide, a layer's models with their entity if any), never by its tag
-(`native/facts.rs`, the tracker). It **enters** once it has covered at least 0.0005 of the picture
+(the tracker). It **enters** once it has covered at least 0.0005 of the picture
 on 2 drawn frames in a row, and **exits** after 2 drawn frames in a row under half that or
 absent; in between it stays as it was. The frames stepped over are the pictures the replay
 writes, one after the next (a capture draws every frame of its window).

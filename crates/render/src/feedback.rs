@@ -5,7 +5,7 @@ use super::*;
 
 const SIZE: u32 = 128;
 
-fn renderer() -> Option<&'static mut Renderer> {
+fn renderer() -> Option<Renderer> {
     match pollster::block_on(Renderer::headless(SIZE, SIZE, crate::Settings::default())) {
         Ok(mut renderer) => {
             let mut settings = renderer.settings();
@@ -13,7 +13,7 @@ fn renderer() -> Option<&'static mut Renderer> {
             settings.image_samples = 1;
             pollster::block_on(renderer.set_settings(settings));
             renderer.capture_errors();
-            Some(Box::leak(Box::new(renderer)))
+            Some(renderer)
         }
         Err(error) => {
             eprintln!("skipped: {error}");
@@ -136,7 +136,8 @@ fn the_axes_are_the_drawn_view_s_and_survive_an_unusable_up() {
 
 #[test]
 fn a_hit_flash_pushes_the_rim_furthest_and_keeps_a_darker_core() {
-    let Some(renderer) = renderer() else { return };
+    let Some(mut renderer) = renderer() else { return };
+    let renderer = &mut renderer;
     let recipe = r##"{ "name": "ball", "resolution": 0.02,
         "bones": [ { "name": "hips", "at": [0, 1, 0] } ],
         "materials": { "skin": { "color": "#9a9a9a", "roughness": 0.7 } },
@@ -186,7 +187,8 @@ fn a_hit_flash_pushes_the_rim_furthest_and_keeps_a_darker_core() {
 /// leaves about half its pixels showing what is behind it.
 #[test]
 fn a_dissolved_model_leaves_out_its_share_of_pixels_in_every_pass() {
-    let Some(renderer) = renderer() else { return };
+    let Some(mut renderer) = renderer() else { return };
+    let renderer = &mut renderer;
     let recipe = r##"{ "name": "ball", "resolution": 0.02,
         "bones": [ { "name": "hips", "at": [0, 1, 0] } ],
         "materials": { "skin": { "color": "#c03020", "roughness": 0.7 } },
@@ -235,7 +237,8 @@ fn a_dissolved_model_leaves_out_its_share_of_pixels_in_every_pass() {
 /// with no clearing, is drawn whole.
 #[test]
 fn what_gives_way_clears_the_line_to_the_subject_and_stands_beside_it() {
-    let Some(renderer) = renderer() else { return };
+    let Some(mut renderer) = renderer() else { return };
+    let renderer = &mut renderer;
     // A red sheet across the whole view, halfway between the eye and its target.
     let red = [0.8, 0.1, 0.05];
     let corners = [[-2.0, -1.0, 1.5], [2.0, -1.0, 1.5], [2.0, 3.0, 1.5], [-2.0, 3.0, 1.5]];
@@ -275,7 +278,8 @@ fn what_gives_way_clears_the_line_to_the_subject_and_stands_beside_it() {
 
 #[test]
 fn a_blow_lights_up_where_it_lands_and_nowhere_else() {
-    let Some(renderer) = renderer() else { return };
+    let Some(mut renderer) = renderer() else { return };
+    let renderer = &mut renderer;
     let boxes = wall();
     let plain = renderer.render_image(&frame(&boxes, &[])).expect("draws");
     let at = [0.3, 0.4];
@@ -305,7 +309,8 @@ fn a_blow_lights_up_where_it_lands_and_nowhere_else() {
 
 #[test]
 fn a_blow_from_the_left_darkens_the_left_rim_only() {
-    let Some(renderer) = renderer() else { return };
+    let Some(mut renderer) = renderer() else { return };
+    let renderer = &mut renderer;
     let boxes = wall();
     let plain = renderer.render_image(&frame(&boxes, &[])).expect("draws");
     let edge = EdgePulse { direction: [-1.0, 0.0], amount: 1.0, tint: [0.4, 0.0, 0.0] };
@@ -324,7 +329,8 @@ fn a_blow_from_the_left_darkens_the_left_rim_only() {
 
 #[test]
 fn rolling_the_camera_turns_the_picture() {
-    let Some(renderer) = renderer() else { return };
+    let Some(mut renderer) = renderer() else { return };
+    let renderer = &mut renderer;
     let boxes = wall();
     let marker = [boxes[0], Instance::new([0.6, 1.0, 0.0], [0.12, 0.12, 0.12], [1.0, 0.2, 0.1]).with_emissive(2.0)];
     // Where the marker shows: the centre of its red pixels (not its shadow on the wall).

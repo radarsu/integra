@@ -138,6 +138,28 @@ impl World {
         true
     }
 
+    /// Remove a batch of entities and their components. Returns the number that were alive.
+    /// IDs can repeat and arrive in any order. As with [`World::despawn`], the world itself
+    /// cannot be removed.
+    pub fn despawn_many(&mut self, ids: &[EntityId]) -> usize {
+        match ids {
+            [] => return 0,
+            [id] => return usize::from(self.despawn(*id)),
+            _ => {}
+        }
+        assert!(!ids.contains(&EntityId::WORLD), "the world entity cannot be despawned");
+        // Removing from the live list also weeds out duplicates and stale IDs. Visit each
+        // column just once, with the same sorted list for its range and intersection tests.
+        let mut removed: Vec<_> = ids.iter().copied().filter(|&id| self.entities.remove(id)).collect();
+        if !removed.is_empty() {
+            removed.sort_unstable();
+            for column in &mut self.columns {
+                column.remove_entities(&removed);
+            }
+        }
+        removed.len()
+    }
+
     // ---- components -----------------------------------------------------------------------
 
     /// Attach (or replace) a component. Panics if the entity is not alive or the component is not

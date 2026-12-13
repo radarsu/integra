@@ -330,12 +330,12 @@ fn levels_picked_on_the_gpu_are_the_cpus() {
     .reaching(110.0)
     .giving_way_within(3.0);
     let draws: Vec<(usize, u32)> = vec![(0, 3), (1, 6), (1, 9), (2, 12)];
-    // Every view sees everything: the camera's, a cascade's, the prepass's frustum.
-    let views = [MeshView::new([[0.0; 4]; 6]); 3];
+    let open = MeshView::new([[0.0; 4]; 6]);
+    let outside = MeshView::new([[1.0, 0.0, 0.0, -1000.0]; 6]);
     let eye = [0.3, 1.0, 0.2];
     let depth_eye = [8.0, 0.0, -4.0];
     let camera = CullCamera { view: crate::IDENTITY, scale: [1.0; 2], occlusion: false, temporal: false, eye, depth_eye };
-    for count in [100usize, 9000] {
+    for count in [100usize, MIN_CLUSTERED_INSTANCES + 1] {
         let data: Vec<MeshInstance> = (0..count)
             .map(|i| {
                 let s = [0.5, 1.0, 2.0, 3.0][i % 4];
@@ -359,6 +359,10 @@ fn levels_picked_on_the_gpu_are_the_cpus() {
         // band; then one whose bounds are short of what comes.
         for (frame, eye) in [eye, [eye[0] + 1.3, eye[1], eye[2] - 0.7], [eye[0] + 1.3, eye[1], eye[2] - 0.7]].into_iter().enumerate() {
             let camera = CullCamera { eye, ..camera };
+            // Skip the first cascade, then reuse one depth pick for two cascades. On the
+            // middle frame only the prepass survives and must pick from the camera instead.
+            let cascade = if frame == 1 { outside } else { open };
+            let views = [open, outside, cascade, cascade, open];
             let mut bounds = [0; MAX_LEVELS];
             lod.bounds(&set, &[eye, depth_eye], &mut bounds);
             if frame == 2 {
@@ -389,19 +393,20 @@ fn levels_picked_on_the_gpu_are_the_cpus() {
                     depth_levels[q.level + 1] += 1;
                 }
             }
-            let stride = 3;
+            let stride = views.len();
             for (d, &(level, _)) in draws.iter().enumerate() {
-                let (cam, depth) = (counts[d * stride], counts[d * stride + 1]);
-                let prepass = counts[d * stride + 2];
                 let (want, want_depth) = if frame == 2 {
                     (camera_levels[level].min(bounds[level]), depth_levels[level].min(bounds[level]))
                 } else {
                     assert!(bounds[level] >= camera_levels[level].max(depth_levels[level]), "count {count} level {level}");
                     (camera_levels[level], depth_levels[level])
                 };
-                assert_eq!(cam, want, "count {count}, frame {frame}, draw {d}: the camera's");
-                assert_eq!(prepass, want, "count {count}, frame {frame}, draw {d}: the prepass's");
-                assert_eq!(depth, want_depth, "count {count}, frame {frame}, draw {d}: the depth view's");
+                let depth = if frame == 1 { 0 } else { want_depth };
+                assert_eq!(
+                    &counts[d * stride..][..stride],
+                    &[want, 0, depth, depth, want],
+                    "count {count}, frame {frame}, draw {d}: camera, cascades and prepass"
+                );
             }
             // What the camera's level-0 run holds gives way near the eye; a fade's two halves
             // are complementary (the level-1 run's dissolves and the level-2 run's of those).

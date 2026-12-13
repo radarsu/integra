@@ -1,5 +1,5 @@
 //! Player analytics, written beside the play and never in its way
-//! (`games/shinobi-society/docs/tooling/analytics.md`).
+//! (`docs/architecture/analytics.md`).
 //!
 //! A driver (the game server) makes one [`Sink`] and hands it every [`Event`] with
 //! [`Sink::offer`]: a `try_send` into a bounded queue, and nothing else. A full queue drops the
@@ -45,7 +45,7 @@ pub enum Source {
     Rules,
     /// A player's browser.
     Client,
-    /// The recordings, replayed by the analytics program (`mine`).
+    /// The recordings, replayed afterwards by a game's analytics program.
     Mined,
 }
 
@@ -69,7 +69,7 @@ pub enum Props {
     Json(Map<String, Value>),
 }
 
-/// One thing that happened (see `docs/tooling/analytics.md`, *An event*).
+/// One thing that happened (see `docs/architecture/analytics.md`, *An event*).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Event {
     /// When, Unix milliseconds.
@@ -121,8 +121,8 @@ impl Event {
         self
     }
 
-    /// Its line: the JSON object `docs/tooling/analytics.md` describes, `build` and `node` the
-    /// writer's.
+    /// Its line: the JSON object `docs/architecture/analytics.md` describes, `build` and `node`
+    /// the writer's.
     pub fn line(&self, build: &str, node: &str) -> String {
         let props = match &self.props {
             Props::None => Map::new(),

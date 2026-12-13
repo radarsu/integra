@@ -349,13 +349,20 @@ fn cs_frustum(@builtin(global_invocation_id) id: vec3<u32>) {
     // All lanes of each 32-instance cluster read the same bound. Testing it in each lane
     // avoids a workgroup barrier and lets rejected clusters leave before loading transforms.
     let cluster = clusters[index / 32u];
+    var instance: Instance;
+    var s: vec4<f32>;
+    var depth: Pick;
+    var loaded = false;
     for (var slot = 1u; slot < group_set.slots; slot++) {
         let state = cluster_view(slot, cluster);
         if (state == 0u) { continue; }
-        let instance = input[index];
-        let s = world_sphere(instance);
-        var depth: Pick;
-        if (group_set.levels > 0u) { depth = depth_pick(instance); }
+        // All depth views share the same snapped eye. The last slot picks from the camera.
+        if (!loaded) {
+            instance = input[index];
+            s = world_sphere(instance);
+            if (group_set.levels > 0u && slot + 1u < group_set.slots) { depth = depth_pick(instance); }
+            loaded = true;
+        }
         if (state == 2u || in_view(slot, s)) { keep_frustum(slot, index, instance, s, depth); }
     }
 }

@@ -18,7 +18,7 @@
 //!   so it is drawn as long as that piece stands) and each window's sashes ([`Dressed::sashes`]).
 //! - **Seeded per building.** What a pass draws at random it draws from
 //!   [`Dresser::random`], seeded by the building's `stable` key, so every client dresses the
-//!   same village.
+//!   same town.
 //! - **Proud.** Decor that is not soft lies within [`crate::PROUD`] of its building's pieces:
 //!   a body never walks through what it sees.
 //! - **Settled.** Nothing dressed z-fights: what [`crate::Settlement::dress`] hands back has

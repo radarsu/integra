@@ -10,13 +10,10 @@ use super::*;
 const SIZE: u32 = 96;
 
 pub(crate) fn renderer(size: u32, tweak: impl FnOnce(&mut crate::Settings)) -> Option<Renderer> {
-    match pollster::block_on(Renderer::headless(size, size, crate::Settings::default())) {
-        Ok(mut renderer) => {
-            let mut settings = renderer.settings();
-            settings.shadow_resolution = 64;
-            settings.image_samples = 1;
-            tweak(&mut settings);
-            pollster::block_on(renderer.set_settings(settings));
+    let mut settings = crate::Settings { shadow_resolution: 64, image_samples: 1, ..crate::Settings::default() };
+    tweak(&mut settings);
+    match pollster::block_on(Renderer::headless(size, size, settings)) {
+        Ok(renderer) => {
             renderer.capture_errors();
             eprintln!("drawing at {:?} on {}", renderer.tier(), renderer.adapter_name());
             Some(renderer)
@@ -841,10 +838,6 @@ fn a_smoke_wall_at_half_resolution_is_the_full_one_softened_with_sharp_edges() {
             s.vfx_resolution = resolution;
         })
     };
-    let Some(mut full) = open(VfxResolution::Full) else { return };
-    let Some(mut half) = open(VfxResolution::Half) else { return };
-    upload_smoke(&mut full);
-    upload_smoke(&mut half);
     let scene = [
         Instance::new([0.0, 2.0, -1.5], [8.0, 4.0, 0.1], [0.5, 0.45, 0.4]).with_pattern(Pattern::Masonry, 0.6),
         Instance::new([0.0, -0.05, 0.0], [8.0, 0.05, 8.0], [0.4, 0.38, 0.33]).with_pattern(Pattern::Paving, 0.8),
@@ -868,26 +861,6 @@ fn a_smoke_wall_at_half_resolution_is_the_full_one_softened_with_sharp_edges() {
         }
     }
     let vfx = Vfx { sprites: &sprites, ..Vfx::NONE };
-    let pictures = [(&mut full, "full"), (&mut half, "half")].map(|(renderer, name)| {
-        let image = renderer.render_image(&frame(camera, lighting, &scene, vfx)).expect("rendered");
-        keep(renderer, &format!("smoke-wall-{name}"), &image, side);
-        image
-    });
-    let [at_full, at_half] = &pictures;
-    let everywhere = mean_difference(at_full, at_half, side, [0.0, 0.0, 1.0, 1.0]);
-    let pillar = mean_difference(at_full, at_half, side, [0.6, 0.15, 0.68, 0.85]);
-    let beside = mean_difference(at_full, at_half, side, [0.5, 0.15, 0.55, 0.85]);
-    eprintln!("mean difference full → half: everywhere {everywhere:.2}, on the pillar {pillar:.2}, beside it {beside:.2}");
-    assert!(everywhere < 6.0, "the half resolution smoke is the full one's, softened: {everywhere}");
-    assert!(pillar < 2.0, "nothing of the smoke behind it is laid over the pillar: {pillar}");
-    assert!(beside < 10.0, "the smoke beside the pillar keeps up to its edge: {beside}");
-    // Only half resolution draws its passes.
-    for (renderer, name) in [(&mut full, "full"), (&mut half, "half")] {
-        renderer.draw(&frame(camera, lighting, &scene, vfx)).expect("drawn");
-        let drawn = renderer.frame_stats().passes.iter().any(|p| p.pass == "soft half");
-        assert_eq!(drawn, name == "half", "{name}: {:?}", renderer.frame_stats().passes);
-        assert!(renderer.take_errors().is_empty(), "{name}: {:?}", renderer.take_errors());
-    }
     // What the wall costs on this renderer: the median of frames with it less without it, taken
     // by turns; and the fragments its quads cover (each 2·size across, facing the eye, clipped
     // to the screen roughly by its share of it).
@@ -913,8 +886,20 @@ fn a_smoke_wall_at_half_resolution_is_the_full_one_softened_with_sharp_edges() {
         renderer.finish().expect("finished");
         start.elapsed().as_secs_f64() * 1e3
     };
-    let mut costs = Vec::new();
-    for (renderer, name) in [(&mut full, "full"), (&mut half, "half")] {
+    // Full, then half resolution, one renderer at a time (each holds its own pipelines).
+    let (mut pictures, mut costs) = (Vec::new(), Vec::new());
+    for (resolution, name) in [(VfxResolution::Full, "full"), (VfxResolution::Half, "half")] {
+        let Some(mut renderer) = open(resolution) else { return };
+        let renderer = &mut renderer;
+        upload_smoke(renderer);
+        let image = renderer.render_image(&frame(camera, lighting, &scene, vfx)).expect("rendered");
+        keep(renderer, &format!("smoke-wall-{name}"), &image, side);
+        pictures.push(image);
+        // Only half resolution draws its passes.
+        renderer.draw(&frame(camera, lighting, &scene, vfx)).expect("drawn");
+        let drawn = renderer.frame_stats().passes.iter().any(|p| p.pass == "soft half");
+        assert_eq!(drawn, name == "half", "{name}: {:?}", renderer.frame_stats().passes);
+        assert!(renderer.take_errors().is_empty(), "{name}: {:?}", renderer.take_errors());
         let (mut with, mut without) = (Vec::new(), Vec::new());
         for _ in 0..9 {
             with.push(time(renderer, vfx));
@@ -928,6 +913,14 @@ fn a_smoke_wall_at_half_resolution_is_the_full_one_softened_with_sharp_edges() {
         eprintln!("{name} resolution at {side}²: {with:.1} ms a frame with the wall, {without:.1} ms without");
         costs.push(with - without);
     }
+    let (at_full, at_half) = (&pictures[0], &pictures[1]);
+    let everywhere = mean_difference(at_full, at_half, side, [0.0, 0.0, 1.0, 1.0]);
+    let pillar = mean_difference(at_full, at_half, side, [0.6, 0.15, 0.68, 0.85]);
+    let beside = mean_difference(at_full, at_half, side, [0.5, 0.15, 0.55, 0.85]);
+    eprintln!("mean difference full → half: everywhere {everywhere:.2}, on the pillar {pillar:.2}, beside it {beside:.2}");
+    assert!(everywhere < 6.0, "the half resolution smoke is the full one's, softened: {everywhere}");
+    assert!(pillar < 2.0, "nothing of the smoke behind it is laid over the pillar: {pillar}");
+    assert!(beside < 10.0, "the smoke beside the pillar keeps up to its edge: {beside}");
     eprintln!("the wall costs {:.1} ms at full resolution, {:.1} ms at half", costs[0], costs[1]);
 }
 
@@ -1073,23 +1066,25 @@ fn emitters_expanded_on_the_gpu_are_the_cpu_s_particles() {
             s.fill = 1e6;
         })
     };
-    let Some(mut gpu) = open(true) else { return };
-    let Some(mut cpu) = open(false) else { return };
     let (layers, books, ramps) = library_layers();
     let slices: Vec<&[u8]> = layers.iter().map(Vec::as_slice).collect();
-    for r in [&mut gpu, &mut cpu] {
-        r.upload_vfx(&VfxLibrary { size: 64, layers: VfxLayers::Rgba8(&slices), books: &books, ramps: &ramps });
-    }
+    let library = VfxLibrary { size: 64, layers: VfxLayers::Rgba8(&slices), books: &books, ramps: &ramps };
     let (emitters, rows) = test_emitters();
     let wall = [Instance::new([0.0, 1.0, -1.5], [6.0, 6.0, 0.05], [0.3, 0.3, 0.3]).with_pattern(Pattern::Plain, 1.0)];
     let vfx = Vfx { emitters: &emitters, rows: &rows, ..Vfx::NONE };
     let lighting = Lighting::daylight([0.5, 0.7, 0.5]);
+    // On the CPU, then on the GPU, one renderer at a time (each holds its own pipelines).
+    let Some(mut cpu) = open(false) else { return };
+    cpu.upload_vfx(&library);
     let plain = cpu.render_image(&frame(front_camera(), lighting, &wall, Vfx::NONE)).expect("rendered");
     let on_cpu = cpu.render_image(&frame(front_camera(), lighting, &wall, vfx)).expect("rendered");
     keep(&cpu, "emitters-cpu", &on_cpu, SIZE);
     let drawn = differing(&plain, &on_cpu, SIZE, [0.0, 0.0, 1.0, 1.0], 8);
     assert!(drawn > (SIZE * SIZE / 8) as usize, "the emitters draw: {drawn} pixels");
     assert!(cpu.take_errors().is_empty(), "{:?}", cpu.take_errors());
+    drop(cpu);
+    let Some(mut gpu) = open(true) else { return };
+    gpu.upload_vfx(&library);
     if gpu.tier() < Tier::High {
         assert!(gpu.vfx.emitted().is_none(), "no compute at Fallback");
         return;
@@ -1181,13 +1176,6 @@ fn twenty_thousand_particles_expanded_on_the_gpu_cost_the_cpu_a_few_records() {
             s.msaa = false;
         })
     };
-    let Some(mut gpu) = open(true) else { return };
-    if gpu.tier() < Tier::High {
-        return;
-    }
-    let Some(mut cpu) = open(false) else { return };
-    upload_smoke(&mut gpu);
-    upload_smoke(&mut cpu);
     let rows = vec![curves_row(|u| 0.12 + 0.25 * u, |u| (4.0 * u).min(1.0) * (1.0 - u) * 0.5, 0.0)];
     let emitters: Vec<VfxEmitter> = (0..20)
         .map(|i| {
@@ -1211,16 +1199,45 @@ fn twenty_thousand_particles_expanded_on_the_gpu_cost_the_cpu_a_few_records() {
         Camera { eye: [0.0, 1.2, 4.0], target: [0.0, 1.0, 0.0], fov_y: 0.8, near: 0.1, far: 60.0, up: Camera::UP };
     let lighting = Lighting::daylight([0.5, 0.7, 0.5]);
     let vfx = Vfx { emitters: &emitters, rows: &rows, ..Vfx::NONE };
-    let pictures = [(&mut gpu, "gpu"), (&mut cpu, "cpu")].map(|(renderer, name)| {
+    // The CPU's time a frame: the particles worked out alone (what the CPU path adds), and the
+    // whole of a frame's drawing on the CPU (the GPU's work waited for outside of it).
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let time = |renderer: &mut Renderer, vfx: Vfx| {
+        renderer.finish().expect("finished");
+        let start = std::time::Instant::now();
+        renderer.draw(&frame(camera, lighting, &scene, vfx)).expect("drawn");
+        let cpu = start.elapsed().as_secs_f64() * 1e3;
+        renderer.finish().expect("finished");
+        cpu
+    };
+    // Expanded on the GPU, then on the CPU, one renderer at a time (each holds its own pipelines):
+    // each draws the field, then is timed.
+    let (mut pictures, mut costs, mut slots) = (Vec::new(), Vec::new(), 0);
+    for (compute, name) in [(true, "GPU"), (false, "CPU")] {
+        let Some(mut renderer) = open(compute) else { return };
+        let renderer = &mut renderer;
+        if compute && renderer.tier() < Tier::High {
+            return;
+        }
+        upload_smoke(renderer);
         let image = renderer.render_image(&frame(camera, lighting, &scene, vfx)).expect("rendered");
-        keep(renderer, &format!("smoke-field-{name}"), &image, side);
-        assert!(renderer.take_errors().is_empty(), "{name}: {:?}", renderer.take_errors());
-        image
-    });
+        keep(renderer, &format!("smoke-field-{}", name.to_lowercase()), &image, side);
+        assert!(renderer.take_errors().is_empty(), "{}: {:?}", name.to_lowercase(), renderer.take_errors());
+        pictures.push(image);
+        if compute {
+            slots = renderer.vfx.emitted_depths().len() as u32;
+        }
+        let with = median((0..9).map(|_| time(renderer, vfx)).collect());
+        let without = median((0..9).map(|_| time(renderer, Vfx::NONE)).collect());
+        eprintln!("expanded on the {name}: {with:.2} ms of the CPU a frame with the field, {without:.2} ms without");
+        costs.push(with - without);
+    }
     let difference = mean_difference(&pictures[0], &pictures[1], side, [0.0, 0.0, 1.0, 1.0]);
     eprintln!("mean difference GPU → CPU: {difference:.2}");
     assert!(difference < 2.0, "the GPU's field is the CPU's: {difference}");
-    let slots = gpu.vfx.emitted_depths().len() as u32;
     assert_eq!(slots, candidates, "every candidate expanded");
     // At half resolution, the GPU's sprites are drawn there as the frame's own are.
     let Some(mut half) = renderer(side, |s| {
@@ -1239,12 +1256,6 @@ fn twenty_thousand_particles_expanded_on_the_gpu_cost_the_cpu_a_few_records() {
     assert!(half.take_errors().is_empty(), "{:?}", half.take_errors());
     drop(half);
 
-    // The CPU's time a frame: the particles worked out alone (what the CPU path adds), and the
-    // whole of a frame's drawing on the CPU (the GPU's work waited for outside of it).
-    let median = |mut v: Vec<f64>| {
-        v.sort_by(f64::total_cmp);
-        v[v.len() / 2]
-    };
     let mut made = Vec::with_capacity(candidates as usize);
     let expand = median(
         (0..9)
@@ -1257,21 +1268,6 @@ fn twenty_thousand_particles_expanded_on_the_gpu_cost_the_cpu_a_few_records() {
             .collect(),
     );
     let drawn = made.len();
-    let time = |renderer: &mut Renderer, vfx: Vfx| {
-        renderer.finish().expect("finished");
-        let start = std::time::Instant::now();
-        renderer.draw(&frame(camera, lighting, &scene, vfx)).expect("drawn");
-        let cpu = start.elapsed().as_secs_f64() * 1e3;
-        renderer.finish().expect("finished");
-        cpu
-    };
-    let mut costs = Vec::new();
-    for (renderer, name) in [(&mut gpu, "GPU"), (&mut cpu, "CPU")] {
-        let with = median((0..9).map(|_| time(renderer, vfx)).collect());
-        let without = median((0..9).map(|_| time(renderer, Vfx::NONE)).collect());
-        eprintln!("expanded on the {name}: {with:.2} ms of the CPU a frame with the field, {without:.2} ms without");
-        costs.push(with - without);
-    }
     eprintln!(
         "{candidates} candidates, {drawn} drawn: worked out on the CPU in {expand:.2} ms; the field costs the CPU {:.2} ms \
          a frame expanded on the GPU, {:.2} ms on the CPU ({} bytes of records and rows against {} of sprites)",

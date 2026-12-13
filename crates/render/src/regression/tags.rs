@@ -5,10 +5,10 @@ use super::*;
 
 /// A renderer drawing the tags image (and the layers, if asked), every other optional feature
 /// off; none below `High`, which has no tags.
-fn tagging(size: u32, msaa: bool, layers: bool) -> Option<&'static mut Renderer> {
+fn tagging(size: u32, msaa: bool, layers: bool) -> Option<Renderer> {
     let settings = Settings { msaa, tags: true, layers, image_samples: 1, ..all_off(Settings::default()) };
     let renderer = match pollster::block_on(Renderer::headless(size, size, settings)) {
-        Ok(renderer) => Box::leak(Box::new(renderer)),
+        Ok(renderer) => renderer,
         Err(error) => {
             eprintln!("skipped: {error}");
             return None;
@@ -47,7 +47,8 @@ fn covered(tags: &TagImage, layer: TagLayer, tag: u32) -> Option<Coverage> {
 fn a_tagged_model_covers_only_what_stands_in_front_leaves_of_it() {
     let mut open_by_msaa = Vec::new();
     for msaa in [false, true] {
-        let Some(renderer) = tagging(128, msaa, false) else { return };
+        let Some(mut renderer) = tagging(128, msaa, false) else { return };
+        let renderer = &mut renderer;
         let model = ball(renderer);
         let solid = [placed_model(model, [0.0, 0.0, 0.0])];
         let dissolved = [ModelInstance { dissolve: 0.5, ..solid[0].clone() }];
@@ -84,7 +85,8 @@ fn a_tagged_model_covers_only_what_stands_in_front_leaves_of_it() {
 /// whichever is drawn first.
 #[test]
 fn overlapping_tagged_models_each_pixel_goes_to_the_nearer() {
-    let Some(renderer) = tagging(128, true, false) else { return };
+    let Some(mut renderer) = tagging(128, true, false) else { return };
+    let renderer = &mut renderer;
     let model = ball(renderer);
     let (far, near) = (placed_model(model, [0.0, 0.0, 0.0]), placed_model(model, [0.35, 0.0, 1.5]));
     let read = |renderer: &mut Renderer, models: &[ModelInstance], tags: &[u32]| {
@@ -122,7 +124,8 @@ fn overlapping_tagged_models_each_pixel_goes_to_the_nearer() {
 /// faint and hatched there or not.
 #[test]
 fn a_tagged_guide_behind_a_wall_covers_nothing() {
-    let Some(renderer) = tagging(128, true, false) else { return };
+    let Some(mut renderer) = tagging(128, true, false) else { return };
+    let renderer = &mut renderer;
     let camera = Camera { eye: [0.0, 1.5, 5.0], target: [0.0, 0.0, -1.0], fov_y: 1.0, near: 0.1, far: 50.0, up: Camera::UP };
     let ground = Instance::new([0.0, -0.1, 0.0], [6.0, 0.1, 6.0], [0.4, 0.4, 0.38]);
     let wall = Instance::new([0.0, 1.5, 1.5], [3.0, 1.5, 0.1], [0.5, 0.45, 0.4]);
@@ -153,10 +156,11 @@ fn a_tagged_guide_behind_a_wall_covers_nothing() {
 #[test]
 fn the_ui_layer_over_the_world_layer_is_the_picture() {
     let settings = Settings { layers: true, image_samples: 1, ..all_off(Settings::default()) };
-    let renderer = match pollster::block_on(Renderer::headless(96, 96, settings)) {
-        Ok(renderer) => Box::leak(Box::new(renderer)),
+    let mut renderer = match pollster::block_on(Renderer::headless(96, 96, settings)) {
+        Ok(renderer) => renderer,
         Err(error) => return eprintln!("skipped: {error}"),
     };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     assert!(matches!(renderer.read_tags(), Err(RenderError::Off("tags"))), "no tags image while off");
     let model = ball(renderer);
@@ -221,7 +225,8 @@ fn tags_and_layers_add_only_their_own() {
         Err(error) => return eprintln!("skipped: {error}"),
     };
     let cheap = all_off(Settings { image_samples: 1, ..Settings::default() });
-    let renderer = Box::leak(Box::new(pollster::block_on(Renderer::new(gpu, cheap))));
+    let mut renderer = pollster::block_on(Renderer::new(gpu, cheap));
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let off = renderer.footprint();
     let passes = |renderer: &mut Renderer| {

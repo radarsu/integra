@@ -5,7 +5,7 @@
 Where an agent can go, how it gets there, and what it can see are engine questions with game
 answers: `integra-navigation` finds ways over a world's solids and ground, `integra_spatial::sight`
 draws lines of sight through them, and the game says what its walkers are, what hides, and who
-is told what (`world::navigation`, `visibility`).
+is told what. Shinobi Society is the example throughout.
 
 ```text
 Solids (hulls) + ground (heightfield, matter, water, trunks, barriers) ─► navigation::Source (game: world::navigation::Terrain)
@@ -30,10 +30,11 @@ Solids + ground + cover + veils ─► spatial::Sightlines (game: visibility::si
 - **Rebuilt where it changed.** Tiles (8 m) are kept by the exact words of what their window is
   made of (hulls to the bit, the ground's key over it, the features standing in it); a world
   whose stamps changed has each tile it asks for checked against them once, so a wall wrecked or a
-  pit dug rebuilds the tiles round it and no others. The memo (`navigation::MESH`) is the
+  pit dug rebuilds the tiles round it and no others. The memo is the
   process's, shared by every world, thread and prediction, and is no state: nothing of it is
   snapshotted, and a world walks the same ways with it warm, cold or half warm
-  (`tests/game/world/navigation.rs` restores a hunt from a snapshot with the memo forgotten).
+  (a game's test may restore a hunt from a snapshot with the memo forgotten, as Shinobi Society's
+  does).
 - **Links.** Between neighbouring columns a profile walks (a step of solid no higher than its
   `step`, the land no steeper than its `slope`), drops (no further than its `drop`, landing clear
   of the wall it dropped from) or climbs (a wall rising from its feet: `climb`, or any for
@@ -47,15 +48,15 @@ Solids + ground + cover + veils ─► spatial::Sightlines (game: visibility::si
 - **Hierarchical and time-sliced.** Each layer finds its tile's entrances (HPA*), and the costs
   between them as a search reaches them; a path is searched over entrances, refined only as far
   ahead as asked, and pulled straight where a line of columns is walked straight. A walker keeps
-  its route as world state (`shinobi.Route` on a monster, `Brain::route` on a bot: the goal, two
-  corners, the tick it was planned), follows it every tick and plans again when it is due (every
+  its route as world state (in Shinobi Society on a monster and on a bot: the goal, two corners,
+  the tick it was planned), follows it every tick and plans again when it is due (every
   half second, at once when its goal moved away); a tick's searches share a budget of entrances
   (every search counting some more) handed out in entity order, so a crowd asking at once is
-  spread over ticks. A battlefield's bots walk the same navigation (`bot::Footing::toward`:
-  straight where the line is walked, else their route, forgotten while the line stays straight);
+  spread over ticks. A battlefield's bots walk the same navigation (straight where the line is
+  walked, else their route, forgotten while the line stays straight);
   a route to one of its camps or shrines is read off that goal's beacon (below) rather than
   searched; a level names no ways of its own. A monster's route would say where its quarry is: it
-  goes only to those who see the quarry (`visibility::seen_route`).
+  goes only to those who see the quarry.
 - **Flow fields and avoidance.** Many agents bound for one place near can share one Dijkstra
   outwards from it over every floor (`flow::Flow`); no game walker asks one yet (a pack's members
   share no goal: one closes in while the rest circle, each to its own place on the ring, so each
@@ -66,10 +67,9 @@ Solids + ground + cover + veils ─► spatial::Sightlines (game: visibility::si
   floors of a tile are worked out the first time an agent there asks its way (`Query::lead`: a
   Dijkstra over the tile into its entrances that leave it, each costing what is left from it, kept
   with the beacon), so reading a way off it is following pointers and pulling the cells straight.
-  The game makes one per camp and shrine of a battlefield as the field loads (`pvp::open`, with the
+  Shinobi Society makes one per camp and shrine of a battlefield as the field loads (with the
   ways out of every entrance its bots' searches after an opponent ask for: `Query::ready`; some
-  three seconds cold, once a process) and keeps them by the navigation's epoch
-  (`world::navigation::beacon`); when the epoch changes, the last one is kept if every tile it
+  three seconds cold, once a process) and keeps them by the navigation's epoch; when the epoch changes, the last one is kept if every tile it
   read is the same tile still (`Query::holds`: a structure damaged far from anything it reads),
   else it is made again the first time a bot plans its way there. A mesh keeps up to 1,536 tiles
   and 2,048 layers: a battlefield's beacons read all of its some 900 tiles. Pulling a way

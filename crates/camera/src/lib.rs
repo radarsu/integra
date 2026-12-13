@@ -97,8 +97,8 @@ const SHOULDER_IN_PICTURE: f32 = 0.45;
 /// The lowest the look point comes, over the figure's centre: its shoulders (looking down in a
 /// room whose ceiling leaves the boom no room to rise).
 pub const LOWEST_LOOK_HEIGHT: f32 = 0.45;
-/// How far under the figure's centre the look point may come, at most, where nothing higher
-/// leaves the boom room: climbed up against an eave, its body pressed to its underside, metres.
+/// How far below the figure's centre to look for room, in metres. Under an eave on a
+/// climb the boom also needs clearance for the near plane and its rise towards the eye.
 const UNDER: f32 = 0.6;
 /// The figure's chest, over its centre, and how far down the picture (a share of its half height)
 /// it may be, at most, with the camera close behind it.
@@ -576,6 +576,8 @@ pub struct Rig {
     indoor: Eased,
     /// The boom indoors in the room the figure is in or was last before ([`room_boom`]), metres.
     room_boom: f32,
+    /// Share of the forward framing eased back over the figure on an outside wall.
+    wall_pull: Eased,
     /// How far below its open-air height the look point is, metres.
     duck: Eased,
     /// The look point's offset to the right of the view, metres (negative: to the left).
@@ -714,9 +716,24 @@ impl Rig {
         }
         let side = if next.side == 0.0 { 1.0 } else { next.side };
 
+        // A look point ahead of the runner stays under the eave after the runner has
+        // cleared it. Ease it back over the runner while facing an outside wall.
+        // A room or a fully engaged doorway already has its own framing.
+        let wall = up.y < 0.5 && up.horizontal().dot(back) > 0.5 && indoor_goal < 1.0;
+        if dt.is_some() {
+            let goal = if wall { 1.0 } else { 0.0 };
+            if let Some(dt) = step {
+                next.wall_pull.toward_by(goal, DUCK_DOWN, DUCK_UP, dt);
+            } else {
+                next.wall_pull.set(goal);
+            }
+        }
         // The look point's foot: where the open camera puts it, level with the start (looking up,
         // set back behind the figure), as far as there is room.
-        let setback = (ideal_target - start).horizontal();
+        let mut setback = (ideal_target - start).horizontal();
+        if next.wall_pull.value > 0.0 && setback.dot(back) < 0.0 {
+            setback = setback * (1.0 - next.wall_pull.value);
+        }
         let set_back = setback.length();
         let foot = if set_back > 1e-3 {
             let way = setback * (1.0 / set_back);
@@ -726,7 +743,17 @@ impl Rig {
         };
         // The look point: as high over its foot as in the open, if the ceiling lets it.
         let climb = (ideal_target.y - foot.y).max(0.0);
-        let headroom = space.sweep(foot, Vec3::UP, climb, r, true);
+        // Watch far enough up to duck before the lip. Allow for the boom rising
+        // over a body length on the way out, even when the runner's climb slows
+        // to a stop as they turn out under the tiles.
+        let figure = space.figure();
+        let rise = back.y.max(0.0) * figure.reach;
+        let reserve =
+            if wall && dt.is_some() { (next.motion.y * BOOM_AHEAD).max(figure.reach) + 2.0 * rise } else { 0.0 };
+        let watch_above = climb + reserve;
+        let gap = space.sweep(foot, Vec3::UP, watch_above, r, true);
+        let eave = reserve > 0.0 && gap < watch_above;
+        let headroom = gap.min(climb);
         let mut ceiling = headroom;
         let mut cramped = self.cramped;
         // How low the ceiling over a rising boom is (looking down in a low room): the look point
@@ -738,7 +765,6 @@ impl Rig {
         let mut soon: Option<Vec3> = None;
         // The figure's head, as the eye must see it (where the chain starts, for a figure sunk in
         // the ground, or under a ceiling at the crown of its head).
-        let figure = space.figure();
         let crown = focus + up * figure.sight;
         let sight = if start != focus || space.blocked(crown, 0.02) { start } else { crown };
         if dt.is_some() {
@@ -811,14 +837,14 @@ impl Rig {
         // How far the look point ducks: down towards the shoulders when cramped, under the
         // ceiling always (at once if it is already there).
         let lowest = climb - headroom;
+        let under = if eave { UNDER + r + rise } else { UNDER };
         let mut duck_goal = (climb - (climb + (close_climb - climb) * cramped).min(ceiling)).max(0.0);
+        if eave {
+            duck_goal = duck_goal.max((watch_above - gap).min(climb + under));
+        }
         // The look point at `h` over its foot: under it (negative) only as far as there is room.
         let at_height = |h: f32| {
-            if h >= 0.0 {
-                foot + Vec3::UP * h
-            } else {
-                foot - Vec3::UP * space.sweep(foot, -Vec3::UP, (-h).min(UNDER), r, true)
-            }
+            if h >= 0.0 { foot + Vec3::UP * h } else { foot - Vec3::UP * space.sweep(foot, -Vec3::UP, -h, r, true) }
         };
         if dt.is_some() {
             // Where that leaves the boom no room, another height that does: lower, as far down
@@ -829,16 +855,17 @@ impl Rig {
             // first of these whose boom is about as long as the longest of them, and of those, the
             // first whose eye stands clear of the figure ([`TOO_CLOSE`]) if any does (in a tunnel
             // facing its side, a boom about as long from a lower look point clears its head).
-            let wanted = (climb - duck_goal.max(lowest)).max(0.0);
+            let wanted = climb - duck_goal.max(lowest);
             if boom(space, at_height(wanted), back, length, r, sight) < CRAMPED_AT.0 {
                 let top = ceiling.min(climb).max(wanted);
-                let heights = [wanted, top, (wanted + top) * 0.5, wanted * 0.5, 0.0, -UNDER * 0.5, -UNDER];
+                let heights = [wanted, top, (wanted + top) * 0.5, wanted * 0.5, 0.0, -under * 0.5, -under];
                 let booms = heights.map(|h| boom(space, at_height(h), back, length, r, sight));
                 let best = booms.iter().fold(0.0f32, |a, &b| a.max(b));
                 let enough = best * AS_LONG.0 - AS_LONG.1;
                 let clear = |k: usize| figure.distance(focus, up, at_height(heights[k]) + back * booms[k]) >= TOO_CLOSE;
                 let good = |k: &usize| booms[*k] >= enough;
-                let pick = (0..heights.len()).filter(good).find(|&k| clear(k)).or_else(|| (0..heights.len()).find(good));
+                let pick =
+                    (0..heights.len()).filter(good).find(|&k| clear(k)).or_else(|| (0..heights.len()).find(good));
                 if let Some(k) = pick {
                     duck_goal = (climb - heights[k]).max(lowest);
                 }
@@ -868,7 +895,9 @@ impl Rig {
         }
         let duck = match (dt, step) {
             (Some(_), Some(dt)) => {
-                next.duck.toward_by(duck_goal, DUCK_DOWN, DUCK_UP, dt);
+                // Under a sloping eave the edge can be lower than the ceiling
+                // above the runner. Follow the climb as quickly as we track it.
+                next.duck.toward_by(duck_goal, if eave { WATCH } else { DUCK_DOWN }, DUCK_UP, dt);
                 next.duck.value = next.duck.value.max(lowest);
                 next.duck.value
             }
@@ -959,7 +988,11 @@ impl Rig {
                 let goal_pivot = goal_column + right * shoulder_goal;
                 let goal_free =
                     if goal_pivot == pivot { free } else { boom(space, goal_pivot, back, length, r, sight) };
-                let moving = next.motion * BOOM_AHEAD;
+                let mut moving = next.motion * BOOM_AHEAD;
+                if eave {
+                    // The duck above already accounts for the climb. Keep predicting lateral travel and turns.
+                    moving.y = moving.y.min(0.0);
+                }
                 let reach = moving.length();
                 let soon = if reach > 0.02 {
                     let way = moving * (1.0 / reach);

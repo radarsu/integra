@@ -18,9 +18,9 @@ What the engine leaves out on purpose for now, and what each would take.
   (`Baseline::Acknowledged`), kept until a newer one still among the last `BASELINES` is
   acknowledged, so late acknowledgements cost bigger deltas, never whole states. LZ4 follows when
   it shrinks the payload. XOR-with-baseline and byte-plane transposition of changed rows were
-  measured and lost on the game's states: the dominant literal is `shinobi.Trail`'s
+  measured and lost on the game's states: the dominant literal is Shinobi Society's
   lag-compensation ring, and few rows change per state. Acknowledged baselines cost about twice the
-  bytes of in-order ones on a lossy link. `cargo bench -p shinobi-society --bench bandwidth` and
+  bytes of in-order ones on a lossy link. Shinobi Society's bandwidth bench and
   `integra netcheck --webtransport` measure both. AOI changes and lossy quantization still need
   explicit visibility and prediction policies.
 - **Smarter hiding:** views hide what is out of sight and redact players out of sight to their
@@ -61,8 +61,8 @@ What the engine leaves out on purpose for now, and what each would take.
 - **Loading off the main thread:** looks, maps, backdrops and all of the town's dressing are made
   on workers ([*Loading*](loading.md)); the page installs a map a worker made whole and dresses nothing. What is
   left on the page's thread is putting what comes together: decoding the map handed over (its
-  town's indexes derived again: `Town::new`) and meshing the ground's chunks from the look a
-  worker worked out (`TerrainScene::new`), then uploading. Next: hand over the ground's chunks
+  town's indexes derived again) and meshing the ground's chunks from the look a worker worked
+  out, then uploading. Next: hand over the ground's chunks
   meshed, and the town's derived indexes with the map, if either shows in a load's record.
 - **What the presentation closure leaves out:** the sound theme files (120 kB of the main
   part's JSON: what the client fires itself and what definitions share) are still read whole at
@@ -79,13 +79,13 @@ What the engine leaves out on purpose for now, and what each would take.
   download than its RGBA8 one (JPEG/PNG): next, a supercompressed transcodable format (or
   rate-distortion-optimised BC7) so a slow connection need not pick between them.
 - **Native client:** the renderer already builds natively and picks its tier from the adapter; it
-  needs a winit shell beside `games/shinobi-society/web` (the frame logic in `games/shinobi-society/web/src/app/` lifted out of
-  the browser shell first), then the `Ultra` tier ([*Rendering tiers*](rendering-tiers.md)).
+  needs a winit shell beside a game's browser client (the frame logic of Shinobi Society's client
+  lifted out of the browser shell first), then the `Ultra` tier ([*Rendering tiers*](rendering-tiers.md)).
 - **Interactive UI:** documents are display-only (a HUD). Menus, chat and inventories need hit
   testing, focus and text input; a text wraps only at a fixed width (`wrap` with a `style.width`
   in reference pixels), not at whatever width its box is laid out to. OpenType shaping, combining marks,
   ligatures and bidirectional layout use Parley with reusable contexts; positioned glyphs retain
-  horizontal and vertical offsets. Until native UI supports interaction, the browser's chat panel is page DOM (`games/shinobi-society/web/src/panels/chat.rs`), like the sign-in form.
+  horizontal and vertical offsets. Until native UI supports interaction, a browser client's chat panel is page DOM (Shinobi Society's is), like the sign-in form.
 - **Settlements:** buildings turn by quarter turns only; round things are polygons (32 sides
   for the council drum, 16 for tanks and crowns, 8 for barrels and wells), shaded round; a
   window is a hole only through a game's interaction; the watchtower's deck and the roofs are

@@ -1,7 +1,7 @@
 //! Kits: named parts written as JSON, built from the generators (or baked SDF models), drawn by
-//! clients as instanced meshes. A game keeps them under one folder (Shinobi Society's
-//! `data/kits/`), each by its path there without `.json` (`"wood/stone-lantern"`); a town recipe
-//! names which kit a style's role is drawn as (`"kits": { "lantern": "wood/stone-lantern" }`).
+//! clients as instanced meshes. A game keeps them under one folder (`data/kits/`, say), each by
+//! its path there without `.json` (`"wood/stone-lantern"`); a town recipe names which kit a
+//! style's role is drawn as (`"kits": { "lantern": "wood/stone-lantern" }`).
 //!
 //! ```json
 //! {

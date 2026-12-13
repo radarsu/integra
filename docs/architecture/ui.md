@@ -22,9 +22,9 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
                                                                     └► Report: nodes, warnings, sounds
 ```
 
-- **The game says what, the document says how.** `shinobi_society_presentation::hud::write` reads the world
-  into the frame's values (`health_fraction`, `slot.lmb.cooldown`, …); everything about placement,
-  colour and motion is in `ui/hud.json`. Values are written in place, not built as a tree each
+- **The game says what, the document says how.** The game's presentation reads the world into the
+  frame's values (in Shinobi Society `health_fraction`, `slot.lmb.cooldown`, …); everything about
+  placement, colour and motion is in the UI document (its HUD's `hud.json`). Values are written in place, not built as a tree each
   frame: `Values::write(prefix, &part)` walks any `serde::Serialize` value (a struct's fields and a
   map's entries by name, a list's items by index) and sets each dotted leaf where it is, and a
   write meeting the names the last one under its prefix met searches for none of them. A part
@@ -35,7 +35,7 @@ game state ─► images (RGBA, when changed)┴► layout · animate · paint �
 - **Pictures are the game's, framing is the document's.** What values cannot say (the ground
   around you) the game draws itself and hands over by name (`Ui::set_image`); an `image` node
   places it, clips it (`"radius": "full"`: a circle) and turns it (`rotate`, bound to a value),
-  so turning the camera costs no redraw. The minimap (`shinobi_society_presentation::minimap`) samples the
+  so turning the camera costs no redraw. Shinobi Society's minimap samples the
   world afresh, through the same `Ground` queries and `Block`s the rules collide with, at least
   10 times a second: whatever changes the world shows on it, nothing is baked at load.
 - **Labels follow what the program tracks.** A node with `at` is laid out as ever and then put

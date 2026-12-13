@@ -99,8 +99,8 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   meshes, lit, shadowed and weathered as the scene's own; a hot piece glows through its cracks
   (`MeshInstance::glowing`, the transform's spare w row, `static_mesh.wgsl` `hot_rock`). The coarser
   level is drawn at `low` and `medium`, and roles thin the pieces as they thin particles.
-- **Shatter** (`crates/fracture`, `crates/render/src/shatter.rs`, the game's
-  `web/src/vfx/shatter.rs`). Something broken into pieces of itself rather than of the library's
+- **Shatter** (`crates/fracture`, `crates/render/src/shatter.rs`, and a pool in the game's
+  client). Something broken into pieces of itself rather than of the library's
   debris: a boulder, a prop, a building's piece, a falling mass of earth. Niagara Destruction
   Driver's lesson (one draw per object, each vertex knowing its fragment, nothing per fragment on
   the CPU), without its simulation: every piece's motion is closed form, so the vertex shader
@@ -124,8 +124,8 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
     the whole's transform, so pieces meet without a crack. Every pass draws it (scene, prepass,
     cascades, hero shadows), on both tiers, one draw per mesh per pass; it is culled by a sphere
     round everywhere its pieces can be by its age.
-  - **The client's pool** (`web/src/vfx/shatter.rs`): breaks at the player's preset
-    (`data/vfx/shatter.json`): the most objects at once (2 at `low` to 16 at `max`), fragments one
+  - **The client's pool** (Shinobi Society's, here): breaks at the player's preset
+    (a data file of the game's): the most objects at once (2 at `low` to 16 at `max`), fragments one
     may break into (6 to 64) and fragment triangles in flight, whether fragments cast shadows, the
     fade, the farthest a break is drawn, and `fragments(radius, at)`: how many pieces to fracture
     an object into at this preset and distance (0: draw today's debris instead). Over a limit the
@@ -139,24 +139,22 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
     fragments (an RTX 3080 Laptop, 1080p) cost 0.18, 0.43, 0.94 and 2.1 ms at `low`, `medium`,
     `high` and `max` (14 k, 33 k, 80 k and 202 k triangles, more than the pool lets fly), so the
     pool's triangle budgets hold the worst frame to about 0.05, 0.16, 0.47 and 1.25 ms.
-  - **What breaks so** (the game's `web/src/world/breaks.rs`): a boulder of the map (its edit
-    turning `BROKEN`: its variant's own rock, at full detail at `high` and `max` and its far level
-    below, fractured on the page's workers, `Job::Shatter`, as it is first damaged) and a prop
-    smashed (`Burst::BREAK`: its kind's baked model fitted to its body, fractured once its model is
+  - **What breaks so** (in Shinobi Society): a boulder of the map (as its edit marks it broken:
+    its variant's own rock, at full detail at `high` and `max` and its far level below, fractured
+    on the page's workers as it is first damaged) and a prop smashed (its kind's baked model
+    fitted to its body, fractured once its model is
     had and one lies within the preset's reach), thrown by the blow seen at it (a strike, a shot,
     an explosion), each fracture kept by thing and count. A structure's piece breaks so too: a file's
-    box (the Residences, `villages/structures.rs`: `Fracturer::hull` on a worker, its faces in its
-    material's colour, its break darker) and a town building's piece (`villages/town/breaking.rs`:
-    cut out of its building and fractured on a worker beside its redress, `Job::Breaking`, in its
-    own dressing and light, and spawned in the very frame the building is drawn without it; of
+    box (`Fracturer::hull` on a worker, its faces in its material's colour, its break darker) and
+    a town building's piece (cut out of its building and fractured on a worker beside its
+    redress, in its own dressing and light, and spawned in the very frame the building is drawn without it; of
     the pieces a blast breaks at once, only as many as the pool draws, the nearest and largest,
     are fractured). A break whose pieces are not had yet,
     seen late, or refused by the pool keeps the library's debris and the strike's puff. A
-    **falling mass** of the ground (`web/src/world/falling.rs`, `shinobi.Falling`: a pillar's
-    top whose foot was dug through) falls whole as the ground it was and breaks where it lands:
+    **falling mass** of the ground (a pillar's top whose foot was dug through) falls whole as the ground it was and breaks where it lands:
     its island's voxels travel as a content node (`integra_matter::Lump`), split into the
     preset's cells and meshed with the matter's own surface nets and look on a worker
-    (`integra_matter::pieces`, `Job::Falling`: a 2 × 6 × 2 m pillar in 14 pieces in a
+    (`integra_matter::pieces`: a 2 × 6 × 2 m pillar in 14 pieces in a
     millisecond or two, the largest island the collapse takes out, 24,000 voxels, in about 10
     ms), held whole in the pool while it falls, its columns' hole cut in the frame it shows, and
     released on landing; past the shatter distance, or its pieces late, it falls as metre blocks.
@@ -168,8 +166,7 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   triangles kept with their corners' rest positions and weights, read before the client drops its
   vertices; `PosedBody` with the instance's skinning transforms and placement). `attached`
   particles follow the body; the rest are left where the body was as they were born (its skin now,
-  moved back by the origin's travel since). The client hands an effect its figure (`Play::body`,
-  `Cast::body`); a skill's `look.vfx.aura` is played on the caster while its mode lasts. A GPU path
+  moved back by the origin's travel since). A client hands an effect its figure; in Shinobi Society a skill's `look.vfx.aura` is played on the caster while its mode lasts. A GPU path
   sampling the compute-skinned vertices would spare the CPU; it is not built: a sample is the
   picked triangle's corners summed bone by bone and placed by each bone's matrix (made once a
   frame a body, `BodySurface::posed`), about 0.14 µs, so twenty auras of some 130 particles each
@@ -280,7 +277,7 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   presentation closure). Its ramps, its textures' layouts and its debris pieces are the data's
   main part (some 35 kB), read at start; so are the weather's bolts and the effects they use, since
   a storm may be called anywhere. Every other effect is a file of the lazy part, an asset of the
-  graph's of its own (`graph::Asset::Effect`): named by what plays it (a skill's `look.vfx` as
+  graph's of its own: named by what plays it (a skill's `look.vfx` as
   someone within reach carries it, a prop kind's as one lies within reach), at that need, your own
   skills' now, those of what the partition holds further off too (a few kilobytes: it is what
   says which layers to warm into the browser's cache for them, `Need::Later`). Its file is fetched to be taken once (`integra_data::request_once`), then the files of the effects it
@@ -301,7 +298,7 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   copied there, is held whole from the first), the veil waiting for those wanted now as for
   models; a layer the graph lets go of leaves its slot; after a lost device the renderer that takes over
   holds the library again but none of its layers (`Renderer::take_over`), and what is wanted is
-  fetched and written again (`shinobi-society/web/src/vfx`). An effect not in the library yet is
+  fetched and written again by the client. An effect not in the library yet is
   not played, nor one whose layers are not all there, and a debug build notes either the graph
   never named (`integra_web::assets::miss`); a test plays every effect at every quality and holds
   what it draws from to what is fetched for it, another adds every effect from its own files alone
@@ -323,57 +320,53 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   vfx_draw.wgsl, `WATER_BEND`); `draw.py`
   draws lightning, streaked wind, a pressure front and the `strokes` mask of a blade. Each texture's
   json carries its recipe's `about`, what `catalog` shows an author.
-- **How the client plays effects.** A layer hands over what it plays this frame
-  (`Layer::vfx`: effect, seed, age, where, which way, how big, whose). Skills bind their effects in
-  data (`look.vfx`: `cast`, `broken`, `release`, `flight`, `wake`, `impact`, `ground`), played by
-  `vfx::skills`: a cast where its shot will leave (the lips for a shot breathed from the mouth, else
-  the right hand as posed) stretched over its wind-up, a flight following its shot (let go where it
+- **How a game's client plays effects** (Shinobi Society's, the example here). A layer hands over
+  what it plays this frame (effect, seed, age, where, which way, how big, whose). Skills bind their
+  effects in data (`look.vfx`: `cast`, `broken`, `release`, `flight`, `wake`, `impact`, `ground`):
+  a cast where its shot will leave (the lips for a shot breathed from the mouth, else the right
+  hand as posed) stretched over its wind-up, a flight following its shot (let go where it
   struck), a wake on the ground under a shot flying low over it, an impact on the burst's clock
   played to its end (and `ground` with it, on the ground below, unless it burst in the air), each
-  scaled by what it plays for over the file's `size`. An element skill let loose
-  (`Burst::RELEASE`: a wave, a mist, a smoke grenade) plays its `impact` and `ground` as a shot's
-  burst does, where the rules put it; `world::effects` draws no burst for a skill that binds
-  either. Prop kinds bind theirs in their files (`vfx`: `body`, `burst`), played by `vfx::props`:
-  the body in place of the prop's shape wherever it is drawn (carried, thrown, lying), on the
-  world's clock (an effect with no end); the burst where it breaks (`Burst::BREAK`), in place of
-  what it held flung out (the Water Draw's orb). Each skill's moment is handed a target
-  (`Play::target`: what a `line` or an `arc` ribbon with no `to` runs to) where the world knows
-  one: a cast and a broken cast the point their caster aims at, where its command
-  says how far; a release and a flight the point their shot slows into, for a skill that arrives;
-  an impact and a ground none. A storm's bolts play their weather's effect (`look.bolt` in
-  `data/weather/<kind>.json`: `world::weather`) where each lands, as big as it reached. The
-  world's own features play theirs where what they show happens, as data, never drawn by hand: a
-  blast, a slam and the ground broken by a dive (`world::effects`: `explosion`,
-  `explosion-ground`, `slam`, `ground-break`, `ground-churn`), the dust shaken off a waystone or a
-  chest (`realm`: `dust-ring`, in the colour of what it is shaken off), a herald's hanabi
-  (`villages::herald`: each shell fired, climbing and bursting in its colours), a town's set
-  dressing (`villages::town`: each emitter names an effect, `integra_settlement::dressing::Emit::effect`,
-  played in the wind, fireflies and moths by a `dark` input as the light goes); named by no
-  definition, they are the asset graph's roots (`vfx::roots`). A play that outlives what showed it
-  (a shot that struck, a burst no longer shown, a bolt's afterglow) is kept by its layer's key and
-  played on to its end by the page clock (`vfx::Kept`: let go where it was last seen, or played
-  on whole), one helper for every layer. A play may be handed the wind where it is (`Play::wind`)
-  and values for its file's inputs (`Play::inputs`). Flipbook emitters are handed to the renderer as records
-  (`Output::compact`), and volumes and fog are played where its settings draw them (`vfx::volumes`,
-  `vfx::fog`), their stand-ins elsewhere.
+  scaled by what it plays for over the file's `size`. An element skill let loose (a wave, a mist,
+  a smoke grenade) plays its `impact` and `ground` as a shot's burst does, where the rules put it.
+  Prop kinds bind theirs in their files (`vfx`: `body`, `burst`): the body in place of the prop's
+  shape wherever it is drawn (carried, thrown, lying), on the world's clock (an effect with no
+  end); the burst where it breaks, in place of what it held flung out. Each skill's moment is
+  handed a target (what a `line` or an `arc` ribbon with no `to` runs to) where the world knows
+  one: a cast and a broken cast the point their caster aims at, where its command says how far; a
+  release and a flight the point their shot slows into, for a skill that arrives; an impact and a
+  ground none. A storm's bolts play their weather's effect (named in its weather's file) where each
+  lands, as big as it reached. The world's own features play theirs where what they show happens,
+  as data, never drawn by hand: a blast, a slam and the ground broken by a dive (`explosion`,
+  `explosion-ground`, `slam`, `ground-break`, `ground-churn`), the dust shaken off a waystone or
+  a chest (`dust-ring`, in the colour of what it is shaken off), a herald's fireworks (each shell
+  fired, climbing and bursting in its colours), a town's set dressing (each emitter names an
+  effect, `integra_settlement::dressing::Emit::effect`, played in the wind, fireflies and moths by
+  a `dark` input as the light goes); named by no definition, they are the asset graph's roots. A
+  play that outlives what showed it (a shot that struck, a burst no longer shown, a bolt's
+  afterglow) is kept by its layer's key and played on to its end by the page clock (let go where
+  it was last seen, or played on whole), one helper for every layer. A play may be handed the wind
+  where it is (`Instance::wind`) and values for its file's inputs (`Instance::inputs`). Flipbook
+  emitters are handed to the renderer as records (`Output::compact`), and volumes and fog are
+  played where its settings draw them, their stand-ins elsewhere.
 - **Volumes' claims on the march.** The renderer holds a frame's volumes to a budget of
   pixel-steps (`VolumeDetail::budget`) and gives way in the order of their claims
   (`VolumeDetail::plan_ranks`, ranks from `VfxVolume::rank`): the first claim keeps its steps and
   (`Full`) its light along the ray the longest, each after it the best that what is left allows
   while every later one keeps `LEAST_STEPS`, the first that cannot sharing the rest with all after
   it; volumes of one rank plan as one claim, so with every rank 0 the frame shares alike as it
-  always did. The client ranks instances by the significance order (yours, threats, others, the
-  biggest first: `significance::order`) and asks `VolumeDetail::marched`, with what each claim
+  always did. A client ranks instances by the significance order (yours, threats, others, the
+  biggest first) and asks `VolumeDetail::marched`, with what each claim
   covers by its cost curve, which the march would starve: one that would keep under `HAND_OVER`
   of its steps beside the claims before it, and one given nothing beyond its gameplay layers
   (whose volume a keep of nought drops), hands over to its stand-ins, crossfaded over
-  `vfx::HANDING_OVER` seconds from where it was last frame (by its effect and seed: the one thing
+  the client's hand-over time from where it was last frame (by its effect and seed: the one thing
   the player keeps between frames for it). Planning a frame's claims takes nanoseconds, the
   hand-over a fraction of a microsecond. A handed-over instance is charged as it was drawn the frame
   before: its stand-ins' curve once handed over (each effect whose volumes are marched is baked a
   second time as volumes are not drawn: no march), both while the two crossfade (`Price::with`);
   its claim on the march stays its volumes', and it is given more than its floor only where both
-  drawn whole could be (`significance::Weighed::admit`), so handing over never makes the room that
+  drawn whole could be, so handing over never makes the room that
   takes it back.
 - **Significance.** A fight full of effects is held to a budget of milliseconds a frame on the
   quality's reference GPU (`vfx::budget(quality, drawn)`: a share of a frame at the quality's own
@@ -432,9 +425,9 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   luminance their brightest tenth reaches), so what is hidden counts only where it shows. A beat that loses (`beat-lost`), or
   something `low` names that is seen at no moment there (`low-lost`), is a finding with the
   moment, the camera, the numbers and a cropped, marked frame written beside the report.
-- **Held by tests.** The game's test plays every file at every quality at ages over its life,
-  with volumes and fog and with their stand-ins, at its authored size and at the biggest any skill
-  plays it, from three eyes, and holds it to `Budget`, so an effect too dear fails before it ships;
-  another holds every `look.vfx` name, and every prop kind's `vfx`, to an effect that is there.
-  The authoring guide is `games/shinobi-society/docs/presentation/vfx.md`; the workspace skill
-  `vfx` is the procedure.
+- **Held by tests.** A game's tests hold its effects (Shinobi Society's, here): one plays every
+  file at every quality at ages over its life, with volumes and fog and with their stand-ins, at
+  its authored size and at the biggest any skill plays it, from three eyes, and holds it to
+  `Budget`, so an effect too dear fails before it ships; another holds every `look.vfx` name, and every prop kind's `vfx`, to an effect that is there,
+  and another every effect file, as written and as worked out, to the schema
+  (`integra_vfx::fits_schema`).

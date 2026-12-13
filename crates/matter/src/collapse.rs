@@ -159,9 +159,7 @@ pub fn settle(world: &mut World, base: &Arc<Base>, budget: Budget, tick: u64) ->
     out.bricks = done.len();
     out.left = queue.len() - done.len();
     drop(search);
-    for e in done {
-        world.despawn(e);
-    }
+    world.despawn_many(&done);
     let voxels: Vec<[i32; 3]> = out.islands.iter().flat_map(|i| i.voxels.iter().copied()).collect();
     if !voxels.is_empty() {
         Matter::remove(world, base, &voxels, tick);

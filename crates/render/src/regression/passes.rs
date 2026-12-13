@@ -5,7 +5,8 @@ use super::*;
 
 #[test]
 fn passes_are_counted_and_timed() {
-    let Some(renderer) = renderer(64) else { return };
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let boxes = boxes();
     let frame = Frame { boxes: &boxes, ..frame(&[]) };
@@ -36,7 +37,8 @@ fn passes_are_counted_and_timed() {
 
 #[test]
 fn render_scale_draws_the_scene_at_its_share_and_upscales() {
-    let Some(renderer) = renderer(64) else { return };
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let boxes = boxes();
     let frame = Frame { boxes: &boxes, ..frame(&[]) };
@@ -61,7 +63,8 @@ fn render_scale_draws_the_scene_at_its_share_and_upscales() {
 
 #[test]
 fn the_eye_adapts_where_the_tier_can() {
-    let Some(renderer) = renderer(32) else { return };
+    let Some(mut renderer) = renderer(32) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let mut lighting = Lighting::default();
     lighting.grade.exposure -= 3.0;
@@ -80,7 +83,8 @@ fn the_eye_adapts_where_the_tier_can() {
 
 #[test]
 fn depth_of_field_blurs_what_is_out_of_focus() {
-    let Some(renderer) = renderer(64) else { return };
+    let Some(mut renderer) = renderer(64) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let boxes = boxes();
     let frame = Frame { boxes: &boxes, ..frame(&[]) };

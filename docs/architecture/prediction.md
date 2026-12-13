@@ -32,16 +32,16 @@ and the confirmed one that happened instead, if any, is shown as it arrives.
 comparing the frames it draws: what a client compared would be whichever world it happened to read,
 with nothing to tell its own predicted moment from the server's confirmed one or to withdraw a wrong
 one. A moment that is the edge of some state (a jump, a landing, a knock-out and coming to, a beast
-turning to hunt or beginning an attack, a shot loosed, a kunai planted, a counter catching, harm
+turning to hunt or beginning an attack, a shot loosed, a trap planted, a counter catching, harm
 taken, a channel at a waystone broken off, even by one who left the world) is emitted by the rules
 as a signal like any other, through an edge registered with the schema (`integra_kernel::edge`: a
-component compared as each step began and ended, `shinobi_society::cues`: a blow begun, a turn on a
+component compared as each step began and ended; in Shinobi Society a blow begun, a turn on a
 wall); one that is a rule's own doing (a blow landing, a skill used, harm taken, a dodge, a seal
 raised, a battle level reached, a tally settled, time going back) is emitted by that rule. A cue
 carries the ticks whoever shows it fits to (a blow's carries when it lands and its striker is free,
 read off its timeline as it begins: `integra_abilities::Timeline::until`), so nothing works a
 move's phases out again. As Unreal's gameplay cues flow from the rules to presentation, a cue goes where what it
-is about goes, and one about what is a player's alone (`cues::Felt`) to them alone. What
+is about goes, and one about what is a player's alone to them alone. What
 presentation draws over time from state the rules stamp (a sentry's last shot, a blow, a phase
 begun) is that stamp aged on the clock its subject is drawn on, with nothing kept from the frame
 before.
@@ -86,9 +86,9 @@ prediction's present, and the next local ticks step on from it. The predictor ke
 taken and asks again after every local tick: the moment one of those entities is no longer named
 (it came near, a command named it) it rebuilds the prediction from the confirmed world, as a state
 that differed in it would have. What may be named is still the game's to bound: Shinobi Society names only other players not engaged with yours (near, within reach of
-holding you from sprinting, or trading blows with you: `shinobi_society::prediction`), and its
-big-fight bench (`benches/fight/oracle.rs`) plays every client beside a replay-on-any-difference
-oracle and counts the local ticks at which the client's own shinobi is not what the oracle has.
+holding you from sprinting, or trading blows with you), and its big-fight bench plays every
+client beside a replay-on-any-difference oracle and counts the local ticks at which the client's
+own character is not what the oracle has.
 The default names none, so every difference replays.
 
 **A stalled link holds the client.** The prediction never runs more than
@@ -124,11 +124,11 @@ default; a budget of 0 for none) and reports them, for the client's auto-quality
 In the browser a message's arrival time is its event's own time stamp (when the browser queued
 it), so a busy main thread makes neither round trips nor states look late.
 
-Monsters (`shinobi_society::npcs::monsters`: territorial bosses that hunt players) are rules like any
+A game's monsters (in Shinobi Society, territorial bosses that hunt players) are rules like any
 other, stepped in every client's prediction too, but drawn from the timeline like other players:
 a monster acts on what *it* sees, which can be someone your view leaves out, so its predicted
 present can be wrong where the authoritative past never is. It acts on nothing else: out of its
-sight a quarry is where it last saw them (`Monster::last_seen`), so a monster, which is never
+sight a quarry is where it last saw them, so a monster, which is never
 hidden from a view (it is the place's, not a player's), gives away nothing a player hides from it,
 and a client predicts it rightly while neither sees its quarry. What they do to you arrives as a
 knock, which `Game::disturbance` counts as a hit. Players pass through them as through props, for
@@ -140,20 +140,20 @@ over the tick a step is taken in, a monster moves only as its velocity took it, 
 in as a `Smoother`'s correction does, read against the timeline's clock so it does not depend on
 the frame rate. A respawn still snaps.
 
-The build ghost is the same idea: `structures::placement` is one function, run by the rules when a
+A build ghost is the same idea: in Shinobi Society a placement is one function, run by the rules when a
 site is placed and by the client every frame for the green or red ghost, so the ghost is green
 exactly when the server would accept.
 
-Aiming a skill is the same idea again (`shinobi_society::aiming::targeting`). An aimed skill's key never
+Aiming a skill is the same idea again (Shinobi Society's targeting). An aimed skill's key never
 reaches the rules: the client arms it and previews it every frame with the rules' own arithmetic (a
-projectile stepped tick by tick through the very obstacle checks `combat::projectiles::projectiles` makes, an
-element's area and pushes as `skills` computes them, Earth Wall through `structures::placement`),
+projectile stepped tick by tick through the very obstacle checks its flight makes, an element's
+area and pushes as the skill computes them, a wall through the placement the rules run),
 so the lane ends where the shot will and the footprint is green exactly when the wall would rise.
 Confirming sends the press, aimed as at that instant, in the next few commands (one late command
 still leaves a press for the next to carry); a use the preview refuses is not sent at all. The rules
 see an ordinary press, so recordings, replays and bots are untouched. The renderer draws the
 preview as guides (`integra_render::GuideMesh`: generic lanes, discs, shells, holograms and glyphs,
-draped over a ground the caller describes), in one look for every skill (`games/shinobi-society/web/src/combat/aiming.rs`).
+draped over a ground the caller describes), in one look for every skill.
 
 **Rate control** decides how early commands reach the server. The client keeps the server's
 `buffered_ms` for the last second and nudges its tick rate so the *worst* of them is a few ms
@@ -180,7 +180,7 @@ The screen shows two timelines at once (`integra_client::view`):
 **Which clock is a property of the entity.** As Unity Netcode's predicted and interpolated ghosts
 are, it is decided once, never where something is drawn (`integra_client::present`): the game's
 presentation says which entities are interpolated (`Present::interpolated`: in Shinobi Society other
-shinobi and monsters, `games/shinobi-society/web/src/present.rs`), which body an actor plays and
+characters and monsters), which body an actor plays and
 which others it drives (`Present::avatar`, `Present::inhabited`: a possessed beast), and the rest is
 drawn in the predicted present a frame `alpha` through its tick. One accessor answers for every
 entity, the `Frame` a session hands its drawing each frame: which clock it is on, the world it is
@@ -218,17 +218,16 @@ sought elsewhere), entries made on first sight, so no feature lists a world chan
 
 **Aiming.** The camera sits behind and above you, so the line through the crosshair and the line
 a shot flies from your muzzle differ. The client casts the crosshair ray against the level and the
-other players as drawn (`shinobi_society::aiming::aim`), skipping anything between the camera and you, and aims the
+other players as drawn, skipping anything between the camera and you, and aims the
 shot from the muzzle at the point it hits (or 60 m out); the quantised direction is the command.
 
 **Lag compensation.** Others are drawn a one-way trip plus the timeline's buffer in the past, while
 your commands reach the server just in time for its present, so a shot struck in the present would
 have to lead every figure you aim at. Instead each command carries the tick the timeline drew
 everyone else at (`Input::seen`), and the rules keep where every player and monster was as each of
-the last ticks ended, as many as the levels' tuning says (`Tuning::lag_depth`, in
-`data/levels/tuning.json` and a level's own `tuning`; a fixed-size trail holds at most
-`lag::CAPACITY`, and a level asking for more is refused as it loads) (`shinobi_society::combat::lag::Trail`,
-the engine's `integra_spatial::History` ring: world state, so recordings, replays and the prediction strike alike, and redacted from a view with
+the last ticks ended, as many as the levels' tuning says (in Shinobi Society, its tuning file and a level's own; a
+fixed-size trail holds at most a set number of ticks, and a level asking for more is refused as it loads) (the
+engine's `integra_spatial::History` ring: world state, so recordings, replays and the prediction strike alike, and redacted from a view with
 the rest of a player out of sight). A projectile keeps how far behind its tick its thrower saw (at
 most one tick less than that depth: past that it leads the rest itself) and meets players and
 monsters where they were that long before
@@ -242,7 +241,7 @@ A client that claims to have seen further back than it did gains at most that de
 
 **The camera among walls.** That camera is placed for open air; indoors, in a tunnel, under a
 roof, its place is in the wall or outside it. The client fits it into the room around you every
-frame (`integra_camera::Rig` among the game's `aiming::camera::Space`, presentation only): a ball
+frame (`integra_camera::Rig` among the game's surroundings, presentation only): a ball
 as wide as the near plane swept against what the rules collide with (the world's blocks, the
 town's standing pieces, the ground through its matter, so that what was dug is room) and open
 water, trunks let between you and it but never stood in. The look point rises only as far as the ceiling lets it; the boom from it

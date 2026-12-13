@@ -13,7 +13,7 @@ fn kept_shadows_draw_what_drawing_everything_draws() {
     let base = Settings { shadow_resolution: 64, image_samples: 1, hero_shadows: 1, ..Settings::default() };
     let open = |settings: Settings| {
         let renderer = match pollster::block_on(Renderer::headless(64, 64, settings)) {
-            Ok(renderer) => Box::leak(Box::new(renderer)),
+            Ok(renderer) => renderer,
             Err(error) => {
                 eprintln!("skipped: {error}");
                 return None;
@@ -22,19 +22,6 @@ fn kept_shadows_draw_what_drawing_everything_draws() {
         renderer.capture_errors();
         Some(renderer)
     };
-    let Some(plain) = open(Settings { shadow_cache: false, shadow_stagger: false, ..base }) else { return };
-    let Some(cached) = open(Settings { shadow_cache: true, shadow_stagger: false, ..base }) else { return };
-    let Some(held) = open(Settings { shadow_cache: true, shadow_stagger: true, ..base }) else { return };
-    let mut scenes = Vec::new();
-    for renderer in [&mut *plain, &mut *cached, &mut *held] {
-        let bark = cube_mesh(renderer, Shading::Bark);
-        let stone = cube_mesh(renderer, Shading::Plain);
-        let grid: Vec<MeshInstance> = (0..64).map(|i| placed((i % 8) as f32 * 0.7 - 2.5, 0.5, (i / 8) as f32 * -0.7)).collect();
-        let culled = renderer.upload_mesh_instances(bark, &grid);
-        let rocks = [placed(-1.5, 0.5, 1.0), placed(1.6, 0.5, 0.5), placed(0.3, 0.5, -3.0)];
-        let merged = renderer.upload_mesh_instances(stone, &rocks);
-        scenes.push((ball(renderer), stone, culled, merged));
-    }
     let ground = [Instance::new([0.0, -0.05, 0.0], [12.0, 0.05, 12.0], [0.5, 0.5, 0.45])];
     let lighting = Lighting::default();
     // A lantern over the static grid casting a hero shadow (`High`), whose casters stand still.
@@ -43,23 +30,35 @@ fn kept_shadows_draw_what_drawing_everything_draws() {
         ..Lamp::bare(PointLight { position: [0.0, 2.5, -2.5], radius: 8.0, color: [1.0, 0.8, 0.5], intensity: 6.0 })
     };
     let lamps = [lamp];
-    let (mut drew_cache, mut drew_heroes) = (0, 0);
-    for k in 0..14 {
-        // Standing still, then turning a little, then walking off.
-        let turn = if k >= 6 { (k - 6) as f32 * 0.01 } else { 0.0 };
-        let walk = if k >= 10 { (k - 10) as f32 * 0.8 } else { 0.0 };
-        let camera = Camera {
-            eye: [walk, 2.0, 6.0],
-            target: [walk + turn * 5.0, 0.5, 0.0],
-            fov_y: 1.0,
-            near: 0.1,
-            far: 60.0,
-            up: Camera::UP,
-        };
-        // The model and a transient cube move every other frame.
-        let x = (k / 2) as f32 * 0.3 - 1.0;
+    let (mut drew_cache, mut drew_heroes, mut tier) = (0, 0, None);
+    // Plain, cached and held, each drawing every frame in turn, one renderer at a time (each holds
+    // its own pipelines); their frames are compared after.
+    let mut runs: Vec<Vec<Vec<u8>>> = Vec::new();
+    for (shadow_cache, shadow_stagger) in [(false, false), (true, false), (true, true)] {
+        let Some(mut renderer) = open(Settings { shadow_cache, shadow_stagger, ..base }) else { return };
+        let renderer = &mut renderer;
+        let bark = cube_mesh(renderer, Shading::Bark);
+        let stone = cube_mesh(renderer, Shading::Plain);
+        let grid: Vec<MeshInstance> = (0..64).map(|i| placed((i % 8) as f32 * 0.7 - 2.5, 0.5, (i / 8) as f32 * -0.7)).collect();
+        let culled = renderer.upload_mesh_instances(bark, &grid);
+        let rocks = [placed(-1.5, 0.5, 1.0), placed(1.6, 0.5, 0.5), placed(0.3, 0.5, -3.0)];
+        let merged = renderer.upload_mesh_instances(stone, &rocks);
+        let model = ball(renderer);
         let mut images = Vec::new();
-        for (renderer, &(model, stone, culled, merged)) in [&mut *plain, &mut *cached, &mut *held].into_iter().zip(&scenes) {
+        for k in 0..14 {
+            // Standing still, then turning a little, then walking off.
+            let turn = if k >= 6 { (k - 6) as f32 * 0.01 } else { 0.0 };
+            let walk = if k >= 10 { (k - 10) as f32 * 0.8 } else { 0.0 };
+            let camera = Camera {
+                eye: [walk, 2.0, 6.0],
+                target: [walk + turn * 5.0, 0.5, 0.0],
+                fov_y: 1.0,
+                near: 0.1,
+                far: 60.0,
+                up: Camera::UP,
+            };
+            // The model and a transient cube move every other frame.
+            let x = (k / 2) as f32 * 0.3 - 1.0;
             let mut transform = IDENTITY;
             transform[3] = [x, 0.0, 1.5, 1.0];
             let models =
@@ -80,8 +79,13 @@ fn kept_shadows_draw_what_drawing_everything_draws() {
                 drew_heroes += passes.iter().any(|p| p.pass == "hero shadows") as u32;
             }
         }
-        assert!(images[0] == images[1], "frame {k}: the kept shadows differ by {}", mean_difference(&images[0], &images[1]));
-        let held_off = mean_difference(&images[0], &images[2]);
+        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+        tier.get_or_insert(renderer.tier());
+        runs.push(images);
+    }
+    for k in 0..14 {
+        assert!(runs[0][k] == runs[1][k], "frame {k}: the kept shadows differ by {}", mean_difference(&runs[0][k], &runs[1][k]));
+        let held_off = mean_difference(&runs[0][k], &runs[2][k]);
         assert!(held_off < 0.05, "frame {k}: held cascades change the picture by {held_off}");
     }
     // The static layers are cached once when the camera has stood for two frames and again
@@ -89,11 +93,8 @@ fn kept_shadows_draw_what_drawing_everything_draws() {
     assert!((1..=8).contains(&drew_cache), "the cache was drawn on {drew_cache} frames");
     // The lantern's tile is drawn once (its casters stand still), and again only where the
     // transient cube passed through it (`High` only: hero shadows are its).
-    if plain.tier() >= Tier::High {
+    if tier.unwrap() >= Tier::High {
         assert!((1..14).contains(&drew_heroes), "the hero tile was drawn on {drew_heroes} frames");
-    }
-    for renderer in [plain, cached, held] {
-        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
     }
 }
 
@@ -107,7 +108,6 @@ fn a_held_cascade_keeps_its_cache_while_another_refills() {
     let base = Settings { shadow_resolution: 128, image_samples: 1, shadow_stagger: true, ..Settings::default() };
     let open = |settings: Settings| match pollster::block_on(Renderer::headless(128, 96, settings)) {
         Ok(renderer) => {
-            let renderer = Box::leak(Box::new(renderer));
             renderer.capture_errors();
             Some(renderer)
         }
@@ -116,27 +116,28 @@ fn a_held_cascade_keeps_its_cache_while_another_refills() {
             None
         }
     };
-    let Some(plain) = open(Settings { shadow_cache: false, ..base }) else { return };
-    let Some(cached) = open(Settings { shadow_cache: true, ..base }) else { return };
-    let mut scenes = Vec::new();
-    for renderer in [&mut *plain, &mut *cached] {
+    let ground = [Instance::new([0.0, -0.05, -10.0], [30.0, 0.05, 30.0], [0.5, 0.5, 0.45])];
+    let lighting = Lighting { shadow_distance: 40.0, ..Lighting::default() };
+    // Plain, then cached, each drawing every frame in turn, one renderer at a time (each holds its
+    // own pipelines); their frames are compared after.
+    let mut runs: Vec<Vec<Vec<u8>>> = Vec::new();
+    for shadow_cache in [false, true] {
+        let Some(mut renderer) = open(Settings { shadow_cache, ..base }) else { return };
+        let renderer = &mut renderer;
         let stone = cube_mesh(renderer, Shading::Plain);
         // Two rows of static casters either side of the model's walk, where a held cascade
         // covers (a view depth of 5 to 12 metres), and one standing near the camera.
         let mut pillars: Vec<MeshInstance> =
             (0..14).map(|i| placed((i % 7) as f32 - 3.0, 0.5, -1.0 - (i / 7) as f32 * 2.0)).collect();
         pillars.push(placed(1.5, 0.5, 5.0));
-        scenes.push((ball(renderer), renderer.upload_mesh_instances(stone, &pillars)));
-    }
-    let ground = [Instance::new([0.0, -0.05, -10.0], [30.0, 0.05, 30.0], [0.5, 0.5, 0.45])];
-    let lighting = Lighting { shadow_distance: 40.0, ..Lighting::default() };
-    for k in 0..9 {
-        // Standing, turning a little at frame 3, then standing again.
-        let turn = if k >= 3 { 0.03 } else { 0.0 };
-        let target = [turn * 20.0, 0.5, -12.0];
-        let camera = Camera { eye: [0.0, 3.0, 8.0], target, fov_y: 1.0, near: 0.1, far: 80.0, up: Camera::UP };
+        let model = ball(renderer);
+        let pillars = renderer.upload_mesh_instances(stone, &pillars);
         let mut images = Vec::new();
-        for (renderer, &(model, pillars)) in [&mut *plain, &mut *cached].into_iter().zip(&scenes) {
+        for k in 0..9 {
+            // Standing, turning a little at frame 3, then standing again.
+            let turn = if k >= 3 { 0.03 } else { 0.0 };
+            let target = [turn * 20.0, 0.5, -12.0];
+            let camera = Camera { eye: [0.0, 3.0, 8.0], target, fov_y: 1.0, near: 0.1, far: 80.0, up: Camera::UP };
             // The model walks between the rows every frame.
             let mut transform = IDENTITY;
             transform[3] = [k as f32 * 0.3 - 1.5, 0.0, -2.0, 1.0];
@@ -147,10 +148,11 @@ fn a_held_cascade_keeps_its_cache_while_another_refills() {
             renderer.draw(&frame).expect("draws");
             images.push(renderer.read_image().expect("reads back"));
         }
-        assert!(images[0] == images[1], "frame {k}: the kept shadows differ by {}", mean_difference(&images[0], &images[1]));
-    }
-    for renderer in [plain, cached] {
         assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+        runs.push(images);
+    }
+    for k in 0..9 {
+        assert!(runs[0][k] == runs[1][k], "frame {k}: the kept shadows differ by {}", mean_difference(&runs[0][k], &runs[1][k]));
     }
 }
 
@@ -161,10 +163,11 @@ fn a_held_cascade_keeps_its_cache_while_another_refills() {
 #[test]
 fn far_cascades_keep_what_sways_in_the_wind() {
     let settings = Settings { shadow_resolution: 64, image_samples: 1, shadow_stagger: false, ..Settings::default() };
-    let renderer = match pollster::block_on(Renderer::headless(64, 64, settings)) {
-        Ok(renderer) => Box::leak(Box::new(renderer)),
+    let mut renderer = match pollster::block_on(Renderer::headless(64, 64, settings)) {
+        Ok(renderer) => renderer,
         Err(error) => return eprintln!("skipped: {error}"),
     };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let cube = mesh::cube();
     let vertices: Vec<MeshVertex> = cube

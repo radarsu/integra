@@ -29,7 +29,7 @@
 //! it past a target it could then not stop on is not given) and never turns back.
 //!
 //! **Weight.** A heavier or larger body turns slower: its [`inertia`](Tumble::launch) (1: a
-//! shinobi) divides the spin a launch gives it and the acceleration it may use, and the square
+//! person) divides the spin a launch gives it and the acceleration it may use, and the square
 //! root of it divides its fastest rate.
 //!
 //! **Down.** Once it touches down (no height left and not rising) the tumble holds where it came
@@ -161,7 +161,7 @@ impl Lie {
         }
     }
 
-    /// Its pitch and roll (radians), for a body that stands `upright` (a shinobi, along +Y) or
+    /// Its pitch and roll (radians), for a body that stands `upright` (a person, along +Y) or
     /// level (a beast, its spine along +Z).
     pub fn angles(self, upright: bool) -> [f32; 2] {
         match (self, upright) {
@@ -320,7 +320,7 @@ fn plan(delta: f32, w: f32, t: f32) -> (f32, f32, bool) {
 pub struct Tumble {
     pitch: Spin,
     roll: Spin,
-    /// Its inertia (1: a shinobi).
+    /// Its inertia (1: a person).
     inertia: f32,
     /// Seconds to touchdown as last fitted.
     remaining: f32,
@@ -336,7 +336,7 @@ impl Default for Tumble {
 impl Tumble {
     /// A blow throws it: `push` (the impulse it was given, m/s, in the body's own axes: +X its
     /// left, +Y up, +Z ahead), to land lying at `lie` (pitch and roll, radians: [`Lie::angles`]),
-    /// a body of `inertia` (1: a shinobi; a heavier or larger body more). A push back (from ahead)
+    /// a body of `inertia` (1: a person; a heavier or larger body more). A push back (from ahead)
     /// pitches it back, a push on pitches it forward, a push to a side rolls it that way; a body
     /// already turning keeps the way it turns (a push against it lessens the spin it keeps to).
     /// Lifted again mid-air (a juggle hit), call it again: it re-plans from its angles and rates

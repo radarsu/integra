@@ -104,6 +104,8 @@ pub mod accounts;
 mod chat;
 mod directory;
 mod store;
+#[cfg(test)]
+mod tests;
 
 use std::marker::PhantomData;
 use std::net::IpAddr;
@@ -1408,7 +1410,7 @@ impl<G: Hosting> Shared<G> {
             return ControlReply::Error("that account no longer exists".into());
         };
         if owner.provisional() {
-            return ControlReply::Error("keep this shinobi first (a name and a password): then make another".into());
+            return ControlReply::Error("keep this character first (a name and a password): then make another".into());
         }
         if owner.characters.len() >= max {
             return ControlReply::Error(format!(

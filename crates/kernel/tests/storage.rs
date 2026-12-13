@@ -89,6 +89,58 @@ fn check(world: &World, model: &Model) {
 }
 
 #[test]
+fn batched_despawn_matches_individual_removals_with_cached_lookups_and_joins() {
+    let mut world = World::new(schema());
+    let ids: Vec<_> = (0..400).map(|_| world.spawn()).collect();
+    for (i, &id) in ids.iter().enumerate() {
+        world.insert(id, A(i as u32));
+    }
+    // Out-of-order insertion gives B a separate ordered read view.
+    for (i, &id) in ids.iter().enumerate().rev().step_by(3) {
+        world.insert(id, B(i as u64));
+    }
+    world.despawn(ids[3]);
+    world.remove::<A>(ids[10]);
+    let mut reference = world.clone();
+    let joined = |w: &World| w.join::<A, B>().map(|(e, a, b)| (e, *a, *b)).collect::<Vec<_>>();
+    for batch in [
+        vec![],
+        vec![ids[3], EntityId::NONE],
+        vec![ids[399]],
+        vec![ids[77], ids[12], ids[77], ids[10], ids[3]],
+        ids.iter().copied().rev().step_by(3).collect(),
+        ids[20..350].to_vec(),
+        ids.clone(),
+    ] {
+        assert_eq!(joined(&world), joined(&reference));
+        let _ = (world.lookup::<A>(), world.lookup::<B>(), world.state_hash());
+        let before = world.stamps::<(A, B)>();
+        let counts = (world.count::<A>(), world.count::<B>());
+        let removed = batch.iter().filter(|&&e| reference.despawn(e)).count();
+        assert_eq!(world.despawn_many(&batch), removed);
+        let after = world.stamps::<(A, B)>();
+        assert_eq!(before[0] == after[0], counts.0 == world.count::<A>());
+        assert_eq!(before[1] == after[1], counts.1 == world.count::<B>());
+        assert_eq!(joined(&world), joined(&reference));
+        assert_eq!(world.snapshot(), reference.snapshot());
+        assert_eq!(world.state_hash(), reference.state_hash());
+        let (a, b) = (world.lookup::<A>(), world.lookup::<B>());
+        for &id in &ids {
+            assert_eq!(a.get(id), reference.get::<A>(id));
+            assert_eq!(b.get(id), reference.get::<B>(id));
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "the world entity cannot be despawned")]
+fn batched_despawn_protects_the_world() {
+    let mut world = World::new(schema());
+    let e = world.spawn();
+    world.despawn_many(&[e, EntityId::WORLD]);
+}
+
+#[test]
 fn storage_agrees_with_a_model_and_stays_canonical_under_any_history() {
     let mut rng = Random::seeded(42);
     for round in 0..300 {

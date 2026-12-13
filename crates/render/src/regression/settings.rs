@@ -5,7 +5,8 @@ use super::*;
 
 #[test]
 fn quality_flags_reuse_render_targets() {
-    let Some(renderer) = renderer(32) else { return };
+    let Some(mut renderer) = renderer(32) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let initial = renderer.settings();
     let hdr = renderer.targets.hdr.texture.clone();
@@ -36,7 +37,8 @@ fn features_switched_off_cost_nothing() {
     // the prepass (depth of field reads it), the accumulation and its copies, the upscale and the
     // sharpen (a still under a render scale is upscaled). Everything else is
     // as a real-time renderer has it, and frames (not stills) are drawn.
-    let renderer = Box::leak(Box::new(pollster::block_on(Renderer::new(gpu, cheap))));
+    let mut renderer = pollster::block_on(Renderer::new(gpu, cheap));
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let check_off = |renderer: &Renderer| {
         let p = &renderer.pipelines;
@@ -137,7 +139,8 @@ fn the_flat_path_draws_straight_to_the_output() {
         Err(error) => return eprintln!("skipped: {error}"),
     };
     let flat = Settings { flat: true, image_samples: 1, ..all_off(Settings::default()) };
-    let renderer = Box::leak(Box::new(pollster::block_on(Renderer::new(gpu, flat))));
+    let mut renderer = pollster::block_on(Renderer::new(gpu, flat));
+    let renderer = &mut renderer;
     renderer.capture_errors();
     assert!(renderer.settings().flat && !renderer.settings().ambient_occlusion);
     assert_eq!(renderer.targets.hdr.texture.format(), IMAGE_FORMAT, "the scene is drawn in the display's format");
@@ -165,7 +168,8 @@ fn the_flat_path_draws_straight_to_the_output() {
 /// frame), kept after the rain stops, and a single texel again once the settings draw no weather.
 #[test]
 fn the_shelter_map_is_made_when_rain_first_falls() {
-    let Some(renderer) = renderer(32) else { return };
+    let Some(mut renderer) = renderer(32) else { return };
+    let renderer = &mut renderer;
     renderer.capture_errors();
     assert!(renderer.settings().weather > 0.0, "the settings draw weather");
     let shelter = |r: &Renderer| (r.shelter.texture.width(), r.gpu_memory().part(GpuUse::Shadows).texture_bytes);
@@ -193,7 +197,8 @@ fn the_shelter_map_is_made_when_rain_first_falls() {
 /// Settings given at construction are what the renderer is built for: no rebuild follows.
 #[test]
 fn settings_at_construction_build_once() {
-    let Some(renderer) = renderer(32) else { return };
+    let Some(mut renderer) = renderer(32) else { return };
+    let renderer = &mut renderer;
     let settings = renderer.settings();
     assert!(renderer.change_settings(settings).is_none(), "the settings built with need no build");
     let flipped = Settings { msaa: !settings.msaa, ..settings };
@@ -229,13 +234,14 @@ fn settings_at_construction_build_once() {
 
 #[test]
 fn preview_upgrades_to_world_without_rebuilding_character_pipelines() {
-    let renderer = Box::leak(Box::new(pollster::block_on(async {
+    let mut renderer = pollster::block_on(async {
         Renderer::new_preview(
             Gpu::headless_on(32, 32, HeadlessBackend::Wgpu).await.expect("preview GPU"),
             Settings::default(),
         )
         .await
-    })));
+    });
+    let renderer = &mut renderer;
     renderer.capture_errors();
     let model = renderer.pipelines.model_main.clone();
     let hair = renderer.pipelines.hair_main.clone();

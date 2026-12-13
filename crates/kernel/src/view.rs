@@ -421,9 +421,7 @@ impl World {
             let Some(relation) = info.view.ownership() else { continue };
             let owner = owners.of(relation);
             let ids: Vec<EntityId> = column.rows().alive().filter(|id| Some(*id) != owner).collect();
-            for id in ids {
-                column.remove_entity(id);
-            }
+            column.remove_entities(&ids);
         }
     }
 
@@ -433,9 +431,7 @@ impl World {
         for (info, column) in schema.components().iter().zip(&mut self.columns) {
             if info.view == View::Never {
                 let ids: Vec<EntityId> = column.rows().alive().collect();
-                for id in ids {
-                    column.remove_entity(id);
-                }
+                column.remove_entities(&ids);
             }
         }
     }

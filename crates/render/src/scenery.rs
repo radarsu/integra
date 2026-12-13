@@ -109,10 +109,11 @@ pub(crate) mod tests {
 
     #[test]
     fn surface_maps_are_counted_and_held_to_the_presets_texture_size() {
-        let Some(mut big) = renderer(256) else { return };
-        let Some(mut small) = renderer(64) else { return };
         let mut sizes = Vec::new();
-        for renderer in [&mut big, &mut small] {
+        // One renderer at a time (each holds its own pipelines), the bigger texture size first.
+        for texture_size in [256, 64] {
+            let Some(mut renderer) = renderer(texture_size) else { return };
+            let renderer = &mut renderer;
             let before = renderer.gpu_memory().part(GpuUse::Meshes).texture_bytes;
             let id = renderer.upload_surface_maps(&maps(256, [120, 110, 100])).expect("maps");
             let held = renderer.gpu_memory().part(GpuUse::Meshes).texture_bytes - before;
