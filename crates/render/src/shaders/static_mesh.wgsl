@@ -60,6 +60,7 @@ struct MeshOut {
     @location(8) gives_way: f32,
     // How hot it glows (the transform's w row: `MeshInstance::glowing`, an effect's debris), else 0.
     @location(9) glow: f32,
+    @location(10) layer_uv: vec2<f32>,
 };
 
 // Pretransformed rigid geometry needs no instance attributes or per-vertex matrix/wind work.
@@ -118,7 +119,9 @@ fn vs_mesh(raw: MeshIn) -> MeshOut {
 }
 
 @vertex fn vs_textured(raw: TexturedIn) -> MeshOut {
-    return mesh_out(textured_in(raw));
+    var out = mesh_out(textured_in(raw));
+    out.layer_uv = raw.occlusion_sway;
+    return out;
 }
 @vertex fn vs_textured_shadow(raw: TexturedIn) -> @builtin(position) vec4<f32> {
     return view.view_proj * vec4<f32>(mesh_world(textured_in(raw)), 1.0);
@@ -837,6 +840,19 @@ fn stone_surface(in: MeshOut) -> Surface {
 @group(1) @binding(4) var scan_normal: texture_2d<f32>;
 @group(1) @binding(5) var scan_orm: texture_2d<f32>;
 @group(1) @binding(6) var scan_sampler: sampler;
+@group(1) @binding(8) var layer_base: texture_2d<f32>;
+@group(1) @binding(9) var layer_normal: texture_2d<f32>;
+@group(1) @binding(10) var layer_orm: texture_2d<f32>;
+
+// A scan's positions and UVs are normalized by the vertex fetch hardware; the uniform
+// restores their mesh-local ranges with multiply/add operations.
+struct TexturedDecode {
+    // w is 1 for a rigid two-layer mesh in either vertex format.
+    position_min: vec4<f32>,
+    position_extent: vec4<f32>,
+    uv: vec4<f32>,
+};
+@group(1) @binding(7) var<uniform> textured_decode: TexturedDecode;
 
 // A tangent-space normal `t` (OpenGL's convention: +y up the image, which is -v in glTF's
 // coordinates) at `p` with coordinates `uv` on a surface whose normal is `n`, in world space: the
@@ -873,10 +889,19 @@ fn fs_textured(in: MeshOut) -> @location(0) vec4<f32> {
     let geometric = normalize(in.normal);
     let uv = in.params.xy;
     // Sampled before any discard: derivatives need every fragment of the quad.
-    let base = textureSample(scan_base, scan_sampler, uv).rgb * in.color;
+    var base = textureSample(scan_base, scan_sampler, uv).rgb * in.color;
     let t = textureSample(scan_normal, scan_sampler, uv).xyz * 2.0 - 1.0;
-    let orm = textureSample(scan_orm, scan_sampler, uv).rgb;
-    let n = scan_normal_world(geometric, in.world, uv, t);
+    var orm = textureSample(scan_orm, scan_sampler, uv).rgb;
+    var n = scan_normal_world(geometric, in.world, uv, t);
+    if (textured_decode.position_min.w > 0.5) {
+        let over = textureSample(layer_base, scan_sampler, in.layer_uv);
+        let detail = textureSample(layer_normal, scan_sampler, in.layer_uv).xyz * 2.0 - 1.0;
+        // The UV islands can be rotated independently. Blend after both tangent frames are resolved.
+        let normal = scan_normal_world(geometric, in.world, in.layer_uv, detail);
+        base = mix(base, over.rgb * in.color, over.a);
+        orm = mix(orm, textureSample(layer_orm, scan_sampler, in.layer_uv).rgb, over.a);
+        n = normalize(mix(n, normal, over.a));
+    }
     // Gloss smooths the scan's own roughness (wet stone and bark), as it does every surface's.
     let roughness = specular_aa(geometric, clamp(orm.g * gloss_roughness(in.material.x), 0.04, 1.0));
     var surface = base_surface(base, n, geometric, roughness, in.material.y * orm.r);

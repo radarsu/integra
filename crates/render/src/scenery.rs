@@ -8,7 +8,7 @@
 //!   [`Settings::texture_size`] (the graphics preset's), so a weaker preset holds smaller maps.
 //!   They count as [`GpuUse::Meshes`](crate::GpuUse::Meshes) in [`Renderer::gpu_memory`].
 //! - **The meshes** ([`Renderer::upload_textured_mesh`]) are [`MeshVertex`] lists like any static
-//!   mesh's, their texture coordinates in `params`, each sampling one set of maps: a scan's levels
+//!   mesh's, their texture coordinates in `params`, sampling one or two sets of maps: a scan's levels
 //!   of detail share theirs. They are drawn instanced from retained or transient placements,
 //!   culled per view (on the GPU at `High`), into the shadow cascades and the prepass (as plain
 //!   meshes: depth needs no maps) and the scene (static_mesh.wgsl `fs_textured`, the maps bound as
@@ -75,7 +75,30 @@ impl Renderer {
     /// outside. Drawn, culled, given impostors and removed as any static mesh is
     /// ([`Renderer::upload_mesh`]). None if `maps` were removed.
     pub fn upload_textured_mesh(&mut self, vertices: &[MeshVertex], indices: &[u32], maps: SurfaceMapsId) -> Option<MeshId> {
-        self.meshes.upload_textured(&self.device, &self.queue, vertices, indices, maps)
+        self.meshes.upload_textured(&self.device, &self.queue, vertices, indices, maps, None)
+    }
+
+    /// As [`Renderer::upload_textured_mesh`], with an overlay using independent texture coordinates.
+    /// The overlay's base-colour alpha blends its colour, world-space normal and ORM over the
+    /// base. The surface itself stays opaque. Both sets of maps are shared with other meshes.
+    ///
+    /// For rigid scenery only. Returns `None` if either set of maps is missing, any vertex
+    /// sways, or there is not one finite, half-float-range UV pair per vertex.
+    pub fn upload_layered_mesh(
+        &mut self,
+        vertices: &[MeshVertex],
+        indices: &[u32],
+        base: SurfaceMapsId,
+        overlay: SurfaceMapsId,
+        uv2: &[[f32; 2]],
+    ) -> Option<MeshId> {
+        if uv2.len() != vertices.len()
+            || uv2.iter().flatten().any(|v| !v.is_finite() || v.abs() > 65504.0)
+            || vertices.iter().any(|v| v.sway != 0.0)
+        {
+            return None;
+        }
+        self.meshes.upload_textured(&self.device, &self.queue, vertices, indices, base, Some((overlay, uv2)))
     }
 }
 

@@ -23,8 +23,8 @@ pub(crate) struct PackedVertex {
     params: [f32; 3],
 }
 
-/// A local textured mesh: AABB-relative unorm16 positions and UVs. The unused fourth
-/// position component keeps the hardware vertex fetch aligned to four bytes.
+/// A local textured mesh: AABB-relative unorm16 positions and UVs. The fourth position
+/// component holds occlusion on layered meshes, padding otherwise.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub(crate) struct PackedTextured {
@@ -46,6 +46,10 @@ pub(crate) struct TexturedDecode {
 }
 
 impl TexturedDecode {
+    pub(crate) fn set_layered(&mut self) {
+        self.position_min[3] = 1.0;
+    }
+
     /// Worst position displacement, including float32 reconstruction roundoff. Added to the
     /// original culling sphere so quantization cannot move a vertex beyond that sphere.
     pub(crate) fn position_error(&self) -> f32 {
@@ -57,6 +61,14 @@ impl TexturedDecode {
             })
             .sum::<f32>()
             .sqrt()
+    }
+}
+
+impl PackedTextured {
+    /// A rigid mesh can use both half floats for UV2 by moving occlusion into the padding.
+    pub(crate) fn set_layer(&mut self, occlusion: f32, uv: [f32; 2]) {
+        self.position[3] = (occlusion.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        self.occlusion_sway = uv.map(half);
     }
 }
 

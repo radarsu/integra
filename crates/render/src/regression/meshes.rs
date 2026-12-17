@@ -396,3 +396,42 @@ fn an_lod_set_draws_what_sets_sorted_by_hand_draw() {
     }
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }
+
+#[test]
+fn an_overlay_uses_its_own_uvs_and_keeps_both_sets_of_maps_alive() {
+    for packed_vertices in [true, false] {
+        let settings = Settings { packed_vertices, image_samples: 1, ..all_off(Settings::default()) };
+        let mut renderer = match pollster::block_on(Renderer::headless(64, 64, settings)) {
+            Ok(renderer) => renderer,
+            Err(error) => return eprintln!("skipped: {error}"),
+        };
+        renderer.capture_errors();
+        let base = renderer.upload_surface_maps(&crate::scenery::tests::maps(32, [220, 30, 30])).unwrap();
+        let mut maps = crate::scenery::tests::maps(32, [30, 220, 30]);
+        // Only the bottom half of the overlay is opaque. UV2 flips it to the top of the quad.
+        for pixel in maps.surface.as_mut().unwrap().base_color[..16 * 32 * 4].as_chunks_mut::<4>().0 {
+            pixel[3] = 0;
+        }
+        let overlay = renderer.upload_surface_maps(&maps).unwrap();
+        let corner = |x: f32, y: f32| MeshVertex {
+            params: [x * 0.5 + 0.5, 0.5 - y * 0.5, 0.0],
+            ..MeshVertex::new([x, y, 0.0], [0.0, 0.0, 1.0], [1.0; 3])
+        };
+        let vertices = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
+        let uv2 = vertices.map(|v| [v.params[0], 1.0 - v.params[1]]);
+        let indices = [0, 1, 2, 0, 2, 3];
+        assert!(renderer.upload_layered_mesh(&vertices, &indices, base, overlay, &uv2[..3]).is_none());
+        let mesh = renderer.upload_layered_mesh(&vertices, &indices, base, overlay, &uv2).unwrap();
+        renderer.remove_surface_maps(overlay);
+        assert!(renderer.upload_layered_mesh(&vertices, &indices, base, overlay, &uv2).is_none());
+        renderer.remove_surface_maps(base);
+        let at = [placed(0.0, 1.0, 0.0)];
+        let batches = [MeshBatch::Transient { mesh, instances: &at }];
+        let image = renderer.render_image(&Frame { meshes: &batches, ..frame(&[]) }).expect("draws");
+        let top = &image[(24 * 64 + 32) * 4..][..3];
+        let bottom = &image[(40 * 64 + 32) * 4..][..3];
+        assert!(top[1] > top[0] && bottom[0] > bottom[1], "packed {packed_vertices}: {top:?} {bottom:?}");
+        renderer.remove_mesh(mesh);
+        assert!(renderer.take_errors().is_empty());
+    }
+}
