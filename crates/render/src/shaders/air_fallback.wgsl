@@ -2,6 +2,10 @@
 // this tier, so the sky and the air stay analytic. These stand-ins only let common.wgsl name the
 // functions air_high.wgsl gives `High` (air.wgsl, the model itself, is in every module).
 
+fn panorama_sky(d: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(0.0);
+}
+
 fn air_sky(d: vec3<f32>, disc: bool) -> vec3<f32> {
     return vec3<f32>(0.0);
 }

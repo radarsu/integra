@@ -280,6 +280,7 @@ pub mod motion;
 pub mod shatter;
 pub use crate::shatter::{Extent, Launch, Pose, Shattered, ShatteredId};
 mod packed;
+mod panorama;
 mod particles;
 mod placements;
 pub use crate::placements::Placements;
@@ -1366,6 +1367,21 @@ impl Renderer {
             matches!(self.output, Output::Image { .. }),
             self.target_inputs(),
         )
+    }
+
+    /// Rebuild group 0 when a scene texture changes without resizing the targets.
+    fn rebind_scene(&mut self) {
+        let inputs = self.target_inputs();
+        let view_b = crate::targets::scene_group(
+            &self.device,
+            &inputs,
+            &self.targets.ao_view,
+            self.targets.air.as_ref(),
+            inputs.view_buffer,
+            "view and lighting",
+        );
+        self.targets.view_b = view_b;
+        self.scene_key = None;
     }
 
     /// What the targets and the scene's group 0 are made from, as the renderer holds it.

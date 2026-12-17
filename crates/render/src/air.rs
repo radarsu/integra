@@ -168,6 +168,7 @@ pub(crate) struct AirTables {
     transmittance: Table,
     multiple: Table,
     sky_view: Table,
+    pub(crate) panorama: Option<crate::panorama::Panorama>,
     aerial: Table,
     scene_layout: wgpu::BindGroupLayout,
     volume_layout: wgpu::BindGroupLayout,
@@ -384,6 +385,7 @@ impl AirTables {
             transmittance,
             multiple,
             sky_view,
+            panorama: None,
             aerial,
             scene_layout,
             volume_layout,
@@ -489,7 +491,7 @@ impl AirTables {
         [
             wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::Sampler(&self.sampler) },
             entry(10, &self.transmittance.view),
-            entry(11, &self.sky_view.view),
+            entry(11, self.panorama.as_ref().map_or(&self.sky_view.view, |p| &p.view)),
             entry(12, &self.aerial.view),
             entry(13, volume),
         ]
@@ -546,6 +548,9 @@ impl AirTables {
     pub(crate) fn walk(&self, walk: &mut crate::memory::Walk) {
         for table in [&self.transmittance, &self.multiple, &self.sky_view, &self.aerial] {
             walk.view(crate::GpuUse::Tables, &table.view);
+        }
+        if let Some(panorama) = &self.panorama {
+            walk.view(crate::GpuUse::Tables, &panorama.view);
         }
         walk.buffer(crate::GpuUse::Frame, &self.fog);
     }
