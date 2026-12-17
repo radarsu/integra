@@ -117,7 +117,8 @@
 //! It needs a real GPU with timestamp queries: on a CPU rasteriser the times measure its emulation
 //! and say nothing of a budget (the report says which adapter it ran on). On WSL a renderer opens
 //! a GPU only with `INTEGRA_GPU=host`; there it is the host's display GPU, so run it only through
-//! the sandbox's `gpu-run --timeout <s>`, one run at a time. Elsewhere `INTEGRA_ADAPTER=<name>`
+//! `scripts/render.sh` (the sandbox's `gpu-run`, one run at a time; over Dozen, Vulkan translated to
+//! Direct3D 12, so its times are not a native driver's). Elsewhere `INTEGRA_ADAPTER=<name>`
 //! picks the adapter.
 
 use std::collections::BTreeMap;

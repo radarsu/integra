@@ -122,7 +122,7 @@ Power reaches one ULP against the binary64 oracle and differs from the frozen re
 normalized for the checksum. Both signed zeros, axis and clamp behavior, subnormal inputs and
 the power saturation boundaries are covered separately.
 
-The upward camera in `games/shinobi-society/rules/src/aiming/aim.rs` specializes its fourth-power
+The upward camera in `shinobi-society/rules/src/aiming/aim.rs` specializes its fourth-power
 soft minimum with reciprocals and square roots. The isolated calculation took **5.383 ns**
 against **116.580 ns** for the frozen calculation, with identical results for one million
 synthetic distance pairs on both targets. The camera tests and 814 replay checkpoints cover
@@ -852,7 +852,7 @@ what it did before; its 128-entry table reduction is now shared with `powf` as `
 pair sweeps ran on 8 threads (the generator is seeded per thread), 2 min 41 s for the whole
 check. Native and WASM agree on the arena's verification corpus (`6ac81891b087d8d5` for the
 transcendentals, `52122890c03e8abb` for `sin_cos`, `1284ea89a1bfb737` for `exp`, unchanged). The
-814 replay checkpoints of `games/shinobi-society/rules/tests/game/spatial_hashes.rs`
+814 replay checkpoints of `shinobi-society/rules/tests/game/spatial_hashes.rs`
 (`SPATIAL_HASHES=before` with this pass's kernel files reset to their state before it, `after`
 with them as they are, both on the same tree) keep every world, view and prediction hash. Eight
 camera hashes of `battle-7`, from tick 2,550 on, move, most likely through the camera's lock-on

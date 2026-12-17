@@ -640,7 +640,8 @@ impl Gpu {
     ///
     /// Natively, call it before starting other threads: on WSL (where `/dev/dxg` exists) it opens
     /// only a CPU adapter and points Vulkan and Mesa at their software rasterisers, unless the
-    /// environment already chose ([`AdapterPolicy`]; `INTEGRA_GPU=host` lifts it).
+    /// environment already chose ([`AdapterPolicy`]; `INTEGRA_GPU=host`, set by
+    /// `scripts/render.sh`, opens the GPU instead).
     /// With `INTEGRA_BACKEND=webgl` it draws on integra-webgl (the browser's WebGL2 backend) over
     /// a GL context borrowed from wgpu's GL backend, so tests can run on that backend natively.
     pub async fn headless(width: u32, height: u32) -> Result<Gpu, RenderError> {
@@ -674,6 +675,7 @@ impl Gpu {
         let instance = match backend {
             HeadlessBackend::Wgpu => wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
+                flags: policy.instance_flags(),
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
             }),
             #[cfg(not(target_arch = "wasm32"))]
@@ -694,6 +696,17 @@ impl Gpu {
             srgb_view: None,
             output: Output::Image { texture },
         })
+    }
+
+    /// Present a surface's frames with `mode` from now on ([`Gpu::surface`] opens it
+    /// `AutoVsync`): `AutoNoVsync` for frames as fast as they are drawn (a benchmark's uncapped
+    /// run), falling back to vsync where the surface has no other mode. Kept by the renderer built
+    /// on this GPU, through resizes. Nothing for an image.
+    pub fn set_present_mode(&mut self, mode: wgpu::PresentMode) {
+        if let Output::Surface { surface, config } = &mut self.output {
+            config.present_mode = mode;
+            surface.configure(&self.device, config);
+        }
     }
 
     /// The feature level a renderer on this GPU draws at (see [`Tier`]).

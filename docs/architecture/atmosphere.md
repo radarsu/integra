@@ -28,6 +28,12 @@ Outdoors { time, atmosphere, clouds, fog, grade }
   keeps its uniform-only gradient sky and analytic haze and mist, with colours the CPU model
   derives, so both tiers agree on the light. Without an `Air` (`Sky::air`: a studio, a portrait)
   the sky is the gradient on every tier.
+- **An imported sky.** `Renderer::set_sky_panorama` (`panorama.rs`) takes an equirectangular
+  RGB9E5 panorama in linear light into the sky view's binding on `High` (other tiers refuse it):
+  it is the sky and the sharp part of reflections, its diffuse light is projected once at upload
+  into the same spherical harmonics, and the atmosphere's tables, aerial perspective and volume
+  are skipped while it is installed; the key light and the clouds stay the frame's.
+  `clear_sky_panorama` returns to the model.
 - **The haze is local.** All of the ground haze lies between the eye and the land; the sky and the
   sunlight go through only a share of it (`HAZE_SKY_SHARE`), so near and far separate while the
   sky stays blue.

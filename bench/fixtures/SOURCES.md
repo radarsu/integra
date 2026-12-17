@@ -9,7 +9,7 @@ and on what terms:
 
 | File | Read by | Taken from | Terms |
 |---|---|---|---|
-| `characters/body.glb` | `mesh.gltf` (the whole import), `anim.*` (its 28 joints are the skeleton) | `games/shinobi-society/data/characters/base/body.glb`: a sculpted human body built from MakeHuman / MPFB2 data (skinned, 45 sparse int16 morph targets, six embedded images); its ledger is that folder's `SOURCES.md` | CC0 1.0 (MakeHuman's and MPFB2's data; none of their code) |
+| `characters/body.glb` | `mesh.gltf` (the whole import), `anim.*` (its 28 joints are the skeleton) | `shinobi-society/data/characters/base/body.glb`: a sculpted human body built from MakeHuman / MPFB2 data (skinned, 45 sparse int16 morph targets, six embedded images); its ledger is that folder's `SOURCES.md` | CC0 1.0 (MakeHuman's and MPFB2's data; none of their code) |
 | `characters/motion/walk.json`, `jog.json`, `run.json` | `anim.*` | `data/characters/motion/`: one cycle each of CMU Graphics Lab Motion Capture Database subjects 35/01, 35/17 and 127/06 (the frames that folder's `SOURCES.md` names), in integra's clip format | CMU's terms: free for any use, including inside products sold; the data may not be resold on its own. Here as excerpts inside the engine's bench, never as a dataset |
 | `characters/motion/idle.json`, `leap.json`, `run-leap.json` | `anim.figure` (the gait's idle and jumps) | `data/characters/motion/`: keyframed by the project (original) | the project's own |
 | `characters/actions/carry.json` | `anim.figure` (the action a third of the figures hold) | `data/characters/actions/carry.json`: keyframed by the project (original) | the project's own |

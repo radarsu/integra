@@ -256,13 +256,21 @@ and everything written for a tier may use what it promises without checking agai
 - **Headless renderers pick their adapter by policy** (`crates/render/src/adapter.rs`, a pure
   function over the adapters' infos, unit-tested without a GPU). Where `/dev/dxg` exists (WSL,
   whose GPU is the Windows host's: a hang there freezes the host) only a CPU adapter may be opened
-  (lavapipe over Vulkan, llvmpipe over GL): the Vulkan loader and Mesa are pointed at them unless
-  the environment already chose, and any other adapter is refused, with the adapters seen, before a
-  device is requested; `INTEGRA_BACKEND=webgl` goes through the same choice. Tools are started
-  through `scripts/soft.sh`, which also drops the `LD_LIBRARY_PATH` that puts the host's GPU
-  libraries in reach (a process cannot clean that for itself). `INTEGRA_GPU=host` is the only way to
-  a hardware adapter there, for a developer's own machine and never a shared sandbox; the browser
-  WGSL check (`scripts/check-wgsl.mjs`) is skipped there for the same reason. Elsewhere the
+  by default (lavapipe over Vulkan, llvmpipe over GL): the Vulkan loader and Mesa are pointed at
+  them unless the environment already chose, and any other adapter is refused, with the adapters
+  seen, before a device is requested; `INTEGRA_BACKEND=webgl` goes through the same choice.
+  `INTEGRA_GPU=host` opens the GPU instead, and `scripts/render.sh` is how tools get it: under the
+  sandbox's `gpu-run` (a wall limit, one render at a time in the queue's `gpu-render` class, never
+  while GPU work is paused after a reset), with Vulkan pointed at Mesa's Dozen alone (Vulkan over
+  Direct3D 12, installed by the sandbox image at `/opt/dozen`, outside the loader's search path).
+  Dozen is not Vulkan-conformant, which wgpu hides unless asked
+  (`AdapterPolicy::instance_flags`), and it caps index values at 2^24 - 1, which `High` does not
+  rely on, so it draws at `High`: a terrain view matches lavapipe's at 51.6 dB PSNR in a third of
+  the memory. Where any of that is missing `render.sh` falls back to `scripts/soft.sh`, which
+  also drops the `LD_LIBRARY_PATH` that puts the host's GPU libraries in reach (a process cannot
+  clean that for itself); tests whose pictures are compared against lavapipe's run there. The
+  browser WGSL check (`scripts/check-wgsl.mjs`) is skipped on WSL, as a browser there may not take
+  the GPU. Elsewhere the
   strongest adapter wins: discrete, integrated, other, CPU, with `INTEGRA_ADAPTER` naming a
   preferred one first; between equals a backend that reaches `High` goes before GL.
 - **Quality is a setting, capability is a tier.** What a renderer draws within its tier is its
@@ -282,7 +290,8 @@ and everything written for a tier may use what it promises without checking agai
 - **The Flat path** (`Settings::flat`, the weakest devices' quality, not a tier) compiles every
   scene module as its `FLAT` variant (a constant in the module's prelude, `tier.rs`, so what it
   leaves out is not in the program): the scene graded and tone-mapped as it is drawn
-  (`encode_hdr`, the same AgX and look as the composite's, `tone.wgsl` and `look.wgsl`) into an
+  (`encode_hdr`, the same tone mapping and look as the composite's, `tone.wgsl` and `look.wgsl`:
+  AgX, or a plain clip under `Settings::tone_mapping`'s `Linear` for fixed-exposure references) into an
   8-bit sRGB target, the output itself where the output is sRGB or has an sRGB view (a WebGPU
   canvas is configured with one; unverified on a real swap chain), with no composite unless a screen
   effect is on or the scene is drawn at another size; the sun, the sky's diffuse light, baked

@@ -26,7 +26,7 @@
 //!   the slot on its own (a look: colour, the surface pattern, its module, roughness, glow).
 //! - **Parts.** Each a `shape` (one generator, by its name: `lathe`, `sweep`, `roof`,
 //!   `lattice`, `rope`, `streamers`, `stones`, `earthen`, `dome`, `vault`, `arch`, `stairs`,
-//!   `block`, `cloth`, `tuft`, `foliage`, `litter`, with that generator's fields; or `model`: an integra-model recipe beside the kits,
+//!   `block`, `cloth`, `tuft`, `foliage`, `litter`, `drystone`, `paving`, `timber`, `caps`, `plaster`, `coping`, `rubble`, `loose`, `sill`, `leaf`, `footstone`, with that generator's fields; or `model`: an integra-model recipe beside the kits,
 //!   baked off the frame by whoever draws it, its coarser levels simplified from it
 //!   ([`crate::simplify`]), in a slot,
 //!   placed (`at`, `yaw` degrees, `scale`), repeated (`{"around": n}` copies turned round y,
@@ -45,16 +45,26 @@ use integra_kernel::Pattern;
 use serde::Deserialize;
 
 use crate::block::Block;
+use crate::caps::Caps;
+use crate::coping::Coping;
+use crate::drystone::{Drystone, Paving};
 use crate::earthen::Earthen;
+use crate::footstone::Footstone;
 use crate::lathe::Lathe;
 use crate::lattice::Lattice;
+use crate::leaf::Leaf;
+use crate::loose::Loose;
+use crate::plaster::Plaster;
 use crate::roof::Roof;
 use crate::rope::{Rope, Streamers};
+use crate::rubble::Rubble;
+use crate::sill::Sill;
 use crate::simplify::simplify;
 use crate::soft::{Cloth, Foliage, Litter, Tuft};
 use crate::stairs::Stairs;
 use crate::stones::Stones;
 use crate::sweep::Sweep;
+use crate::timber::Timber;
 use crate::vault::{Arch, Dome, Vault};
 use crate::{Generator, Lod, Lods, Mesh, Placement, mirrored_x, order};
 
@@ -115,6 +125,17 @@ pub enum Shape {
     Tuft(Tuft),
     Foliage(Foliage),
     Litter(Litter),
+    Drystone(Drystone),
+    Paving(Paving),
+    Timber(Timber),
+    Caps(Caps),
+    Plaster(Plaster),
+    Coping(Coping),
+    Rubble(Rubble),
+    Loose(Loose),
+    Sill(Sill),
+    Leaf(Leaf),
+    Footstone(Footstone),
     /// An integra-model recipe (SDF parts, baked into a mesh), by its path beside the kits.
     Model(String),
 }
@@ -139,6 +160,17 @@ impl Shape {
             Shape::Tuft(g) => g,
             Shape::Foliage(g) => g,
             Shape::Litter(g) => g,
+            Shape::Drystone(g) => g,
+            Shape::Paving(g) => g,
+            Shape::Timber(g) => g,
+            Shape::Caps(g) => g,
+            Shape::Plaster(g) => g,
+            Shape::Coping(g) => g,
+            Shape::Rubble(g) => g,
+            Shape::Loose(g) => g,
+            Shape::Sill(g) => g,
+            Shape::Leaf(g) => g,
+            Shape::Footstone(g) => g,
             Shape::Model(_) => return None,
         })
     }

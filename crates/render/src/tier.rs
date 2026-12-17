@@ -56,8 +56,11 @@ pub enum Tier {
 /// What `High` needs of an adapter: WebGPU's own baseline, less what wgpu also counts there but
 /// no `High` code relies on (presenting through other view formats, non-blocking query
 /// resolves, f16 inside f32 shaders, Metal Shading Language 2.1, external texture copies,
-/// texture compression, anisotropic filtering). A tier's promise is what code may use, so a GPU
-/// is not dropped to `Fallback` for a gap that nothing written for `High` would notice.
+/// texture compression, anisotropic filtering, and index values past 2^24 - 1: Dozen, the Vulkan
+/// driver over Direct3D 12 that headless renders use on WSL's GPU, caps them there, and no draw
+/// comes near it, a merged set holding at most `MAX_MERGED_BYTES` of vertices, under 3 million).
+/// A tier's promise is what code may use, so a GPU is not dropped to `Fallback` for a gap that
+/// nothing written for `High` would notice.
 const HIGH: wgpu::DownlevelFlags = wgpu::DownlevelFlags::COMPUTE_SHADERS
     .union(wgpu::DownlevelFlags::FRAGMENT_WRITABLE_STORAGE)
     .union(wgpu::DownlevelFlags::FRAGMENT_STORAGE)
@@ -74,7 +77,6 @@ const HIGH: wgpu::DownlevelFlags = wgpu::DownlevelFlags::COMPUTE_SHADERS
     .union(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT)
     .union(wgpu::DownlevelFlags::BUFFER_BINDINGS_NOT_16_BYTE_ALIGNED)
     .union(wgpu::DownlevelFlags::UNRESTRICTED_INDEX_BUFFER)
-    .union(wgpu::DownlevelFlags::FULL_DRAW_INDEX_UINT32)
     .union(wgpu::DownlevelFlags::DEPTH_BIAS_CLAMP)
     .union(wgpu::DownlevelFlags::VIEW_FORMATS);
 

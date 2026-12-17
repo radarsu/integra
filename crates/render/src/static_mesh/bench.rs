@@ -262,7 +262,20 @@ fn two_phase_occlusion_recovers_same_frame_images() {
     let wall = [Instance::new([0.0, 4.0, 7.0], [14.0, 6.0, 0.5], [0.3; 3])];
     let covered = frame(camera, &batches, &wall);
     for _ in 0..4 {
+        let engaged = !renderer.meshes.two_phase_occlusion();
         draw_and_collect(&mut renderer, &covered);
+        // The first frame of two phases has no retry read back yet: its stats count nothing drawn
+        // there, not every hidden instance (the retry's bound) drawn again.
+        if engaged && renderer.meshes.two_phase_occlusion() {
+            let retried = renderer
+                .frame_stats()
+                .passes
+                .iter()
+                .filter(|p| p.pass == "prepass retry")
+                .map(|p| p.triangles)
+                .sum::<u64>();
+            assert_eq!(retried, 0, "the first frame of two phases counts its retry as drawn");
+        }
     }
     assert!(renderer.meshes.two_phase_occlusion());
     assert_eq!(renderer.cull_stats().unwrap().prepassed, 0, "hidden geometry leaves the initial prepass");

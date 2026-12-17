@@ -1,8 +1,10 @@
 //! Stamp a program with the git commit it was built from (`INTEGRA_COMMIT`), so the recordings and
 //! stored worlds it writes name the build that can read them again (`integra_host::set_commit`).
-//! `-dirty` is appended when the engine's or the games' sources differ from that commit (not a
-//! game's data, `games/<game>/data`: a program reads it when it runs, and its recordings name it by
-//! fingerprint, `integra_data`). Builds outside git get no stamp; `INTEGRA_COMMIT` set in the environment of the build wins over git.
+//! `-dirty` is appended when the building workspace's sources or the engine's differ from that commit
+//! (not a game's data, `data/` in its workspace: a program reads it when it runs, and its recordings
+//! name it by fingerprint, `integra_data`). The engine may be a repository of its own beside the
+//! game (a submodule): its changes count when the workspace's repository holds it. Builds outside
+//! git get no stamp; `INTEGRA_COMMIT` set in the environment of the build wins over git.
 //!
 //! A game's program calls [`commit`] from its build script, and reads the stamp back with
 //! `option_env!("INTEGRA_COMMIT")`. The stamp belongs in the leaf package that links the program
@@ -60,18 +62,34 @@ pub fn commit() {
     for file in watched.iter().filter(|f| f.exists()) {
         println!("cargo:rerun-if-changed={}", file.display());
     }
-    // Sources, so the dirty flag follows edits: everything in each game's directory but its data,
-    // whose edits rebuild nothing.
-    let mut sources: Vec<PathBuf> = ["crates", "Cargo.toml", "Cargo.lock"].map(|s| workspace.join(s)).into();
-    for game in std::fs::read_dir(workspace.join("games")).into_iter().flatten().flatten() {
-        let entries = std::fs::read_dir(game.path()).into_iter().flatten().flatten();
-        sources.extend(entries.filter(|entry| entry.file_name() != "data").map(|entry| entry.path()));
+    // Sources, so the dirty flag follows edits: the workspace's files but its data (whose edits
+    // rebuild nothing), its build output and its hidden files; and the engine's crates.
+    let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let engine = engine.canonicalize().unwrap_or(engine);
+    let mut sources: Vec<PathBuf> = std::fs::read_dir(&workspace)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name != "data" && name != "target" && !name.to_string_lossy().starts_with('.')
+        })
+        .map(|entry| entry.path())
+        .collect();
+    if !engine.starts_with(&workspace) {
+        sources.extend(["crates", "Cargo.toml", "Cargo.lock"].map(|s| engine.join(s)));
     }
     for source in &sources {
         println!("cargo:rerun-if-changed={}", source.display());
     }
-    let status = ["--no-optional-locks", "status", "--porcelain", "--", "crates", "games", "Cargo.toml", "Cargo.lock"];
-    let status = [&status[..], &[":(exclude)games/*/data/*"]].concat();
+    // The engine beside the workspace counts when the workspace's repository holds it (a folder, or
+    // a submodule, which `status` reports modified while it has changes of its own).
+    let engine = engine.to_string_lossy().into_owned();
+    let mut status = vec!["--no-optional-locks", "status", "--porcelain", "--", ".", ":(exclude)data/*"];
+    let top = git(&workspace, &["rev-parse", "--show-toplevel"]).map(PathBuf::from);
+    if top.is_some_and(|top| Path::new(&engine).starts_with(top)) && !Path::new(&engine).starts_with(&workspace) {
+        status.push(&engine);
+    }
     let dirty = git(&workspace, &status).is_none_or(|s| !s.is_empty());
     println!("cargo:rustc-env=INTEGRA_COMMIT={commit}{}", if dirty { "-dirty" } else { "" });
 }

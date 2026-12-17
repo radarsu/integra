@@ -244,7 +244,7 @@ enum Command {
     },
     /// Generate a map from a terrain recipe (integra-terrain) and report: fingerprint, stage
     /// timings, relief, lakes, zones, props. Optionally draw it from above (--map) and render it
-    /// in 3D (--view, on the strongest adapter allowed: only a CPU one on WSL).
+    /// in 3D (--view, on the strongest adapter allowed: only a CPU one on WSL unless INTEGRA_GPU=host, as scripts/render.sh sets it).
     Terrain(terrain::TerrainArgs),
     /// Build a prop recipe (integra-props: a plant or a rock) for a few seeds and render them
     /// side by side on a patch of ground in daylight; report triangles per part and level of
@@ -329,7 +329,7 @@ enum ModelCommand {
     },
     Pack(integra_assets::model::Pack),
     /// Render a recipe front, three-quarter, side, back and face into one PNG (on the strongest
-    /// adapter allowed, only a CPU one on WSL; set INTEGRA_ADAPTER to pick an adapter by name), under portrait lighting
+    /// adapter allowed, only a CPU one on WSL unless INTEGRA_GPU=host, as scripts/render.sh sets it; set INTEGRA_ADAPTER to pick an adapter by name), under portrait lighting
     /// (key, fill, two rims, catchlights); `--portrait` for face close-ups. Writes
     /// `<name>.regions.json` beside it: each view's rect and its body regions (see `image crop`).
     Turnaround {

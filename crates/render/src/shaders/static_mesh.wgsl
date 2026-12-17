@@ -577,6 +577,119 @@ fn soil_on(q: vec2<f32>, footprint: f32) -> Layer {
     return out;
 }
 
+// Stones bedded in earth (`earth_on`'s): in a cell `1 / scale` metres across, one stone where
+// the cell's id is under `crowd`, its radius `size` of the cell (each its own, ±35%; under half
+// a cell, for `stone_near`), its crown standing `relief` of its radius proud of the earth, lumpy
+// by `lumpy` (a warp, in cells). Pale and grey granite, some warm with iron. Stones narrower than
+// a pixel or two settle into what they come to together (`footprint`: a pixel, metres), so the
+// gravel never sparkles.
+struct Stones {
+    tone: vec3<f32>,
+    // 0..1 over the crown.
+    height: f32,
+    // Its bump's gradient along the plane, metres per metre (rising towards its middle).
+    gradient: vec2<f32>,
+    // The earth pressed up round its foot, in its shade (0..1).
+    rim: f32,
+};
+
+// The stones' mean shade, and the share of the ground a stone of `size` covers on average
+// (π r², its radius varied as `stones_on` varies it).
+const STONE_SHADE: vec3<f32> = vec3<f32>(1.2, 1.17, 1.13);
+const STONE_COVER: f32 = 3.27;
+
+// The stone nearest `p` (in cells) among the 2×2 cells round it, one in each cell whose id is
+// under `crowd`, its centre in the middle eight tenths of the cell (as `cells` lays them out):
+// every stone of a radius under half a cell that covers `p` is among them, for under half the
+// cost of `cells`. None: an id of 2.
+fn stone_near(p: vec2<f32>, crowd: f32) -> Cell {
+    let base = vec2<i32>(floor(p - 0.5));
+    var out: Cell;
+    out.offset = vec2<f32>(8.0);
+    out.border = 0.0;
+    out.id = 2.0;
+    var nearest = 64.0;
+    for (var j = 0; j < 2; j = j + 1) {
+        for (var i = 0; i < 2; i = i + 1) {
+            let k = base + vec2<i32>(i, j);
+            let id = hash2(k + vec2<i32>(13, 71));
+            if (id < crowd) {
+                let o = vec2<f32>(k) + vec2<f32>(hash2(k), hash2(k + vec2<i32>(91, 37))) * 0.8 + 0.1 - p;
+                let d = dot(o, o);
+                if (d < nearest) {
+                    nearest = d;
+                    out.offset = o;
+                    out.id = id;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn stones_on(q: vec2<f32>, scale: f32, crowd: f32, size: f32, relief: f32, lumpy: f32, footprint: f32) -> Stones {
+    var s: Stones;
+    // What they come to where none can be made out: their shade over the share they cover.
+    let average = vec3<f32>(1.0) + (STONE_SHADE - vec3<f32>(1.0)) * min(STONE_COVER * size * size * crowd, 1.0);
+    s.tone = average;
+    s.height = 0.0;
+    s.gradient = vec2<f32>(0.0);
+    s.rim = 0.0;
+    let fade = smoothstep(0.6, 1.8, 2.0 * size / (scale * footprint));
+    if (fade <= 0.0 || crowd <= 0.0) {
+        return s;
+    }
+    var p = q * scale;
+    if (lumpy > 0.0) {
+        p = p + vec2<f32>(noise(p * 0.6), noise(p * 0.6 + vec2<f32>(5.2, 1.3))) * lumpy;
+    }
+    let c = stone_near(p, crowd);
+    let here = step(c.id, crowd) * fade;
+    // The ids under `crowd`, spread over 0..1 again: each stone's own size and shade.
+    let k = c.id / crowd;
+    let r0 = size * (0.65 + 0.7 * fract(k * 13.1));
+    let r = length(c.offset) / r0;
+    // A smooth crown, (1 - r²)²: no lip at its edge to catch the light.
+    let cap = clamp(1.0 - r * r, 0.0, 1.0);
+    s.height = cap * cap * here;
+    // d(height)/dq for a crown `relief * r0 / scale` metres high.
+    s.gradient = c.offset * (4.0 * relief * cap / r0) * here;
+    let shade = 0.9 + 0.6 * fract(k * 7.31);
+    let colour = vec3<f32>(shade) * mix(vec3<f32>(0.96, 0.99, 1.05), vec3<f32>(1.04, 0.96, 0.84), fract(k * 3.77));
+    s.tone = mix(average, mix(vec3<f32>(1.0), colour, (1.0 - smoothstep(0.8, 1.0, r)) * step(c.id, crowd)), fade);
+    s.rim = smoothstep(0.9, 1.05, r) * (1.0 - smoothstep(1.05, 1.3, r)) * here;
+    return s;
+}
+
+// Packed earth: fine gravel trodden into earth, as a castle's courtyard, a barrier's yard or a
+// track is. Grit and stones a centimetre to a few across packed close, thicker in drifts and
+// thinner where the earth shows; here and there one the size of an egg; the earth between
+// swelling a little over a hand, blotched over a span, mottled over a few metres, damp patches
+// darker. `wear` (0..1) is how much it is walked: the loose stones pressed in or kicked aside,
+// its face smoother and a little less rough. On a face's plane `q` (metres), as `soil_on`.
+fn earth_on(q: vec2<f32>, footprint: f32, wear: f32) -> Layer {
+    let loose = 1.0 - wear;
+    let body = fbm_d(q * 2.6, 3, footprint * 2.6);
+    let blotch = fbm_d(q * 5.0 + vec2<f32>(2.9, 4.4), 3, footprint * 5.0).x;
+    let grain = fbm_d(q * 45.0 + vec2<f32>(6.3, 0.8), 2, footprint * 45.0).x;
+    let mottle = fbm(q * 0.6 + vec2<f32>(3.7, 1.2), 2);
+    let damp = fbm(q * 0.16 + vec2<f32>(8.0, 2.5), 2);
+    let drift = smoothstep(-0.45, 0.45, noise(q * 0.5 + vec2<f32>(1.7, 6.1)));
+    let fine = stones_on(q, 30.0, (0.4 + 0.4 * drift) * (0.5 + 0.5 * loose), 0.34, 0.2 + 0.2 * loose, 0.0, footprint);
+    let mid = stones_on(q + vec2<f32>(0.53, 0.19), 16.0, (0.12 + 0.18 * drift) * (0.25 + 0.75 * loose), 0.3, 0.35, 0.0, footprint);
+    let coarse = stones_on(q + vec2<f32>(0.37, 0.71), 9.0, (0.03 + 0.06 * drift) * (0.2 + 0.8 * loose), 0.27, 0.45, 0.3, footprint);
+    var out: Layer;
+    out.tone = vec3<f32>(1.0 + 0.2 * mottle + 0.06 * body.x + 0.12 * blotch + 0.1 * grain)
+        * mix(vec3<f32>(1.0), vec3<f32>(0.84, 0.85, 0.88), smoothstep(0.05, 0.5, damp))
+        * fine.tone * mid.tone * coarse.tone;
+    out.height = clamp(0.38 + 0.18 * body.x + 0.25 * fine.height + 0.35 * mid.height + 0.45 * coarse.height, 0.0, 1.0);
+    out.gradient = vec3<f32>(body.yz * 2.6 * 0.025 * (0.4 + 0.6 * loose) + fine.gradient + mid.gradient + coarse.gradient, 0.0);
+    out.roughness = 0.93 - 0.08 * wear;
+    out.cavity = (1.0 - 0.12 * fine.rim) * (1.0 - 0.15 * mid.rim) * (1.0 - 0.2 * coarse.rim);
+    out.sheen = 0.0;
+    return out;
+}
+
 // Turf: clumps and the shade between them; patches over a few metres fresher or drier. On a
 // face's plane `q`, as `soil_on`.
 fn grass_on(q: vec2<f32>, footprint: f32) -> Layer {
@@ -601,10 +714,12 @@ fn grass_on(q: vec2<f32>, footprint: f32) -> Layer {
 
 const LAYER_SOIL: i32 = 0;
 const LAYER_GRASS: i32 = 1;
+const LAYER_EARTH: i32 = 2;
 
-// Soil or grass (`kind`) on the ground at `p` with normal `n`, seen along each axis it mostly
-// faces (dress.wgsl `axis_face`), so a steep bank is not one projection smeared down it.
-fn layer_world(kind: i32, p: vec3<f32>, n: vec3<f32>, footprint: f32) -> Layer {
+// Soil, grass or packed earth worn `wear` (`kind`) on the ground at `p` with normal `n`, seen
+// along each axis it mostly faces (dress.wgsl `axis_face`), so a steep bank is not one
+// projection smeared down it.
+fn layer_world(kind: i32, p: vec3<f32>, n: vec3<f32>, footprint: f32, wear: f32) -> Layer {
     var blend = pow(abs(n), vec3<f32>(6.0));
     blend = blend / (blend.x + blend.y + blend.z);
     var out: Layer;
@@ -616,6 +731,8 @@ fn layer_world(kind: i32, p: vec3<f32>, n: vec3<f32>, footprint: f32) -> Layer {
             var l: Layer;
             if (kind == LAYER_GRASS) {
                 l = grass_on(f.plane, footprint);
+            } else if (kind == LAYER_EARTH) {
+                l = earth_on(f.plane, footprint, wear);
             } else {
                 l = soil_on(f.plane, footprint);
             }
@@ -652,9 +769,12 @@ fn ground_surface(in: MeshOut) -> Surface {
     let roughness_aa = specular_aa(geometric, 0.9) - 0.9;
 
     // params.x: bare rock, or paving where negative (terrain `ground_params`): both are drawn
-    // as the hard layer `rock`, never together.
+    // as the hard layer `rock`, never together. params.y likewise: soil, or packed earth where
+    // negative (matter `Look::Earth`), worn smoother the further it is beyond -1.
     let paved = in.params.x < 0.0;
-    let weights = clamp(vec3<f32>(abs(in.params.x), in.params.yz), vec3<f32>(0.0), vec3<f32>(1.0));
+    let packed = in.params.y < 0.0;
+    let wear = clamp(-in.params.y - 1.0, 0.0, 1.0);
+    let weights = clamp(vec3<f32>(abs(in.params.xy), in.params.z), vec3<f32>(0.0), vec3<f32>(1.0));
     let plain_weight = max(1.0 - weights.x - weights.y - weights.z, 0.0);
     var rock: Layer;
     var soil: Layer;
@@ -667,10 +787,10 @@ fn ground_surface(in: MeshOut) -> Surface {
         }
     }
     if (weights.y > 0.001) {
-        soil = layer_world(LAYER_SOIL, p, geometric, footprint);
+        soil = layer_world(select(LAYER_SOIL, LAYER_EARTH, packed), p, geometric, footprint, wear);
     }
     if (weights.z > 0.001) {
-        grass = layer_world(LAYER_GRASS, p, geometric, footprint);
+        grass = layer_world(LAYER_GRASS, p, geometric, footprint, 0.0);
     }
     // Height blending: where layers meet, whichever stands higher shows (rock pushes through
     // turf, pebbles through grass), instead of a smear.

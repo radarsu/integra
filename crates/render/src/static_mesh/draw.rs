@@ -204,7 +204,11 @@ impl StaticMeshes {
 
     /// Per draw of view `view` (as [`StaticMeshes::draw`] issues them with `pipelines`):
     /// triangles and instances. Read only, for the frame stats (`timing`); a draw culled on the
-    /// GPU counts what it drew when last read back (everything it could, until then).
+    /// GPU counts what it drew when last read back (everything it could, until then), but the
+    /// two-phase prepass's retry nothing until then: it draws only what the previous frame's depth
+    /// hid and this frame's shows, and its bound is all of its set (on the first frame of two
+    /// phases, before a frame of them is read back, that counted every hidden instance as drawn
+    /// again).
     pub(crate) fn counts<'a>(
         &'a self,
         pipelines: &'a PassPipelines,
@@ -221,7 +225,10 @@ impl StaticMeshes {
                 pipelines.of(*shading, merged.is_some())?;
                 let instances = match draw.source {
                     Source::Culled { retained, set, slot, draw: d } => {
-                        let all = self.culling.as_ref().map_or(0, |c| c.bound(set, d));
+                        let all = match self.culling.as_ref() {
+                            Some(c) if view != self.retry_view() => c.bound(set, d),
+                            _ => 0,
+                        };
                         self.culling.as_ref().and_then(|c| c.drawn(retained, d, slot)).unwrap_or(all) as u64
                     }
                     _ => (draw.range.end - draw.range.start) as u64,

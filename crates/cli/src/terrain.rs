@@ -38,7 +38,7 @@ pub struct TerrainArgs {
     #[arg(long, default_value_t = 3.0)]
     pub px_per_m: f32,
     /// Render the map in 3D (ground, water, props) into this PNG (on the strongest adapter allowed:
-    /// only a CPU one on WSL; set INTEGRA_ADAPTER to pick an adapter by name).
+    /// only a CPU one on WSL unless INTEGRA_GPU=host, as scripts/render.sh sets it; set INTEGRA_ADAPTER to pick an adapter by name).
     #[arg(long)]
     pub view: Option<PathBuf>,
     /// aerial: the whole map from high in the south-east; ground: at eye height.

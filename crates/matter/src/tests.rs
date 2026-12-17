@@ -574,3 +574,28 @@ fn a_tunnel_roof_part_way_up_a_voxel_leaves_no_floating_sheet() {
         }
     }
 }
+
+#[test]
+fn packed_earth_carries_its_wear_to_the_ground_shader() {
+    // Packed earth is a negative soil weight, taken beyond -1 by how worn it is.
+    let c = config(json!({ "materials": [
+        { "name": "soil", "resistance": 0.1, "color": [0.3, 0.2, 0.1], "look": "soil" },
+        { "name": "rock", "resistance": 0.5, "color": [0.4, 0.4, 0.4], "look": "rock" },
+        { "name": "yard", "resistance": 1.0, "color": [0.25, 0.21, 0.16], "look": "earth" },
+        { "name": "way", "resistance": 1.0, "color": [0.18, 0.15, 0.11], "look": "earth", "wear": 0.75 }
+    ] }));
+    let weights = |name: &str| {
+        let m = &c.materials[usize::from(c.material(name).unwrap())];
+        m.look.weights(m.wear)
+    };
+    assert_eq!(weights("soil"), [0.0, 1.0, 0.0]);
+    assert_eq!(weights("yard"), [0.0, -1.0, 0.0]);
+    assert_eq!(weights("way"), [0.0, -1.75, 0.0]);
+    // Only packed earth is worn.
+    let zones: Vec<&str> = LAND.recipe.zones.rules.iter().map(|z| z.name.as_str()).collect();
+    let worn_soil = json!({
+        "voxel": 0.25, "depth": 2.0, "deep": "soil", "ground": { "default": "soil" },
+        "materials": [ { "name": "soil", "resistance": 0.1, "color": [0.3, 0.2, 0.1], "look": "soil", "wear": 0.5 } ]
+    });
+    assert!(Config::parse(&worn_soil, &zones).unwrap_err().contains("wear"));
+}

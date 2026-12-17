@@ -12,7 +12,7 @@ with `integra vfx bench`: every effect, every kind of primitive and a sweep of e
 reports in `bench/gpu/vfx/`, and the milliseconds model fitted to them
 (`integra_vfx::GpuModel`; Shinobi Society's guide to its effects' ceilings is its VFX budgets, in its presentation docs).
 
-The cases (`src/cases/vfx.rs`, `js/cases/vfx.mjs`; the game's own, `vfx.burst` and `vfx.siege*`, in its arena, `games/shinobi-society/tools/bench/src/vfx.rs`):
+The cases (`src/cases/vfx.rs`, `js/cases/vfx.mjs`; the game's own, `vfx.burst` and `vfx.siege*`, in its arena, `shinobi-society/tools/bench/src/vfx.rs`):
 
 - `vfx.burst`: the game's `great-fireball-impact` at its densest frame (0.35 s: 5 flipbook
   emitters with 33 live sprites, 70 embers, a light), played as the client plays it (records,
@@ -119,7 +119,7 @@ Re-run (one heavy build at a time; `CARGO_BUILD_JOBS=3` keeps a shared machine u
 ```text
 CARGO_BUILD_JOBS=3 scripts/bench.sh --case 'vfx.*'        # both arenas, then the scoreboard
 # or step by step, from integra/bench, the engine's cases alone (`vfx.burst` and `vfx.siege*` are the game's:
-# scripts/bench.sh runs them in its arena, games/shinobi-society/tools/bench, whenever the game is present):
+# the game's scripts/bench.sh runs them in its arena, shinobi-society/tools/bench):
 cargo build --release -j 3 --bin integra-bench && ./target/release/integra-bench --case 'vfx.*'
 cargo build --release -j 3 --lib --target wasm32-unknown-unknown
 wasm-bindgen --target nodejs --no-typescript --out-dir js/pkg target/wasm32-unknown-unknown/release/integra_bench.wasm

@@ -7,7 +7,7 @@ use super::*;
 /// crystals, joints, fibres), and a bigger module (a crag's rock, a long ashlar) is not an
 /// enlarged blur of a smaller one. Every dressed pattern on a box face and on a building mesh's
 /// face, with the modules content uses, and the ground's layers (rock on a cliff and underfoot,
-/// soil on a bank and underfoot, grass).
+/// soil on a bank and underfoot, grass, paving, packed earth as laid and trodden).
 ///
 /// Each surface has a floor: about 70% of the detail it shows today (measures of materials
 /// smooth by nature, cloth and plaster, are low), so a change that blurs one fails here. A new
@@ -121,6 +121,8 @@ fn materials_hold_the_standard() {
         ("ground soil", false, [0.0, 1.0, 0.0], floor, 0.015),
         ("ground grass", false, [0.0, 0.0, 1.0], floor, 0.003),
         ("ground paving", false, [-1.0, 0.0, 0.0], floor, 0.015),
+        ("ground packed earth", false, [0.0, -1.0, 0.0], floor, 0.043),
+        ("ground packed earth, trodden", false, [0.0, -2.0, 0.0], floor, 0.0175),
     ] {
         let (vertices, indices) = quad(upright, &|_| weights);
         let mesh = renderer.upload_mesh(&vertices, &indices, Shading::Ground);

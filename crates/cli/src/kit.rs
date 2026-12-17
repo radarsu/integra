@@ -45,6 +45,57 @@ pub struct KitArgs {
     /// Direction towards the sun, X,Y,Z.
     #[arg(long, value_parser = parse_xyz, allow_hyphen_values = true)]
     pub sun: Option<[f32; 3]>,
+    /// A settlement recipe whose materials draw the slots named after them, as that town draws
+    /// them (their look and their weathering); the other slots keep their preview look.
+    #[arg(long)]
+    pub town: Option<PathBuf>,
+}
+
+/// How one slot is drawn: its pattern, module, colour, roughness, glow and weathering.
+struct Look {
+    pattern: integra_render::Pattern,
+    unit: f32,
+    color: [f32; 3],
+    roughness: f32,
+    emissive: f32,
+    weathering: Weathering,
+}
+
+/// Each of `kit`'s slots as `town` draws the material of its name, else as its preview.
+fn looks(kit: &Kit, town: Option<&Path>) -> Result<Vec<Look>, String> {
+    let town = match town {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            Some(integra_settlement::Recipe::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))?)
+        }
+        None => None,
+    };
+    let hex = |c: &str| integra_math::color::hex_linear(c).unwrap_or([0.5; 3]);
+    Ok(kit
+        .slots
+        .iter()
+        .map(|s| match town.as_ref().and_then(|t| t.materials.get(s).map(|m| (t, m))) {
+            Some((t, m)) => Look {
+                pattern: m.pattern,
+                unit: m.scale,
+                color: hex(&m.color),
+                roughness: m.roughness,
+                emissive: m.emissive,
+                weathering: t.weathering_of(m),
+            },
+            None => {
+                let p = &kit.recipe.slots[s].preview;
+                Look {
+                    pattern: p.pattern,
+                    unit: p.scale,
+                    color: hex(&p.color),
+                    roughness: p.roughness,
+                    emissive: p.emissive,
+                    weathering: Weathering::default(),
+                }
+            }
+        })
+        .collect())
 }
 
 /// The nearest folder above `recipe` called `kits`, else its own.
@@ -126,28 +177,26 @@ pub fn run(args: KitArgs) -> Result<Value, String> {
     let ground = renderer.upload_mesh(&ground_vertices, &ground_indices, Shading::Ground);
     const IDENTITY: [[f32; 4]; 4] =
         [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-    let looks: Vec<_> = kit.slots.iter().map(|s| &kit.recipe.slots[s].preview).collect();
-    let colors: Vec<[f32; 3]> =
-        looks.iter().map(|l| integra_math::color::hex_linear(&l.color).unwrap_or([0.5; 3])).collect();
-    let weathering = renderer.weathering(&Weathering::default());
+    let looks = looks(&kit, args.town.as_deref())?;
+    let weatherings: Vec<_> = looks.iter().map(|l| renderer.weathering(&l.weathering)).collect();
     let mut sheet = Vec::new();
     for mesh in &levels {
         let vertices: Vec<BuiltVertex> = mesh
             .vertices
             .iter()
             .map(|v| {
-                let look = looks[v.material as usize];
+                let look = &looks[v.material as usize];
                 let dressing = Built {
                     pattern: look.pattern,
-                    unit: look.scale,
+                    unit: look.unit,
                     roughness: look.roughness,
                     emissive: look.emissive,
-                    weathering,
+                    weathering: weatherings[v.material as usize],
                     along_level: v.along_level,
                     seed: v.seed,
                     ground: v.ground,
                 };
-                dressing.vertex(v.position, v.normal, colors[v.material as usize], v.u, v.rise, v.edges)
+                dressing.vertex(v.position, v.normal, look.color, v.u, v.rise, v.edges)
             })
             .collect();
         let id = renderer.upload_built(&vertices, &mesh.indices);

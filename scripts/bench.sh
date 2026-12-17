@@ -4,17 +4,17 @@
 # bench/guards.json. Exits non-zero when any guard is broken. See
 # docs/architecture/performance-guards.md.
 #
-#   scripts/bench.sh [--quick] [--case <id or glob>]... [--native-only | --web-only] [--engine-only] [--ratchet]
+#   scripts/bench.sh [--quick] [--case <id or glob>]... [--native-only | --web-only] [--game <dir>] [--ratchet]
 #
 # --quick        fewer, shorter samples: a smoke check, not a verdict to trust
 # --case         only these cases (`ecs.*`, `anim.figure`); judged as a subset
-# --engine-only  the engine's cases alone, even where a game is present
+# --game         a game's arena: the Cargo workspace of its bench program (and its js/sides.mjs)
 # --ratchet      after a passing run, lock in big leads: record floors at half of them
 #
-# Where Shinobi Society is present (games/shinobi-society/tools/bench), both arenas are its arena:
-# the engine's cases and the game's own, timed on its live content, held to the game's guards too.
-# Without it (an export of the engine alone), or with --engine-only, they run the engine's cases
-# alone, and the scoreboard owes none of the game's guards.
+# With --game (Shinobi Society's: ../shinobi-society/tools/bench, which its scripts/bench.sh passes), both
+# arenas are the game's arena: the engine's cases and the game's own, timed on its live content, held to
+# the game's guards too. Without it they run the engine's cases alone, and the scoreboard owes none of
+# the game's guards.
 #
 # Builds run as plain commands (inside Intentic the sandbox queue runs cargo in its normal pool); only
 # the timing steps (the native arena, js/run.mjs) take the sandbox's quiet lane, `quiet -- <command>`,
@@ -22,14 +22,14 @@
 #
 # The first run builds the Bevy subset (a few minutes, once) and installs the pinned JS engines.
 set -eu
-cd "$(dirname "$0")/../bench"
+bench="$(cd "$(dirname "$0")/../bench" && pwd)"
 
 quick=""
 cases=""
 subset=""
 native=1
 web=1
-engine_only=""
+game=""
 ratchet=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -37,7 +37,7 @@ while [ $# -gt 0 ]; do
         --case) cases="$cases --case $2"; subset="--subset"; shift ;;
         --native-only) web=0 ;;
         --web-only) native=0 ;;
-        --engine-only) engine_only=1 ;;
+        --game) game="$(cd "$2" && pwd)"; shift ;;
         --ratchet) ratchet="--ratchet" ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
@@ -46,11 +46,11 @@ done
 
 # Which program each arena runs: the game's arena (its own Cargo workspace, built into the bench's
 # target directory so both share every dependency's build), or the bench alone.
-game=../games/shinobi-society/tools/bench
-if [ -z "$engine_only" ] && [ -f "$game/Cargo.toml" ]; then
+cd "$bench"
+if [ -n "$game" ]; then
     package="--manifest-path $game/Cargo.toml --target-dir target"
-    program=shinobi-society-bench
-    module=shinobi_society_bench
+    program=$(sed -n 's/^name = "\(.*\)"$/\1/p' "$game/Cargo.toml" | head -n 1)
+    module=$(echo "$program" | tr - _)
     sides="--sides $game/js/sides.mjs"
 else
     package=""

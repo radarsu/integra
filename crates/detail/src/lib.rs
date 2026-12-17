@@ -7,7 +7,8 @@
 //! buttress, a dome, an arch of voussoirs, a stair with nosings.
 //!
 //! ```text
-//! generator (lathe · sweep · roof · lattice · rope · streamers · stones · earthen · dome · vault · arch · stairs · block · cloth · tuft · foliage · litter)
+//! generator (lathe · sweep · roof · caps · coping · lattice · rope · streamers · stones · drystone · paving · earthen · dome · vault ·
+//!            arch · stairs · block · timber · leaf · plaster · sill · footstone · rubble · loose · cloth · tuft · foliage · litter)
 //!     ─► Mesh at Lod::Near · Mid · Far (the far keeps the near's silhouette)
 //! kit recipe (data/kits/<…>.json: parts of generators or baked SDF models, material slots, LOD distances, budgets)
 //!     ─► Kit ─► Lods per slot binding ─► a client's instanced meshes
@@ -56,6 +57,18 @@
 //! - [`rope::Rope`] (a twisted rope, strands round a path) and [`rope::Streamers`] (zigzag paper
 //!   hung from one).
 //! - [`stones::Stones`]: a wall face of stones (ashlar, polygonal, rubble), bevelled, battered.
+//! - [`drystone::Drystone`] (a battered dry-laid fieldstone wall's face or outside corner) and
+//!   [`drystone::Paving`] (a road's fieldstone paving with its kerbs): every stone laid from a seed
+//!   as the kit is built, a part per stone tone.
+//! - [`caps::Caps`] (a roof slope's round cap tiles alone, some slipped) and [`coping::Coping`] (a
+//!   wall's tiled coping).
+//! - [`timber::Timber`]: a squared timber between two points, its ends sawn or snapped.
+//! - [`leaf::Leaf`]: a board leaf (a door, a gate's, a shutter), its boards and battens broken here
+//!   and there, its iron a part of its own.
+//! - [`plaster::Plaster`]: a plastered wall's coat pierced by openings, fallen in patches.
+//! - [`sill::Sill`] (a row of dressed stones along a wall's foot), [`footstone::Footstone`] (a
+//!   post's foundation stone), [`rubble::Rubble`] (a fallen wall's heap) and [`loose::Loose`] (roof
+//!   tiles fallen on the ground).
 //! - [`earthen::Earthen`]: a rounded, hand-made earthen mass: walls, buttresses, benches.
 //! - [`vault::Dome`], [`vault::Vault`], [`vault::Arch`]: domes on drums (round, pointed,
 //!   onion), barrel vaults, arches of voussoirs.
@@ -81,20 +94,30 @@
 #![forbid(unsafe_code)]
 
 pub mod block;
+pub mod caps;
+pub mod coping;
+pub mod drystone;
 pub mod earthen;
+pub mod footstone;
 pub mod kit;
 pub mod lathe;
 pub mod lattice;
+pub mod leaf;
+pub mod loose;
 mod math;
+pub mod plaster;
 pub use integra_mesh::order;
 pub mod roof;
 pub mod rope;
+pub mod rubble;
 pub mod shape;
+pub mod sill;
 pub mod simplify;
 pub mod soft;
 pub mod stairs;
 pub mod stones;
 pub mod sweep;
+pub mod timber;
 pub mod vault;
 
 use integra_math::vec;

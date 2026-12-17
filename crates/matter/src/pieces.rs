@@ -315,7 +315,7 @@ pub fn pieces<V: Attributes>(
     let unseen = base.config.materials.iter().enumerate().fold(0u32, |m, (i, k)| if k.unseen { m | 1 << i } else { m });
     let net = Net { lump, labels, unseen, s };
     let looks = Looks {
-        materials: base.config.materials.iter().map(|m| (m.color, m.look.weights())).collect(),
+        materials: base.config.materials.iter().map(|m| (m.color, m.look.weights(m.wear))).collect(),
         base,
         look,
         rays: Rays::new(s),

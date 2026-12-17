@@ -44,6 +44,9 @@ pub struct Material {
     pub roughness: f32,
     /// The surface the ground shader draws it as ([`Look`]).
     pub look: Look,
+    /// How worn smooth it is by feet, 0..1 (`"wear"`; default 0): packed earth trodden into a
+    /// way, its loose stones pressed in or kicked aside. Only [`Look::Earth`] shows it.
+    pub wear: f32,
     /// Share of what is dug out of it that rises as dust.
     pub dust: f32,
     /// Share of what is dug out of it that flies as chunks (the game's debris).
@@ -55,7 +58,8 @@ pub struct Material {
 }
 
 /// The surface a material is drawn as by the ground shader (`"look"` in a material; default
-/// `plain`): what its colour is blended with, as `[rock, soil, grass]` weights ([`Look::weights`]).
+/// `plain`): what its colour is blended with, as `[rock, soil, grass]` weights ([`Look::weights`];
+/// packed earth is a negative soil weight, as paving is a negative rock weight).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(crate = "integra_kernel::serde", rename_all = "lowercase")]
 pub enum Look {
@@ -68,18 +72,24 @@ pub enum Look {
     Gravel,
     /// Earth.
     Soil,
+    /// Packed earth: fine gravel trodden into earth (a yard, a courtyard, a track), worn smoother
+    /// by a material's `wear`.
+    Earth,
     /// Growth over earth.
     Grass,
 }
 
 impl Look {
-    /// `[rock, soil, grass]` weights, as the ground shader reads them.
-    pub fn weights(self) -> [f32; 3] {
+    /// `[rock, soil, grass]` weights, as the ground shader reads them, for a material worn
+    /// `wear` (0..1). Packed earth is a negative soil weight, taken beyond -1 by its wear (-2:
+    /// worn smoothest); the shader draws its share as `|weight|` up to 1.
+    pub fn weights(self, wear: f32) -> [f32; 3] {
         match self {
             Look::Plain => [0.0; 3],
             Look::Rock => [1.0, 0.0, 0.0],
             Look::Gravel => [0.55, 0.45, 0.0],
             Look::Soil => [0.0, 1.0, 0.0],
+            Look::Earth => [0.0, -1.0 - wear, 0.0],
             Look::Grass => [0.0, 0.2, 0.8],
         }
     }
@@ -207,6 +217,8 @@ struct MaterialFile {
     #[serde(default)]
     look: Look,
     #[serde(default)]
+    wear: f32,
+    #[serde(default)]
     dust: f32,
     #[serde(default)]
     debris: f32,
@@ -284,6 +296,7 @@ impl Config {
             color: [0.2, 0.19, 0.18],
             roughness: 0.95,
             look: Look::Rock,
+            wear: 0.0,
             dust: 0.0,
             debris: 0.0,
             loose: false,
@@ -296,12 +309,16 @@ impl Config {
             if !(m.resistance >= 0.0) || !(0.0..=1.0).contains(&m.dust) || !(0.0..=1.0).contains(&m.debris) {
                 return Err(format!("material `{}`: resistance >= 0, dust and debris 0..1", m.name));
             }
+            if !(0.0..=1.0).contains(&m.wear) || (m.wear > 0.0 && m.look != Look::Earth) {
+                return Err(format!("material `{}`: wear is 0..1, and only packed earth (look `earth`) is worn", m.name));
+            }
             materials.push(Material {
                 name: m.name.clone(),
                 resistance: m.resistance,
                 color: m.color,
                 roughness: m.roughness,
                 look: m.look,
+                wear: m.wear,
                 dust: m.dust,
                 debris: m.debris,
                 loose: m.loose,

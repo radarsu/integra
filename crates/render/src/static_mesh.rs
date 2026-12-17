@@ -133,8 +133,10 @@ pub enum Shading {
     /// Natural ground, drawn procedurally in world space so it never tiles: `params` are the
     /// weights of three layers, `[rock, soil, grass]` (what is left of 1 stays plain): rock with
     /// strata and cracks (projected three ways, so cliffs and boulders work), soil with pebbles,
-    /// grass turf. A negative first weight is paving instead of rock: dressed flagstones. Where layers meet, the one standing higher shows. The vertex colour tints
-    /// them all.
+    /// grass turf. A negative first weight is paving instead of rock: dressed flagstones. A
+    /// negative second weight is packed earth instead of soil: fine gravel trodden into earth,
+    /// worn smoother the further the weight is beyond -1 (-2 worn most; its share is at most 1).
+    /// Where layers meet, the one standing higher shows. The vertex colour tints them all.
     Ground,
     /// Tree bark: `params[0..2]` are coordinates around and along the branch, metres; furrows
     /// run along it, with lichen here and there.

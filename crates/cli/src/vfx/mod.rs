@@ -110,7 +110,7 @@ pub enum VfxCommand {
     /// `--features`, what each kind of thing the heavy load hands over costs; with `--calibrate`,
     /// milliseconds per unit of what `integra_vfx::Cost` counts, fitted. `--out` writes the report,
     /// `--baseline` fails on an effect that got dearer. Needs a real GPU (on WSL:
-    /// `INTEGRA_GPU=host`, through `gpu-run`).
+    /// through `scripts/render.sh`).
     Bench(BenchArgs),
 }
 

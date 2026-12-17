@@ -15,7 +15,7 @@ bench/js/cases/<group>.mjs   three.js's and PlayCanvas's sides (web)
 bench/fixtures/              the inputs the engine's cases read, owned by the bench (SOURCES.md)
 bench/guards.json            per case and competitor: win | par (and why), floors
 scripts/bench.sh             builds both arenas, runs them, judges: exit 1 on any broken guard
-games/shinobi-society/tools/bench/   the game's own cases, joined to both arenas when it is present
+shinobi-society/tools/bench/   the game's own cases, joined to both arenas when it is present
 ```
 
 - **Two arenas, like with like.** *Native*: integra against Bevy, both Rust, both built with the
@@ -39,12 +39,12 @@ games/shinobi-society/tools/bench/   the game's own cases, joined to both arenas
   is the game's: walkers in its village as its architecture builds the town (`physics.character`),
   its HUD every frame of a fight (`ui.frame`), its Great Fireball and a siege of its effects
   (`vfx.burst`, `vfx.siege`, `vfx.siege_expanded`, `vfx.weigh`, `vfx.price`). Those live with the
-  game in `games/shinobi-society/tools/bench`, a Cargo workspace of its own that links the bench
+  game in `shinobi-society/tools/bench`, a Cargo workspace of its own that links the bench
   crate and joins its cases to the engine's (`integra_bench::join`): its binary is the native
   arena, its WebAssembly module the web one, and `js/sides.mjs` there gives three.js's side of the
-  village walk (`run.mjs --sides`). `scripts/bench.sh` runs the game's arena whenever the game is
-  present, so a run in this repository times every case; without the game, or with
-  `--engine-only`, it runs the engine's alone. Every report names the game its build joined
+  village walk (`run.mjs --sides`). `scripts/bench.sh --game <dir>` runs a game's arena (the game's own
+  `scripts/bench.sh` passes its `tools/bench`), so a run there times every case; without `--game`
+  it runs the engine's alone. Every report names the game its build joined
   (`"game"`), and `guards.json` marks the game's guards (`"game": "shinobi-society"`): those are
   owed only by an arena that ran with that game, and a run of the engine alone lists them as not
   held instead of failing, while a case marked for the game that ran without it fails, as does any
@@ -91,6 +91,57 @@ games/shinobi-society/tools/bench/   the game's own cases, joined to both arenas
   effect file gets a ceiling in those milliseconds at every quality, and the game's tests fail
   any effect over its ceiling (Shinobi Society's guide to them is its VFX budgets, in its
   presentation docs).
+
+**Whole frames (the frame arena, `bench/frame/`).** The arenas above time mechanisms, not frames:
+they say nothing of a whole frame's mean or its p95. The frame arena does. One scene
+(`bench/frame/scene`: cubes and icospheres in 8 colours on a jittered grid, each spinning and
+bobbing, a camera circling the field; everything a pure function of the object and the time, the
+same in every engine, its JSON with known answers for the JavaScript sides) is drawn whole, at
+1920×1080 with 4× MSAA, on the bench computer's GPU:
+
+```text
+bench/frame/scene/    the scene (Rust; `frame-scene <count>` prints it as JSON)
+bench/frame/web/      integra (WebAssembly, WebGPU) against three.js's WebGPURenderer in Chrome:
+                      `three-instanced` (an InstancedMesh per shape) and `three-mesh` (a Mesh per
+                      object, how most three.js apps are written); run.mjs
+bench/frame/native/   integra against Bevy (an entity per object, its default multi-threaded,
+                      pipelined app), each a program of its own in a window, both on Vulkan; run.mjs
+```
+
+Each runs `static` (nothing moves), `orbit` (the camera alone), `dynamic` (every object every
+frame) and `churn` (dynamic, and 1/64 of the objects removed and made again every frame), lit by a
+sun alone (`lit`) or with each engine's own sun shadows (`shadows`: not the same work, said with
+the results), at 1k to 64k objects, uncapped and at vsync. Per frame: the interval between
+presented frames, the frame's CPU work and its GPU time from each engine's own timestamp queries;
+per run mean, p50, p95, p99, max and the frames over 16.7 and 33.3 ms. A fresh page or process per
+run, 3 s of warm-up, 15 s measured, engines interleaved over 3 repetitions, each run under `quiet`
+and only while nothing else times on the bench computer (the two runners take turns there). In
+every engine integra keeps what it cannot switch off (an HDR target, its sky, its composite pass),
+so it draws at least what the competitor draws. Both runners keep their state in the bench
+computer's home folder, `FRAME_ARENA_HOME` (Windows). Neither runner is a guard yet: they are run by
+hand, and each run's `report.json` and `report.md` name the machine, the versions and every caveat.
+
+What they measured on radarsu-omen (RTX 3080 Laptop, i9-11900H, Chrome 159; 2026-12-16, nobody
+signed in there, so uncapped is the comparable pacing), at 16384 objects, frame interval mean /
+p95 in ms:
+
+| motion (lit) | integra (web) | three-instanced | three-mesh | integra (native) | Bevy 0.20 |
+|---|---|---|---|---|---|
+| orbit | 1.03 / 1.33 | 0.81 / 1.32 | 46 / 61 | 0.94 / 1.15 | 2.56 / 3.21 |
+| dynamic | 1.63 / 2.19 | 2.62 / 3.60 | 104 / 134 | 1.86 / 2.28 | 5.37 / 6.43 |
+| churn | 1.69 / 2.31 | 2.79 / 4.01 | 120 / 153 | 2.01 / 2.53 | 6.79 / 8.34 |
+
+Natively integra is 2.4–6× Bevy's frame on every motion, count and config, p95 included (Bevy's
+render world alone costs about 2.2 ms a frame at any count; it spends 3–5 cores, integra one). In
+the browser it is 45–93× three.js written a Mesh an object, but against instanced three.js 0.77×
+(1024 objects) to 2.0× (65536) with objects moving and 0.79× in `orbit`, where both are GPU-bound
+and integra's sky and composite passes cost more than three's whole frame saves; most of its lead
+there is the page's own work (the poses in Rust against JavaScript), the renderers' main-thread
+work being about equal. Each engine's p95 follows its mean (1.2–1.6× it); garbage collection
+was at most 1.2% of three's main thread. `static` is not a drawing figure: integra composites the
+image it kept when nothing changed. integra loses its first frame everywhere: 1.2 s against Bevy's
+0.5 s natively, 16–19 s against three's 3 s in the browser, building every pipeline it has (55,
+853 KB of WGSL) before it draws one.
 
 **Characters in a town.** `physics.character` (the game's case: it runs with the game) walks 64
 walkers for 300 ticks through the wood city's town as the game plans and builds it, each on a
@@ -228,7 +279,7 @@ stall), the renderer's CPU from 2.74 to 1.77 ms, draws from 689 to 430 and uploa
 to 0.10 MB a frame; `town_draws_as_it_was_handed_over` holds the picture pixel-identical.
 `effect_layers_cost_per_frame` (a busy elements field on twin-islands): the elements layer
 1.31 ms → 0.33 ms a frame. `crowd_*`: 30 monsters 44.6 → 17.4 µs, 12 minions 15.6 → 5.8 µs a
-frame with the cadence. `games/shinobi-society/presentation/benches/hud_labels.rs`: the HUD's
+frame with the cadence. `shinobi-society/presentation/benches/hud_labels.rs`: the HUD's
 labels 148 → 10 µs a frame.
 
 **What each mechanism costs, and what every level weighs.** `cargo bench -p shinobi-society
@@ -313,12 +364,12 @@ the numbers and when they were measured are in the script; it reports the brotli
 them), so it never grows without someone
 deciding it should. `scripts/check.py` runs it when dependencies or features change (`--size`
 otherwise: it is a release build). What a browser downloads of the game's data is weighed per
-part and directory by the rules' tests (`games/shinobi-society/rules/tests/game/data_pack.rs`): a
+part and directory by the rules' tests (`shinobi-society/rules/tests/game/data_pack.rs`): a
 directory over its budget earns its weight or leaves the part. A mechanism compiled out takes
 its rules off the module (`src/mechanisms.rs`).
 
 **What each rule costs in a fight.** The big-fight bench (`cargo bench -p shinobi-society --bench
-netcode`, `games/shinobi-society/docs/tooling/fight-netcode.md`) meters its server's step as a
+netcode`, `shinobi-society/docs/tooling/fight-netcode.md`) meters its server's step as a
 live server meters its own ([*What each rule costs*](network-telemetry.md#what-each-rule-costs)) and prints the table of every fight size:
 each system, the input's ops and deciding the input, µs per tick and share of the step. The
 standard fight at 10 clients (the nearest a battle's own size) is held to budgets by name

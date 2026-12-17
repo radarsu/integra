@@ -487,7 +487,7 @@ EOF
 cargo run --manifest-path "$arena/Cargo.toml" --bin capsule_interval
 cargo build --manifest-path "$arena/Cargo.toml" --target wasm32-unknown-unknown --lib
 node bench/js/capsule_interval.mjs "$arena/target/wasm32-unknown-unknown/debug/capsule_interval_arena.wasm"
-cargo run --manifest-path "$arena/Cargo.toml" --bin capsule_interval -- --bake games/shinobi-society/data walled-pass
+cargo run --manifest-path "$arena/Cargo.toml" --bin capsule_interval -- --bake shinobi-society/data walled-pass
 ```
 
 ### Capsule intervals re-audit (rug-pzd4, 2026-11-24)

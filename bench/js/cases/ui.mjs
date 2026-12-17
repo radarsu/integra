@@ -1,6 +1,6 @@
 // three.js's and PlayCanvas's sides of the `ui.*` cases: none, on purpose.
 //
-// - ui.frame (the game's HUD, joined from games/shinobi-society/tools/bench): three.js has no UI
+// - ui.frame (the game's HUD, joined from shinobi-society/tools/bench): three.js has no UI
 //   layout. PlayCanvas's ElementComponent + LayoutGroupComponent is not flexbox (no absolute insets
 //   in percent, no flex-grow against fixed siblings, no gap with cross-axis alignment as the HUD
 //   document uses), and its text elements need an MSDF or canvas font asset: the HUD's TrueType

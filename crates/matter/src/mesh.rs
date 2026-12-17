@@ -27,10 +27,10 @@
 //! meets the air.
 //!
 //! **Look.** Colour and material weights (`[rock, soil, grass]`, as the ground shader reads them)
-//! come from the material (its `color` and `look`); surfaces that face up and are within ~0.3 m of the land's original
-//! surface blend into the land's own colour, weights (paving included, packed as
-//! `integra_terrain::mesh::ground_params` packs them), occlusion and normal there, so an edit's
-//! rim shows no seam and untouched ground in a slow column looks as it did. Occlusion is the
+//! come from the material (its `color`, and its `look` and `wear`: [`crate::Look::weights`]);
+//! surfaces that face up and are within ~0.3 m of the land's original surface blend into the
+//! land's own colour, weights (paving included, packed as `integra_terrain::mesh::ground_params`
+//! packs them), occlusion and normal there, so an edit's rim shows no seam and untouched ground in a slow column looks as it did. Occlusion is the
 //! share of a few short rays up and around the normal that leave the matter (crater floors and
 //! tunnels darken).
 
@@ -287,7 +287,7 @@ pub fn column(matter: &Matter, bx: i32, bz: i32, look: Option<&GroundLook>) -> M
         s,
         heights,
         look,
-        materials: base.config.materials.iter().map(|m| (m.color, m.look.weights())).collect(),
+        materials: base.config.materials.iter().map(|m| (m.color, m.look.weights(m.wear))).collect(),
         rays: Rays::new(s),
         cells: Cells::around(gx, gz, jlo, jhi),
         // A vertex about every quad, two triangles each.
