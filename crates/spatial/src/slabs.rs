@@ -232,12 +232,12 @@ fn prepare(from: Vec3, dir: Vec3, [low, high, start, end]: [f32; 4]) -> Ray {
 fn prepare(from: Vec3, dir: Vec3, [low, high, start, end]: [f32; 4]) -> Ray {
     let (o, d) = (from.into_array(), dir.into_array());
     let inv = d.map(|d| 1.0 / d);
-    let irregular = (0..3).any(|a| d[a] != 0.0 && !inv[a].is_normal()) || !from.is_finite();
-    let inv = if irregular { [f32::NAN; 3] } else { inv };
+    let irregular = (0..3).any(|a| d[a] != 0.0 && !inv[a].is_normal()) || !o.into_iter().all(f32::is_finite);
+    let inv = if irregular { [f32::NAN; 4] } else { [inv[0], inv[1], inv[2], f32::INFINITY] };
     let parallel = (0..3).fold(0, |p, a| p | (((d[a] == 0.0) as u8) << a));
     Ray {
         origin: Quad([o[0], o[1], o[2], 0.0]),
-        inv: Quad([inv[0], inv[1], inv[2], f32::INFINITY]),
+        inv: Quad(inv),
         upper: Upper { end: high, interval: [start, end], parallel, rest: [0; 3] },
         lower: Lower { start: low, dir },
     }
