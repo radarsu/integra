@@ -146,7 +146,7 @@ struct Scene {
     // 6.. a flash of lightning in it each (x, z, radius, intensity). All 0: none.
     storm: array<vec4<f32>, 10>,
     // The Flat path's grade (`encode_hdr`): x exposure, y contrast, z saturation; and the white
-    // balance (rgb).
+    // balance (rgb), w: 1 for linear tone mapping.
     display: vec4<f32>,
     balance: vec4<f32>,
     // The way kept clear to the picture's subject (`Clearing`): xyz its far end, w its radius in
@@ -193,6 +193,9 @@ fn encode_hdr(light: vec3<f32>) -> vec4<f32> {
         let g = scene.display;
         let exposed = c * g.x;
         let dim = night_dim(exposed, scene.dim);
+        if (scene.balance.w > 0.5) {
+            return vec4<f32>(linear_grade(exposed * scene.balance.rgb * dim.rgb, dim.w, g.z), 1.0);
+        }
         let sigmoid = night_grey(agx_base(exposed * scene.balance.rgb * dim.rgb, g.y), dim.w);
         return vec4<f32>(clamp(agx_look(sigmoid, g.z), vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }

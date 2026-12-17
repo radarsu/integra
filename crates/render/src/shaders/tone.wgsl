@@ -90,3 +90,9 @@ fn night_grey(sigmoid: vec3<f32>, amount: f32) -> vec3<f32> {
     let l = dot(sigmoid, vec3<f32>(0.2126, 0.7152, 0.0722));
     return vec3<f32>(l) + (sigmoid - vec3<f32>(l)) * (1.0 - amount);
 }
+
+// Without the AgX look, apply saturation in linear light and clip to the display range.
+fn linear_grade(color: vec3<f32>, grey: f32, saturation: f32) -> vec3<f32> {
+    let luma = vec3<f32>(dot(color, vec3<f32>(0.2126, 0.7152, 0.0722)));
+    return clamp(luma + (color - luma) * ((1.0 - grey) * saturation), vec3<f32>(0.0), vec3<f32>(1.0));
+}
