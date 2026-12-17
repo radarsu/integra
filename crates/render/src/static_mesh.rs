@@ -40,6 +40,7 @@
 //! |---|---|---|
 //! | mesh ([`MeshVertex`]) | 56 B, all f32 | 36 B: position f32x3, normal snorm16x2, colour unorm8x4, (occlusion, sway) float16x2, params f32x3 |
 //! | textured mesh | 56 B | 24 B: local position unorm16x4, normal snorm16x2, colour unorm8x4, (occlusion, sway) float16x2, UV unorm16x2; 48 B decode uniform per mesh |
+//! | layered mesh | 56 B: the overlay's UV in (occlusion, sway), occlusion in `params[2]` | 24 B: a textured mesh's, occlusion in the position's fourth component, the overlay's UV float16x2 in (occlusion, sway) |
 //! | merged ground, stone | 56 B, all f32 | 32 B: position f32x3, normal snorm16x2, (colour, occlusion) float16x4, (params, gloss) float16x4 |
 //! | merged plain, 4 streams | 12 + 12 + 12 + 8 B | 12 + 4 + 8 + 4 B: position f32x3; normal snorm16x2; colour float16x4 (the fourth unused); (occlusion, gloss) float16x2 |
 //! | built ([`BuiltVertex`]) | 84 B | 60 B: position f32x3, normal snorm16x2, colour unorm8x4, (u, rise) f32x2, edges float16x4, (unit, emissive, ground) f32x3, codes u32x3 |
@@ -167,6 +168,13 @@ pub enum Shading {
     /// as wetness would. Lit, shadowed, weathered and baked into impostors as every other surface;
     /// never merged (its maps are bound per mesh).
     Textured,
+    /// A rigid [`Shading::Textured`] scan with a second set of maps laid over its own at texture
+    /// coordinates of their own, by the overlay's base-colour alpha (colour, normal and ORM; the
+    /// surface stays opaque): made by
+    /// [`Renderer::upload_layered_mesh`](crate::Renderer::upload_layered_mesh), never uploaded
+    /// otherwise. Drawn with pipelines of its own, built once the first such mesh is uploaded
+    /// (`scenery.rs`), so the single-layer scans pay nothing for it.
+    Layered,
     /// Water, drawn after everything opaque: blended over it (waves drifting with the wind,
     /// reflections of the sky and clouds, sun glints, foam at the shore), or with
     /// [`Reflections`](crate::Reflections) on over its copy (`water.rs`). `params[0]` is the depth
@@ -211,14 +219,15 @@ impl Shading {
         match self {
             Shading::Built => 0,
             Shading::Textured => 1,
-            Shading::Plain => 2,
-            Shading::Bark => 3,
-            Shading::Stone => 4,
-            Shading::Foliage => 5,
-            Shading::Impostor => 6,
-            Shading::Ground => 7,
-            Shading::Water => 8,
-            Shading::Fall => 9,
+            Shading::Layered => 2,
+            Shading::Plain => 3,
+            Shading::Bark => 4,
+            Shading::Stone => 5,
+            Shading::Foliage => 6,
+            Shading::Impostor => 7,
+            Shading::Ground => 8,
+            Shading::Water => 9,
+            Shading::Fall => 10,
         }
     }
 
@@ -419,6 +428,7 @@ pub(crate) struct PassPipelines<'a> {
     pub(crate) stone: Option<&'a wgpu::RenderPipeline>,
     pub(crate) foliage: Option<&'a wgpu::RenderPipeline>,
     pub(crate) textured: Option<&'a wgpu::RenderPipeline>,
+    pub(crate) layered: Option<&'a wgpu::RenderPipeline>,
     pub(crate) water: Option<&'a wgpu::RenderPipeline>,
     pub(crate) fall: Option<&'a wgpu::RenderPipeline>,
     pub(crate) built: Option<&'a wgpu::RenderPipeline>,
@@ -438,6 +448,7 @@ impl PassPipelines<'_> {
         stone: None,
         foliage: None,
         textured: None,
+        layered: None,
         water: None,
         fall: None,
         built: None,
@@ -460,6 +471,7 @@ impl PassPipelines<'_> {
             Shading::Stone => self.stone,
             Shading::Foliage => self.foliage,
             Shading::Textured => self.textured,
+            Shading::Layered => self.layered,
             Shading::Water => self.water,
             Shading::Fall => self.fall,
             Shading::Built => self.built,
@@ -514,24 +526,24 @@ pub(crate) struct StaticMeshes {
     first_bundle: Option<MeshBundle>,
     /// GPU-driven culling, at `High` (cull.rs).
     culling: Option<Culling>,
-    /// Per impostor or textured mesh, what its pipelines bind as group 1: an impostor's atlas,
-    /// a textured mesh's surface maps (with their views, for [`StaticMeshes::walk`]).
+    /// Per impostor, textured or layered mesh, what its pipelines bind as group 1: an impostor's
+    /// atlas, a scan's surface maps (with their views, for [`StaticMeshes::walk`]).
     groups: std::collections::HashMap<usize, MeshGroup>,
     /// Surface maps textured meshes are made with ([`SurfaceMapsId`]).
     maps: Vec<Option<SurfaceMaps>>,
 }
 
 /// Surface maps on the GPU ([`Renderer::upload_surface_maps`](crate::Renderer::upload_surface_maps)),
-/// which textured static meshes ([`Shading::Textured`]) sample. Its id stays valid until
+/// which textured and layered static meshes ([`Shading::Textured`], [`Shading::Layered`])
+/// sample. Its id stays valid until
 /// [`Renderer::remove_surface_maps`](crate::Renderer::remove_surface_maps); meshes made with it
 /// keep its maps until they are removed themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SurfaceMapsId(usize);
 
-/// Surface maps retained until meshes using them are removed. The group is per mesh: it also
-/// binds that mesh's position/UV decode uniform.
+/// Surface maps retained until meshes using them are removed. The group is per mesh (in the
+/// textured or the layered layout): it also binds that mesh's position/UV decode uniform.
 pub(crate) struct SurfaceMaps {
-    pub(crate) layout: wgpu::BindGroupLayout,
     pub(crate) sampler: wgpu::Sampler,
     pub(crate) views: Vec<wgpu::TextureView>,
 }

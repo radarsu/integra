@@ -20,9 +20,14 @@ fn mesh_in(v: MeshIn) -> MeshVertex {
 alias TexturedIn = MeshIn;
 fn textured_in(v: TexturedIn) -> MeshVertex {
     var out = mesh_in(v);
-    if (textured_decode.position_min.w > 0.5) {
-        out.occlusion_sway = vec2<f32>(v.params.z, 0.0);
-    }
+    out.params.z = 0.0;
+    return out;
+}
+// A layered scan's vertex (`vs_layered`): rigid, its occlusion in `params.z`, its overlay's
+// coordinates where a textured vertex's occlusion and sway are.
+fn layered_in(v: TexturedIn) -> MeshVertex {
+    var out = mesh_in(v);
+    out.occlusion_sway = vec2<f32>(v.params.z, 0.0);
     out.params.z = 0.0;
     return out;
 }

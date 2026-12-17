@@ -395,3 +395,76 @@ fn two_phase_occlusion_gpu_cost() {
     }
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }
+
+/// What the overlay costs a draw: 64 instances of the scan-like mesh, single-layer textured
+/// against layered (its overlay tiled and turned against its maps), alternated frame by frame;
+/// with the pipelines the renderer holds before and after its first layered mesh, and how long
+/// building the layered ones took.
+#[test]
+#[ignore = "measures a real GPU; run by hand"]
+fn layered_draw_gpu_cost() {
+    let settings = Settings {
+        msaa: false,
+        shadow_resolution: 1024,
+        shadow_cache: false,
+        shadow_stagger: false,
+        image_samples: 1,
+        clouds: CloudDetail::Off,
+        gpu_timing: true,
+        ..Settings::default()
+    };
+    let mut renderer = pollster::block_on(Renderer::headless(1920, 1080, settings)).expect("adapter");
+    renderer.capture_errors();
+    assert!(renderer.gpu_timed(), "GPU timestamps required");
+    println!("adapter: {} ({:?})", renderer.adapter_name(), renderer.tier());
+    let (vertices, indices) = geometry();
+    let maps = renderer.upload_surface_maps(&crate::scenery::tests::maps(1024, [130, 120, 105])).unwrap();
+    let overlay = renderer.upload_surface_maps(&crate::scenery::tests::maps(1024, [60, 110, 50])).unwrap();
+    let textured = renderer.upload_textured_mesh(&vertices, &indices, maps).unwrap();
+    let before = renderer.pipelines.cache.len();
+    let uv2: Vec<[f32; 2]> = vertices.iter().map(|v| [v.params[1] * 6.0, v.params[0] * 4.0]).collect();
+    let start = std::time::Instant::now();
+    let layered = renderer.upload_layered_mesh(&vertices, &indices, maps, overlay, &uv2).unwrap();
+    println!(
+        "pipelines: {before} without a layered mesh, {} with one (built in {:.1} ms)",
+        renderer.pipelines.cache.len(),
+        start.elapsed().as_secs_f64() * 1e3
+    );
+    let instances: Vec<_> = (0..64)
+        .map(|i| {
+            let mut transform = crate::IDENTITY;
+            transform[3] = [(i % 8) as f32 * 2.4 - 8.4, 1.0, -(i / 8) as f32 * 2.4, 1.0];
+            MeshInstance { transform, color: [1.0, 1.0, 1.0, 0.0] }
+        })
+        .collect();
+    let sets = [renderer.upload_mesh_instances(textured, &instances), renderer.upload_mesh_instances(layered, &instances)];
+    let camera =
+        Camera { eye: [0.0, 5.0, 16.0], target: [0.0, 1.0, -8.0], fov_y: 1.0, near: 0.1, far: 100.0, up: Camera::UP };
+    let mut samples: [BTreeMap<&str, Vec<f32>>; 2] = Default::default();
+    // Alternate order to reduce GPU clock/temperature drift between the two.
+    for iteration in 0..48 {
+        for kind in [iteration % 2, 1 - iteration % 2] {
+            let batches = [MeshBatch::Retained(sets[kind])];
+            renderer.draw(&frame(camera, &batches, &[])).expect("draws");
+            renderer.finish().expect("finishes");
+            if iteration >= 8 {
+                let timing = renderer.gpu_timings().unwrap().clone();
+                samples[kind].entry("total").or_default().push(timing.total_ms);
+                for pass in timing.passes {
+                    samples[kind].entry(pass.pass).or_default().push(pass.ms);
+                }
+            }
+        }
+    }
+    for (kind, values) in samples.iter_mut().enumerate() {
+        println!(
+            "{}, 64 × {} triangles, 1920×1080:",
+            ["single-layer textured", "layered"][kind],
+            indices.len() / 3
+        );
+        for (pass, times) in values {
+            println!("  {pass}: {:.4} ms", median(times));
+        }
+    }
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}

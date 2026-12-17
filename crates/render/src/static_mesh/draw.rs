@@ -52,9 +52,9 @@ impl StaticMeshes {
     }
 
     /// What a draw of `mesh` binds as group 1 with `pipelines`: an impostor's atlas always, a
-    /// textured mesh's maps and position/UV decode in every pass.
+    /// textured or layered mesh's maps and position/UV decode in every pass.
     fn group(&self, mesh: usize, shading: Shading) -> Option<&wgpu::BindGroup> {
-        let bound = shading == Shading::Impostor || shading == Shading::Textured;
+        let bound = matches!(shading, Shading::Impostor | Shading::Textured | Shading::Layered);
         self.groups.get(&mesh).filter(|_| bound).map(|g| &g.group)
     }
 

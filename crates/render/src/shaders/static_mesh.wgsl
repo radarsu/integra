@@ -10,6 +10,8 @@
 //            pixel wide and out of the prepass
 //   textured a scan's own maps (base colour, normal, ORM: group 1), its normal map's frame from
 //            screen-space derivatives
+//   layered  a rigid scan with an overlay: a second set of maps at coordinates of its own, laid
+//            over the first by its alpha (pipelines of their own, built once one is uploaded)
 //   water    blended over the scene: waves, sky reflections, sun glints, depth and shore
 //   fall     a waterfall, blended after the water: glassy at its lip, white strands scrolling
 //            down it as fast as it falls, holed, frayed and misting out at its foot; its veil of
@@ -60,7 +62,6 @@ struct MeshOut {
     @location(8) gives_way: f32,
     // How hot it glows (the transform's w row: `MeshInstance::glowing`, an effect's debris), else 0.
     @location(9) glow: f32,
-    @location(10) layer_uv: vec2<f32>,
 };
 
 // Pretransformed rigid geometry needs no instance attributes or per-vertex matrix/wind work.
@@ -119,12 +120,44 @@ fn vs_mesh(raw: MeshIn) -> MeshOut {
 }
 
 @vertex fn vs_textured(raw: TexturedIn) -> MeshOut {
-    var out = mesh_out(textured_in(raw));
-    out.layer_uv = raw.occlusion_sway;
-    return out;
+    return mesh_out(textured_in(raw));
 }
 @vertex fn vs_textured_shadow(raw: TexturedIn) -> @builtin(position) vec4<f32> {
     return view.view_proj * vec4<f32>(mesh_world(textured_in(raw)), 1.0);
+}
+
+// A layered scan's vertex (scenery.rs `upload_layered_mesh`): a textured mesh's, rigid, whose
+// (occlusion, sway) slot holds its overlay's coordinates, decoded by `layered_in` (its occlusion
+// kept elsewhere, its sway 0), so no pass moves it in the wind. Only the scene's pass carries
+// those coordinates on (`LayeredOut`, read by `fs_layered`); the prepass reads a `MeshOut` and
+// the shadow maps a position, as a textured mesh's.
+struct LayeredOut {
+    // `MeshOut`'s, then the overlay's coordinates (an entry point's output cannot nest structs).
+    @builtin(position) @invariant clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
+    @location(3) material: vec2<f32>,
+    @location(4) params: vec3<f32>,
+    @location(5) anchor: vec3<f32>,
+    @location(6) dissolve: f32,
+    @location(7) thin: f32,
+    @location(8) gives_way: f32,
+    @location(9) glow: f32,
+    @location(10) layer_uv: vec2<f32>,
+};
+@vertex fn vs_layered(raw: TexturedIn) -> LayeredOut {
+    let o = mesh_out(layered_in(raw));
+    return LayeredOut(
+        o.clip, o.world, o.normal, o.color, o.material, o.params, o.anchor, o.dissolve, o.thin, o.gives_way, o.glow,
+        raw.occlusion_sway,
+    );
+}
+@vertex fn vs_layered_depth(raw: TexturedIn) -> MeshOut {
+    return mesh_out(layered_in(raw));
+}
+@vertex fn vs_layered_shadow(raw: TexturedIn) -> @builtin(position) vec4<f32> {
+    return view.view_proj * vec4<f32>(mesh_world(layered_in(raw)), 1.0);
 }
 
 // The way across a blade card from this vertex to the one opposite it, mesh space (static_mesh.rs
@@ -960,19 +993,6 @@ fn stone_surface(in: MeshOut) -> Surface {
 @group(1) @binding(4) var scan_normal: texture_2d<f32>;
 @group(1) @binding(5) var scan_orm: texture_2d<f32>;
 @group(1) @binding(6) var scan_sampler: sampler;
-@group(1) @binding(8) var layer_base: texture_2d<f32>;
-@group(1) @binding(9) var layer_normal: texture_2d<f32>;
-@group(1) @binding(10) var layer_orm: texture_2d<f32>;
-
-// A scan's positions and UVs are normalized by the vertex fetch hardware; the uniform
-// restores their mesh-local ranges with multiply/add operations.
-struct TexturedDecode {
-    // w is 1 for a rigid two-layer mesh in either vertex format.
-    position_min: vec4<f32>,
-    position_extent: vec4<f32>,
-    uv: vec4<f32>,
-};
-@group(1) @binding(7) var<uniform> textured_decode: TexturedDecode;
 
 // A tangent-space normal `t` (OpenGL's convention: +y up the image, which is -v in glTF's
 // coordinates) at `p` with coordinates `uv` on a surface whose normal is `n`, in world space: the
@@ -1009,19 +1029,16 @@ fn fs_textured(in: MeshOut) -> @location(0) vec4<f32> {
     let geometric = normalize(in.normal);
     let uv = in.params.xy;
     // Sampled before any discard: derivatives need every fragment of the quad.
-    var base = textureSample(scan_base, scan_sampler, uv).rgb * in.color;
+    let base = textureSample(scan_base, scan_sampler, uv).rgb * in.color;
     let t = textureSample(scan_normal, scan_sampler, uv).xyz * 2.0 - 1.0;
-    var orm = textureSample(scan_orm, scan_sampler, uv).rgb;
-    var n = scan_normal_world(geometric, in.world, uv, t);
-    if (textured_decode.position_min.w > 0.5) {
-        let over = textureSample(layer_base, scan_sampler, in.layer_uv);
-        let detail = textureSample(layer_normal, scan_sampler, in.layer_uv).xyz * 2.0 - 1.0;
-        // The UV islands can be rotated independently. Blend after both tangent frames are resolved.
-        let normal = scan_normal_world(geometric, in.world, in.layer_uv, detail);
-        base = mix(base, over.rgb * in.color, over.a);
-        orm = mix(orm, textureSample(layer_orm, scan_sampler, in.layer_uv).rgb, over.a);
-        n = normalize(mix(n, normal, over.a));
-    }
+    let orm = textureSample(scan_orm, scan_sampler, uv).rgb;
+    let n = scan_normal_world(geometric, in.world, uv, t);
+    return scan_shaded(in, geometric, base, n, orm);
+}
+
+// A scan's surface lit: its tinted base colour, world normal and ORM at the fragment `in`, its
+// geometric normal `geometric`. What `fs_textured` and `fs_layered` share.
+fn scan_shaded(in: MeshOut, geometric: vec3<f32>, base: vec3<f32>, n: vec3<f32>, orm: vec3<f32>) -> vec4<f32> {
     // Gloss smooths the scan's own roughness (wet stone and bark), as it does every surface's.
     let roughness = specular_aa(geometric, clamp(orm.g * gloss_roughness(in.material.x), 0.04, 1.0));
     var surface = base_surface(base, n, geometric, roughness, in.material.y * orm.r);
@@ -1031,6 +1048,36 @@ fn fs_textured(in: MeshOut) -> @location(0) vec4<f32> {
         discard;
     }
     return finish_weathered(surface, in.world, in.clip.xy, 0.7, 1.0);
+}
+
+// ---- layered --------------------------------------------------------------------------------
+// A scan with an overlay (scenery.rs `upload_layered_mesh`): a second set of maps in the bindings
+// after the decode uniform (the layered group, pipelines/layouts.rs), sampled at the overlay's
+// own coordinates with the scan's sampler. Only layered pipelines bind them.
+
+@group(1) @binding(8) var layer_base: texture_2d<f32>;
+@group(1) @binding(9) var layer_normal: texture_2d<f32>;
+@group(1) @binding(10) var layer_orm: texture_2d<f32>;
+
+// The overlay's base-colour alpha lays its colour, normal and ORM over the scan's; the surface
+// stays opaque.
+@fragment
+fn fs_layered(in: MeshOut, @location(10) layer_uv: vec2<f32>) -> @location(0) vec4<f32> {
+    let geometric = normalize(in.normal);
+    let uv = in.params.xy;
+    // Sampled before any discard: derivatives need every fragment of the quad.
+    let base = textureSample(scan_base, scan_sampler, uv).rgb;
+    let t = textureSample(scan_normal, scan_sampler, uv).xyz * 2.0 - 1.0;
+    let orm = textureSample(scan_orm, scan_sampler, uv).rgb;
+    let over = textureSample(layer_base, scan_sampler, layer_uv);
+    let over_t = textureSample(layer_normal, scan_sampler, layer_uv).xyz * 2.0 - 1.0;
+    let over_orm = textureSample(layer_orm, scan_sampler, layer_uv).rgb;
+    // The two sets of coordinates may run (and turn) independently: each normal is resolved in
+    // its own frame before they are blended.
+    let n = scan_normal_world(geometric, in.world, uv, t);
+    let over_n = scan_normal_world(geometric, in.world, layer_uv, over_t);
+    let a = over.a;
+    return scan_shaded(in, geometric, mix(base, over.rgb, a) * in.color, normalize(mix(n, over_n, a)), mix(orm, over_orm, a));
 }
 
 // ---- foliage --------------------------------------------------------------------------------

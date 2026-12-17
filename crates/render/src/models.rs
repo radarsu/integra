@@ -552,7 +552,8 @@ impl Renderer {
     /// ([`MeshInstance`], the same transforms), as one card each that looks its baked frames up.
     /// Hand a prop over to it with [`MeshInstance::dissolved`]. None when no part is one a bake
     /// draws, or before the world's passes are in ([`Renderer::world_ready`]: a bake draws with
-    /// them); its atlas ([`IMPOSTOR_BYTES`]) goes with [`Renderer::remove_mesh`].
+    /// them; a layered part's, [`Renderer::upload_layered_mesh`]); its atlas ([`IMPOSTOR_BYTES`])
+    /// goes with [`Renderer::remove_mesh`].
     pub fn bake_impostor(&mut self, parts: &[MeshId]) -> Option<MeshId> {
         self.bake(parts, None)
     }
@@ -562,7 +563,9 @@ impl Renderer {
     pub(crate) fn bake(&mut self, parts: &[MeshId], at: Option<MeshId>) -> Option<MeshId> {
         let parts: Vec<MeshId> = parts.iter().copied().filter(|&p| self.meshes.drawn_in_bakes(p)).collect();
         let (drawn, sphere) = self.meshes.parts(&parts);
-        if drawn.is_empty() || !self.world_ready() {
+        // A layered part waits for its pipelines too (`Renderer::upload_layered_mesh`).
+        let unbuilt = drawn.iter().any(|part| !self.pipelines.impostor_bake.contains_key(&part.3));
+        if drawn.is_empty() || !self.world_ready() || unbuilt {
             return None;
         }
         let scene_format =

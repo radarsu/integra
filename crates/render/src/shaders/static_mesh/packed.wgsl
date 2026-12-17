@@ -23,6 +23,14 @@ fn mesh_in(v: MeshIn) -> MeshVertex {
     );
 }
 
+// A scan's positions and UVs are normalized by the vertex fetch hardware; the uniform
+// restores their mesh-local ranges with multiply/add operations.
+struct TexturedDecode {
+    position_min: vec4<f32>,
+    position_extent: vec4<f32>,
+    uv: vec4<f32>,
+};
+@group(1) @binding(7) var<uniform> textured_decode: TexturedDecode;
 struct TexturedIn {
     @location(0) position: vec4<f32>,
     @location(1) normal: vec2<f32>,
@@ -36,10 +44,19 @@ struct TexturedIn {
     @location(9) tint: vec4<f32>,
 };
 fn textured_in(v: TexturedIn) -> MeshVertex {
-    let material = select(v.occlusion_sway, vec2<f32>(v.position.w, 0.0), textured_decode.position_min.w > 0.5);
     return MeshVertex(
         v.position.xyz * textured_decode.position_extent.xyz + textured_decode.position_min.xyz,
-        octahedral_decode(v.normal), srgb_decode(v.color.rgb), material,
+        octahedral_decode(v.normal), srgb_decode(v.color.rgb), v.occlusion_sway,
+        vec3<f32>(v.uv * textured_decode.uv.zw + textured_decode.uv.xy, 0.0),
+        v.m0, v.m1, v.m2, v.m3, v.tint,
+    );
+}
+// A layered scan's vertex (`vs_layered`): rigid, its occlusion in the position's fourth component
+// (unorm16), its overlay's coordinates where a textured vertex's occlusion and sway are.
+fn layered_in(v: TexturedIn) -> MeshVertex {
+    return MeshVertex(
+        v.position.xyz * textured_decode.position_extent.xyz + textured_decode.position_min.xyz,
+        octahedral_decode(v.normal), srgb_decode(v.color.rgb), vec2<f32>(v.position.w, 0.0),
         vec3<f32>(v.uv * textured_decode.uv.zw + textured_decode.uv.xy, 0.0),
         v.m0, v.m1, v.m2, v.m3, v.tint,
     );

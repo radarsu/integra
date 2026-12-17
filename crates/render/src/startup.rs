@@ -94,6 +94,17 @@ pub(crate) async fn step<T>(work: impl FnOnce() -> T) -> T {
     work()
 }
 
+/// `future` (a build of pipelines) run to its end now: natively its steps never wait ([`step`]
+/// runs its work at once, and nothing is compiled ahead), so it ends on its first poll.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn now<T>(future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    match future.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+        std::task::Poll::Ready(made) => made,
+        std::task::Poll::Pending => unreachable!("a native build of pipelines never waits"),
+    }
+}
+
 /// One pipeline compiled ahead ([`compiled_ahead`]): what it is, when it was asked for and how
 /// long the browser took to answer (ms on the page's clock, from the ask to the answer; NaN while
 /// unanswered).

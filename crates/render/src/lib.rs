@@ -585,6 +585,13 @@ pub struct Renderer {
     world: bool,
     /// What a [`PipelineBuild`] handed out is building for, until it is installed.
     building: Option<Want>,
+    /// Whether a layered mesh was uploaded ([`Renderer::upload_layered_mesh`]): from then on the
+    /// world's passes hold the layered pipelines (`Want::layered`, `scenery.rs`).
+    layered: bool,
+    /// In a browser, the build of the layered pipelines the renderer runs itself
+    /// (`Renderer::build_layered`), once it is done: installed with the next frame.
+    #[cfg(target_arch = "wasm32")]
+    layered_build: std::rc::Rc<std::cell::RefCell<Option<PipelineSet>>>,
     /// The smaller shelter map (WebGL2 in a browser).
     lean_shelter: bool,
     width: u32,
@@ -928,6 +935,9 @@ impl Renderer {
             world,
             lean_shelter: lean,
             building: None,
+            layered: false,
+            #[cfg(target_arch = "wasm32")]
+            layered_build: Default::default(),
             width,
             height,
             max_dimension,
@@ -1157,7 +1167,8 @@ impl Renderer {
     /// Whether every one of the world's passes is installed: nothing it draws is left out for a
     /// pipeline still compiling.
     pub fn world_whole(&self) -> bool {
-        self.pipelines.want.world && self.pipelines.want.whole
+        // (Not while the layered pipelines build: `Renderer::upload_layered_mesh`.)
+        self.pipelines.want.world && self.pipelines.want.whole && (self.pipelines.want.layered || !self.layered)
     }
 
     /// The quality settings asked for (multisampling included while its pipelines build).
@@ -1176,9 +1187,11 @@ impl Renderer {
         if flat { self.srgb_view.unwrap_or(self.format) } else { self.format }
     }
 
-    /// The pipelines the settings asked for draw with.
+    /// The pipelines the settings asked for draw with, and with the world's passes the layered
+    /// scans' once there is one.
     fn wanted(&self) -> Want {
-        Want { whole: self.whole, ..self.settings().want(self.world, matches!(self.output, Output::Image { .. })) }
+        let settings = self.settings().want(self.world, matches!(self.output, Output::Image { .. }));
+        Want { whole: self.whole, layered: self.world && self.layered, ..settings }
     }
 
     /// A build of `want`'s pipelines from the current ones, unless one is running for it already.
@@ -1241,7 +1254,11 @@ impl Renderer {
         if self.building == Some(set.pipelines.want) {
             self.building = None;
         }
-        if set.pipelines.want != self.wanted() {
+        // A build begun before the first layered mesh was uploaded lacks only the layered
+        // pipelines: it is installed, and they are built after it (`Renderer::build_layered`).
+        let wanted = self.wanted();
+        let lacking = Want { layered: false, ..wanted };
+        if set.pipelines.want != wanted && set.pipelines.want != lacking {
             return;
         }
         let (msaa, flat) = (set.pipelines.want.msaa, set.pipelines.want.flat);
@@ -1265,6 +1282,7 @@ impl Renderer {
         if !self.apply_settings(Settings { msaa, flat, ..self.settings }) && rebind {
             self.rebuild_targets();
         }
+        self.build_layered();
     }
 
     /// Draw with `settings` (`msaa` matching the pipelines), rebuilding what they change: whether

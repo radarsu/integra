@@ -373,6 +373,8 @@ impl Settings {
             depth_first: self.depth_first,
             tags: self.tags,
             vfx_compute: self.vfx_compute,
+            // Not a setting: wanted while the renderer holds layered meshes (`Renderer::wanted`).
+            layered: false,
         }
     }
 }

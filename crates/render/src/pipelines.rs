@@ -11,6 +11,8 @@ pub(crate) use create::create_pipelines;
 pub(crate) use layouts::{
     create_layouts, same_bindings, sampler_entry, texture_entry, uniform_entry, view_b_entries, view_b_layout, view_entry,
 };
+#[cfg(test)]
+pub(crate) use layouts::scan_entries;
 pub(crate) use spec::{DepthTest, PipelineSpec, Target, compute_pipeline, fullscreen_pipeline, pipeline};
 
 /// What the adapter can do, decided once.
@@ -44,6 +46,9 @@ pub(crate) struct Layouts {
     pub(crate) impostor: wgpu::BindGroupLayout,
     /// A textured mesh's surface maps (`scenery.rs`), the textured pipelines' group 1.
     pub(crate) textured: wgpu::BindGroupLayout,
+    /// A layered mesh's: its maps, then its overlay's (`scenery.rs`), the layered pipelines'
+    /// group 1.
+    pub(crate) layered: wgpu::BindGroupLayout,
     /// `High`: the clouds' half-resolution target and its schedule (clouds.rs), the cloud
     /// pipelines' group 1.
     pub(crate) clouds: Option<wgpu::BindGroupLayout>,
@@ -146,6 +151,10 @@ pub(crate) struct Pipelines {
     pub(crate) textured_main: Option<wgpu::RenderPipeline>,
     pub(crate) textured_pre: Option<wgpu::RenderPipeline>,
     pub(crate) textured_shadow: Option<wgpu::RenderPipeline>,
+    /// Scans with an overlay (`Shading::Layered`, `scenery.rs`): only with [`Want::layered`].
+    pub(crate) layered_main: Option<wgpu::RenderPipeline>,
+    pub(crate) layered_pre: Option<wgpu::RenderPipeline>,
+    pub(crate) layered_shadow: Option<wgpu::RenderPipeline>,
     pub(crate) water_main: Option<wgpu::RenderPipeline>,
     /// Waterfalls (`fs_fall`): blended after the water, from both sides.
     pub(crate) fall_main: Option<wgpu::RenderPipeline>,
@@ -389,6 +398,10 @@ pub(crate) struct Want {
     /// The VFX's emitters expanded and particles simulated on the GPU ([`Settings::vfx_compute`],
     /// `High`): their modules and compute pipelines.
     pub(crate) vfx_compute: bool,
+    /// With the world's passes, the layered scans' (`Shading::Layered`): wanted once the renderer
+    /// is given its first layered mesh (`Renderer::upload_layered_mesh`), not by any setting, so
+    /// a world without one builds none of them.
+    pub(crate) layered: bool,
 }
 
 impl Want {
@@ -561,6 +574,7 @@ impl Pipelines {
                 stone: self.mesh_shadow.as_ref(),
                 foliage: self.foliage_shadow.as_ref(),
                 textured: self.textured_shadow.as_ref(),
+                layered: self.layered_shadow.as_ref(),
                 water: None,
                 fall: None,
                 built: self.built_shadow.as_ref(),
@@ -577,6 +591,7 @@ impl Pipelines {
                 stone: self.mesh_pre.as_ref(),
                 foliage: self.foliage_pre.as_ref(),
                 textured: self.textured_pre.as_ref(),
+                layered: self.layered_pre.as_ref(),
                 water: None,
                 fall: None,
                 built: self.built_pre.as_ref(),
@@ -599,6 +614,7 @@ impl Pipelines {
                 stone: self.stone_main.as_ref(),
                 foliage: self.foliage_main.as_ref(),
                 textured: self.textured_main.as_ref(),
+                layered: self.layered_main.as_ref(),
                 water: None,
                 fall: None,
                 built: self.built_main.as_ref(),
@@ -615,6 +631,7 @@ impl Pipelines {
                 stone: None,
                 foliage: None,
                 textured: None,
+                layered: None,
                 water: self.water_main.as_ref(),
                 fall: self.fall_main.as_ref(),
                 built: None,

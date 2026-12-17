@@ -108,6 +108,32 @@ pub(crate) fn same_bindings(a: Variant, b: Variant) -> bool {
     (a.shadows, a.ao, a.shelter) == (b.shadows, b.ao, b.shelter)
 }
 
+/// A scan's group (`scenery.rs`), the textured pipelines' group 1: its maps, their sampler and
+/// its position/UV decode, in the bindings after the impostor's (the static mesh module declares
+/// both groups); with `overlay` the layered pipelines', an overlay's maps after them
+/// (`fs_layered`, sampled with the scan's sampler).
+///
+/// The layered group is a layout of its own, so the single-layer scans bind and count three
+/// textures, not six: at `High` with every feature on, the scene's group shows the fragment stage
+/// ten sampled textures (`view_b_entries`: 2, 4, 5, 6, the air's 10..=13, the probes' 16, the hero
+/// shadows' 22), so a textured pipeline's sees 13 and a layered one's exactly 16, WebGPU's default
+/// `maxSampledTexturesPerShaderStage` (the floor `Tier::of` takes for `High`). Acceptable for the
+/// opt-in layered path alone: a texture more in the scene's group would need one of the
+/// overlay's bound elsewhere (scenery.rs `the_layered_pipelines_fit_the_sampled_texture_limit`
+/// holds the count). `Fallback` (WebGL2's 16 units) binds fewer.
+pub(crate) fn scan_entries(overlay: bool) -> Vec<wgpu::BindGroupLayoutEntry> {
+    let float = wgpu::TextureSampleType::Float { filterable: true };
+    let maps = |bindings: [u32; 3]| bindings.map(|binding| texture_entry(binding, float));
+    maps([3, 4, 5])
+        .into_iter()
+        .chain([
+            sampler_entry(6, wgpu::SamplerBindingType::Filtering),
+            wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX, ..uniform_entry(7, false) },
+        ])
+        .chain(overlay.then(|| maps([8, 9, 10])).into_iter().flatten())
+        .collect()
+}
+
 pub(crate) fn create_layouts(device: &wgpu::Device, tier: Tier) -> Layouts {
     let float = wgpu::TextureSampleType::Float { filterable: true };
     let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
@@ -162,20 +188,8 @@ pub(crate) fn create_layouts(device: &wgpu::Device, tier: Tier) -> Layouts {
             "impostor",
             &[texture_entry(0, float), texture_entry(1, float), sampler_entry(2, wgpu::SamplerBindingType::Filtering)],
         ),
-        // Bindings after the impostor's: the static mesh module declares both groups.
-        textured: layout(
-            "surface maps",
-            &[
-                texture_entry(3, float),
-                texture_entry(4, float),
-                texture_entry(5, float),
-                sampler_entry(6, wgpu::SamplerBindingType::Filtering),
-                uniform_entry(7, false),
-                texture_entry(8, float),
-                texture_entry(9, float),
-                texture_entry(10, float),
-            ],
-        ),
+        textured: layout("surface maps", &scan_entries(false)),
+        layered: layout("layered surface maps", &scan_entries(true)),
         clouds: (tier >= Tier::High).then(|| clouds::layout(device)),
         vfx: crate::vfx::layout(device),
         distortion: (tier >= Tier::High).then(|| std::sync::Arc::new(crate::distortion::layouts(device))),

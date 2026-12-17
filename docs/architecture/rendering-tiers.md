@@ -284,7 +284,15 @@ and everything written for a tier may use what it promises without checking agai
   Pipelines are built per `Want` (multisampling, the world's passes, each feature) through a cache
   keyed by what tells pipelines apart, so a change compiles only the pipelines it changes,
   reuses every shader module, and drops what is no longer used; until a build is installed a
-  feature switched on is simply not drawn. Occlusion culling and the irradiance probes have
+  feature switched on is simply not drawn. One `Want` follows the scene rather than a setting:
+  layered scans (`Shading::Layered`, `Renderer::upload_layered_mesh`: a scan's maps with an
+  overlay at UVs of its own) have a group layout, entry points and pipelines of their own, built
+  with the first layered mesh (the renderer runs that build itself: natively at once, in a browser
+  compiled ahead in the background) and with the world's passes from then on, so the
+  single-layer textured scans bind, interpolate and compile exactly what they did and a world
+  without one builds none. Their fragment stage sees 16 sampled textures at `High` with every
+  feature on (WebGPU's default per-stage limit; a textured one 13): a texture more in the scene's
+  group would need one of the overlay's bound elsewhere. Occlusion culling and the irradiance probes have
   settings of their own, apart from ambient occlusion: culling draws the prepass for itself when
   nothing else does.
 - **The Flat path** (`Settings::flat`, the weakest devices' quality, not a tier) compiles every

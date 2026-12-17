@@ -10,6 +10,9 @@ impl Renderer {
     /// [`Renderer::draw`]: [`Renderer::read_image`] reads it back), so a client runs unchanged
     /// without a window.
     pub fn render(&mut self, frame: &Frame) -> Result<(), RenderError> {
+        // The layered pipelines, once their build is done (`Renderer::build_layered`).
+        #[cfg(target_arch = "wasm32")]
+        self.install_layered_build();
         if matches!(self.output, Output::Image { .. }) {
             return self.draw(frame);
         }

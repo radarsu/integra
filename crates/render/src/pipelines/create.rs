@@ -74,6 +74,13 @@ pub(crate) async fn create_pipelines(
     let impostor_depth_layout = pipeline_layout("impostor depth", &[Some(&layouts.view_a), Some(&layouts.impostor)]);
     let textured_layout = pipeline_layout("textured", &[Some(&view_b), Some(&layouts.textured)]);
     let textured_depth = pipeline_layout("textured depth", &[Some(&layouts.view_a), Some(&layouts.textured)]);
+    // The layered scans' (`Shading::Layered`): only once there is one (`Want::layered`).
+    let layered_layouts = (world && want.layered).then(|| {
+        (
+            pipeline_layout("layered", &[Some(&view_b), Some(&layouts.layered)]),
+            pipeline_layout("layered depth", &[Some(&layouts.view_a), Some(&layouts.layered)]),
+        )
+    });
 
     // Shader modules are kept across builds: a new multisampling or feature set compiles only the
     // pipelines it changes.
@@ -345,6 +352,24 @@ pub(crate) async fn create_pipelines(
         let albedo = b.pipeline(bake(impostor::ALBEDO_FORMAT)).await;
         let detail = b.pipeline(bake(impostor::DETAIL_FORMAT)).await;
         impostor_bake.insert(Shading::Textured, [albedo, detail]);
+        // A layered scan's, its overlay with them.
+        if let Some((layered_layout, _)) = &layered_layouts {
+            let bake = |format| {
+                spec(
+                    "impostor bake layered",
+                    layered_layout,
+                    &mesh_module,
+                    "vs_layered",
+                    Some("fs_layered"),
+                    textured,
+                    back,
+                    Target { color: Some(format), depth: Some(DEPTH_FORMAT), samples: 1, shadow: false },
+                )
+            };
+            let albedo = b.pipeline(bake(impostor::ALBEDO_FORMAT)).await;
+            let detail = b.pipeline(bake(impostor::DETAIL_FORMAT)).await;
+            impostor_bake.insert(Shading::Layered, [albedo, detail]);
+        }
     }
 
     // The tags pass (tags.rs): no depth buffer (each fragment tests itself against the scene's),
@@ -761,6 +786,39 @@ pub(crate) async fn create_pipelines(
             )
         } else {
             None
+        },
+        layered_main: match &layered_layouts {
+            Some((layout, _)) => Some(
+                b.pipeline(spec("layered", layout, &mesh_module, "vs_layered", Some("fs_layered"), textured, back, main))
+                    .await,
+            ),
+            None => None,
+        },
+        // Depth needs neither set of maps: a textured mesh's prepass shading, and its vertex
+        // decoded as a layered one's (`vs_layered_depth`), so the overlay's coordinates never
+        // move it as sway would.
+        layered_pre: match &layered_layouts {
+            Some((_, depth)) if want.prepass => Some(
+                b.pipeline(spec(
+                    "layered prepass",
+                    depth,
+                    &mesh_module,
+                    "vs_layered_depth",
+                    Some("fs_mesh_prepass"),
+                    textured,
+                    back,
+                    pre,
+                ))
+                .await,
+            ),
+            _ => None,
+        },
+        layered_shadow: match &layered_layouts {
+            Some((_, depth)) if want.shadow => Some(
+                b.pipeline(spec("layered shadow", depth, &mesh_module, "vs_layered_shadow", None, textured, back, shadow))
+                    .await,
+            ),
+            _ => None,
         },
         water_main: if world {
             Some(

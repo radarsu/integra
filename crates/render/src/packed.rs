@@ -46,10 +46,6 @@ pub(crate) struct TexturedDecode {
 }
 
 impl TexturedDecode {
-    pub(crate) fn set_layered(&mut self) {
-        self.position_min[3] = 1.0;
-    }
-
     /// Worst position displacement, including float32 reconstruction roundoff. Added to the
     /// original culling sphere so quantization cannot move a vertex beyond that sphere.
     pub(crate) fn position_error(&self) -> f32 {

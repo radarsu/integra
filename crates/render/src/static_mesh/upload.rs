@@ -94,6 +94,7 @@ impl StaticMeshes {
         assert!(shading != Shading::Built, "a built mesh is uploaded with `upload_built`");
         assert!(shading != Shading::Impostor, "an impostor is made by `bake_impostor`");
         assert!(shading != Shading::Textured, "a textured mesh is uploaded with `upload_textured_mesh`");
+        assert!(shading != Shading::Layered, "a layered mesh is uploaded with `upload_layered_mesh`");
         let blades = (shading == Shading::Foliage).then(|| with_blade_partners(vertices, indices)).flatten();
         let vertices = blades.as_deref().unwrap_or(vertices);
         self.sways.push(vertices.iter().any(|v| v.sway > 0.0));
@@ -170,51 +171,85 @@ impl StaticMeshes {
         }
     }
 
-    /// A [`Shading::Textured`] mesh sampling `maps`; None if those were removed.
+    /// A [`Shading::Textured`] mesh sampling `maps`, its group made with `layout` (the textured
+    /// one); None if `maps` were removed.
     pub(crate) fn upload_textured(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
         vertices: &[MeshVertex],
         indices: &[u32],
         maps: SurfaceMapsId,
-        layer: Option<(SurfaceMapsId, &[[f32; 2]])>,
     ) -> Option<MeshId> {
         assert!(indices.len().is_multiple_of(3));
         assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
         let maps = self.maps.get(maps.0)?.as_ref()?;
-        // Keep one layout for both paths. Single-layer draws bind the same views twice
-        // and skip the second set of samples with a per-mesh uniform.
-        let overlay = match layer {
-            Some((id, _)) => self.maps.get(id.0)?.as_ref()?,
-            None => maps,
-        };
-        let (mesh, mut decode, error) = if self.packed_vertices {
-            let (mut packed, decode) = packed::textured(vertices);
-            if let Some((_, uv2)) = layer {
-                for ((p, v), uv) in packed.iter_mut().zip(vertices).zip(uv2) {
-                    p.set_layer(v.occlusion, *uv);
-                }
-            }
+        let (sampler, views) = (maps.sampler.clone(), maps.views.clone());
+        let (mesh, decode, error) = if self.packed_vertices {
+            let (packed, decode) = packed::textured(vertices);
             (Mesh::new(device, queue, "textured mesh", &packed, indices), decode, decode.position_error())
         } else {
-            let mut layered;
-            let source = if let Some((_, uv2)) = layer {
-                // In the unpacked format params.z is free for occlusion.
-                layered = vertices.to_vec();
-                for (v, uv) in layered.iter_mut().zip(uv2) {
-                    v.params[2] = v.occlusion;
-                    [v.occlusion, v.sway] = *uv;
-                }
-                layered.as_slice()
-            } else {
-                vertices
-            };
-            (Mesh::new(device, queue, "textured mesh", source, indices), packed::TexturedDecode::default(), 0.0)
+            (Mesh::new(device, queue, "textured mesh", vertices, indices), packed::TexturedDecode::default(), 0.0)
         };
-        if layer.is_some() {
-            decode.set_layered();
-        }
+        Some(self.add_scan(device, queue, layout, Shading::Textured, mesh, decode, (vertices, error), &sampler, views))
+    }
+
+    /// A [`Shading::Layered`] mesh sampling `base` and, at `uv2` (one pair per vertex), `overlay`,
+    /// its group made with `layout` (the layered one); None if either maps were removed. Its
+    /// vertices are rigid: their sway slot holds `uv2` (*Vertex formats*).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_layered(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        vertices: &[MeshVertex],
+        indices: &[u32],
+        [base, overlay]: [SurfaceMapsId; 2],
+        uv2: &[[f32; 2]],
+    ) -> Option<MeshId> {
+        assert!(indices.len().is_multiple_of(3));
+        assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
+        assert_eq!(uv2.len(), vertices.len());
+        let base = self.maps.get(base.0)?.as_ref()?;
+        let overlay = self.maps.get(overlay.0)?.as_ref()?;
+        let sampler = base.sampler.clone();
+        let views = base.views.iter().chain(&overlay.views).cloned().collect();
+        let (mesh, decode, error) = if self.packed_vertices {
+            let (mut packed, decode) = packed::textured(vertices);
+            for ((p, v), uv) in packed.iter_mut().zip(vertices).zip(uv2) {
+                p.set_layer(v.occlusion, *uv);
+            }
+            (Mesh::new(device, queue, "layered mesh", &packed, indices), decode, decode.position_error())
+        } else {
+            // Unpacked, `params[2]` is free for the occlusion.
+            let layered: Vec<MeshVertex> = vertices
+                .iter()
+                .zip(uv2)
+                .map(|(v, &[u, w])| MeshVertex { occlusion: u, sway: w, params: [v.params[0], v.params[1], v.occlusion], ..*v })
+                .collect();
+            (Mesh::new(device, queue, "layered mesh", &layered, indices), packed::TexturedDecode::default(), 0.0)
+        };
+        Some(self.add_scan(device, queue, layout, Shading::Layered, mesh, decode, (vertices, error), &sampler, views))
+    }
+
+    /// Keep a scan's `mesh` (a textured or layered one: `shading`), its group binding `views` (its
+    /// maps, then its overlay's) with `sampler` and its `decode`, culled with the sphere round
+    /// `bounds`' vertices grown by its quantization error.
+    #[allow(clippy::too_many_arguments)]
+    fn add_scan(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        shading: Shading,
+        mesh: Mesh,
+        decode: packed::TexturedDecode,
+        (vertices, error): (&[MeshVertex], f32),
+        sampler: &wgpu::Sampler,
+        views: Vec<wgpu::TextureView>,
+    ) -> MeshId {
         let decode = uploads::buffer_init(
             device,
             queue,
@@ -224,34 +259,30 @@ impl StaticMeshes {
                 usage: wgpu::BufferUsages::UNIFORM,
             },
         );
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("textured mesh"),
-            layout: &maps.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&maps.views[0]) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&maps.views[1]) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&maps.views[2]) },
-                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&maps.sampler) },
+        // The maps at 3, 4 and 5, the sampler and the decode, then an overlay's maps at 8, 9, 10.
+        let map = |(binding, view)| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
+        let entries: Vec<_> = [3, 4, 5]
+            .into_iter()
+            .zip(&views)
+            .map(map)
+            .chain([
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(sampler) },
                 wgpu::BindGroupEntry { binding: 7, resource: decode.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&overlay.views[0]) },
-                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&overlay.views[1]) },
-                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&overlay.views[2]) },
-            ],
-        });
-        let mut views = maps.views.clone();
-        if !std::ptr::eq(maps, overlay) {
-            views.extend_from_slice(&overlay.views);
-        }
+            ])
+            .chain([8, 9, 10].into_iter().zip(views.iter().skip(3)).map(map))
+            .collect();
+        let label = if shading == Shading::Layered { "layered mesh" } else { "textured mesh" };
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries });
         let group = MeshGroup { group, views, decode: Some(decode), atlas: Vec::new() };
         let (center, radius) = bounding_sphere(vertices.iter().map(|v| v.position));
-        self.meshes.push(Some((mesh, Shading::Textured)));
+        self.meshes.push(Some((mesh, shading)));
         self.sways.push(false);
         self.bounds.push((center, radius + error));
         // Its maps are not kept, so neither is it: lost with the device (`keep.rs`).
         self.sources.push(None);
         self.merge_sources.push(None);
         self.groups.insert(self.meshes.len() - 1, group);
-        Some(MeshId(self.meshes.len() - 1))
+        MeshId(self.meshes.len() - 1)
     }
 
     /// `vertices` on the GPU in the format meshes are uploaded in.
@@ -326,7 +357,8 @@ impl StaticMeshes {
         let mut spheres = Vec::new();
         for id in parts.iter().filter(|id| self.drawn_in_bakes(**id)) {
             let Some(Some((mesh, shading))) = self.meshes.get(id.0) else { continue };
-            let maps = self.groups.get(&id.0).filter(|_| *shading == Shading::Textured).map(|g| &g.group);
+            let scan = matches!(shading, Shading::Textured | Shading::Layered);
+            let maps = self.groups.get(&id.0).filter(|_| scan).map(|g| &g.group);
             out.push((&mesh.vertices, &mesh.indices, mesh.index_count, *shading, maps));
             spheres.push(self.bounds[id.0]);
         }

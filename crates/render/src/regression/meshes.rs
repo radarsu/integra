@@ -397,6 +397,31 @@ fn an_lod_set_draws_what_sets_sorted_by_hand_draw() {
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }
 
+/// Maps for a layered quad: the base red, the overlay green where it is opaque (its bottom half:
+/// its top half transparent), both 32 texels across.
+fn layered_maps(renderer: &mut Renderer) -> [SurfaceMapsId; 2] {
+    let base = renderer.upload_surface_maps(&crate::scenery::tests::maps(32, [220, 30, 30])).unwrap();
+    let mut maps = crate::scenery::tests::maps(32, [30, 220, 30]);
+    for pixel in maps.surface.as_mut().unwrap().base_color[..16 * 32 * 4].as_chunks_mut::<4>().0 {
+        pixel[3] = 0;
+    }
+    [base, renderer.upload_surface_maps(&maps).unwrap()]
+}
+
+/// A quad facing the camera, two metres tall about its middle, `v` 0 along its top.
+fn quad() -> [MeshVertex; 4] {
+    let corner = |x: f32, y: f32| MeshVertex {
+        params: [x * 0.5 + 0.5, 0.5 - y * 0.5, 0.0],
+        ..MeshVertex::new([x, y, 0.0], [0.0, 0.0, 1.0], [1.0; 3])
+    };
+    [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)]
+}
+
+/// A layered mesh (`Renderer::upload_layered_mesh`) lays its overlay over its maps at coordinates
+/// of its own (here flipped, so the overlay's opaque bottom half shows at the quad's top), in
+/// either vertex format, with pipelines built with the first one; it keeps both sets of maps
+/// after they are let go, and is baked into an impostor with them. Coordinates missing,
+/// non-finite or past a half float's range, and swaying vertices, are refused.
 #[test]
 fn an_overlay_uses_its_own_uvs_and_keeps_both_sets_of_maps_alive() {
     for packed_vertices in [true, false] {
@@ -406,32 +431,162 @@ fn an_overlay_uses_its_own_uvs_and_keeps_both_sets_of_maps_alive() {
             Err(error) => return eprintln!("skipped: {error}"),
         };
         renderer.capture_errors();
-        let base = renderer.upload_surface_maps(&crate::scenery::tests::maps(32, [220, 30, 30])).unwrap();
-        let mut maps = crate::scenery::tests::maps(32, [30, 220, 30]);
-        // Only the bottom half of the overlay is opaque. UV2 flips it to the top of the quad.
-        for pixel in maps.surface.as_mut().unwrap().base_color[..16 * 32 * 4].as_chunks_mut::<4>().0 {
-            pixel[3] = 0;
-        }
-        let overlay = renderer.upload_surface_maps(&maps).unwrap();
-        let corner = |x: f32, y: f32| MeshVertex {
-            params: [x * 0.5 + 0.5, 0.5 - y * 0.5, 0.0],
-            ..MeshVertex::new([x, y, 0.0], [0.0, 0.0, 1.0], [1.0; 3])
-        };
-        let vertices = [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)];
+        let [base, overlay] = layered_maps(&mut renderer);
+        let vertices = quad();
         let uv2 = vertices.map(|v| [v.params[0], 1.0 - v.params[1]]);
         let indices = [0, 1, 2, 0, 2, 3];
-        assert!(renderer.upload_layered_mesh(&vertices, &indices, base, overlay, &uv2[..3]).is_none());
+        let mut upload = |vertices: &[MeshVertex], uv2: &[[f32; 2]]| {
+            renderer.upload_layered_mesh(vertices, &indices, base, overlay, uv2)
+        };
+        assert!(upload(&vertices, &uv2[..3]).is_none());
+        for bad in [f32::NAN, f32::INFINITY, 65520.0] {
+            let mut wrong = uv2;
+            wrong[2][1] = bad;
+            assert!(upload(&vertices, &wrong).is_none(), "{bad}");
+        }
+        let mut swaying = vertices;
+        swaying[1].sway = 0.5;
+        assert!(upload(&swaying, &uv2).is_none());
+        assert!(renderer.pipelines.layered_main.is_none(), "nothing built before the first layered mesh");
         let mesh = renderer.upload_layered_mesh(&vertices, &indices, base, overlay, &uv2).unwrap();
+        assert!(renderer.pipelines.layered_main.is_some() && renderer.world_whole(), "built with it");
         renderer.remove_surface_maps(overlay);
         assert!(renderer.upload_layered_mesh(&vertices, &indices, base, overlay, &uv2).is_none());
         renderer.remove_surface_maps(base);
         let at = [placed(0.0, 1.0, 0.0)];
-        let batches = [MeshBatch::Transient { mesh, instances: &at }];
-        let image = renderer.render_image(&Frame { meshes: &batches, ..frame(&[]) }).expect("draws");
-        let top = &image[(24 * 64 + 32) * 4..][..3];
-        let bottom = &image[(40 * 64 + 32) * 4..][..3];
-        assert!(top[1] > top[0] && bottom[0] > bottom[1], "packed {packed_vertices}: {top:?} {bottom:?}");
+        let draw = |renderer: &mut Renderer, mesh: MeshId| {
+            let batches = [MeshBatch::Transient { mesh, instances: &at }];
+            let image = renderer.render_image(&Frame { meshes: &batches, ..frame(&[]) }).expect("draws");
+            let pixel = |y: usize| -> [u8; 3] { image[(y * 64 + 32) * 4..][..3].try_into().unwrap() };
+            (pixel(24), pixel(40))
+        };
+        let (top, bottom) = draw(&mut renderer, mesh);
+        assert!(top[1] > top[0] + 40 && bottom[0] > bottom[1] + 40, "packed {packed_vertices}: {top:?} {bottom:?}");
+        let impostor = renderer.bake_impostor(&[mesh]).expect("baked with both sets of maps");
+        let (top, bottom) = draw(&mut renderer, impostor);
+        assert!(top[1] > top[0] && bottom[0] > bottom[1], "its impostor, packed {packed_vertices}: {top:?} {bottom:?}");
+        renderer.remove_mesh(impostor);
         renderer.remove_mesh(mesh);
-        assert!(renderer.take_errors().is_empty());
+        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+    }
+}
+
+/// The first layered mesh adds the layered pipelines and nothing else: the single-layer scans
+/// keep the very pipelines they had, and draw the same pixels as before it came, beside it (it
+/// on the shadowed side, away from the sun) and without it, with shadows, ambient occlusion
+/// and contact shadows on (bloom and the eye's adaptation, which would spread any change over
+/// the whole picture, off with the rest).
+#[test]
+fn a_layered_mesh_leaves_the_single_layer_scans_as_they_were() {
+    for packed_vertices in [true, false] {
+        let settings = Settings {
+            packed_vertices,
+            shadows: true,
+            ambient_occlusion: true,
+            contact_shadows: true,
+            shadow_resolution: 256,
+            image_samples: 1,
+            ..all_off(Settings::default())
+        };
+        let mut renderer = match pollster::block_on(Renderer::headless(64, 64, settings)) {
+            Ok(renderer) => renderer,
+            Err(error) => return eprintln!("skipped: {error}"),
+        };
+        let renderer = &mut renderer;
+        renderer.capture_errors();
+        let ground = [Instance::new([0.0, -0.05, 0.0], [6.0, 0.05, 6.0], [0.5, 0.5, 0.45])];
+        let (cube, cube_maps) = textured_cube(renderer, [150, 120, 90]);
+        let right = [placed(1.2, 0.5, 0.0)];
+        let scan = [MeshBatch::Transient { mesh: cube, instances: &right }];
+        let alone = Frame { boxes: &ground, meshes: &scan, ..frame(&[]) };
+        let before = renderer.render_image(&alone).expect("draws");
+        let pipelines = |r: &Renderer| [r.pipelines.textured_main.clone(), r.pipelines.textured_pre.clone(), r.pipelines.textured_shadow.clone()];
+        let (textured, built) = (pipelines(renderer), renderer.pipelines.cache.len());
+        assert!(textured.iter().all(Option::is_some), "with shadows and the prepass");
+
+        let maps = layered_maps(renderer);
+        let small: Vec<MeshVertex> =
+            quad().iter().map(|v| MeshVertex { position: v.position.map(|x| x * 0.4), ..*v }).collect();
+        let uv2: Vec<[f32; 2]> = small.iter().map(|v| [v.params[0], 1.0 - v.params[1]]).collect();
+        let layered = renderer.upload_layered_mesh(&small, &[0, 1, 2, 0, 2, 3], maps[0], maps[1], &uv2).unwrap();
+        assert!(pipelines(renderer) == textured, "the textured pipelines are the ones they were");
+        // The scene's, the prepass's and the shadow maps', and the impostor bake's two.
+        assert_eq!(renderer.pipelines.cache.len() - built, 5, "the layered pipelines alone are built");
+        assert!(renderer.pipelines.layered_pre.is_some() && renderer.pipelines.layered_shadow.is_some());
+
+        let left = [placed(-1.3, 0.6, 0.5)];
+        let both = [scan[0], MeshBatch::Transient { mesh: layered, instances: &left }];
+        let beside = renderer.render_image(&Frame { meshes: &both, ..alone }).expect("draws");
+        let after = renderer.render_image(&alone).expect("draws");
+        assert!(after == before, "packed {packed_vertices}: the scan alone, after a layered mesh came");
+        let columns = |image: &[u8], from: usize| -> Vec<u8> {
+            image.chunks(64 * 4).flat_map(|row| row[from * 4..].to_vec()).collect()
+        };
+        assert!(beside != before, "the layered mesh is drawn");
+        assert!(columns(&beside, 36) == columns(&before, 36), "packed {packed_vertices}: the scan beside it");
+        for id in [cube, layered] {
+            renderer.remove_mesh(id);
+        }
+        for id in maps.into_iter().chain([cube_maps]) {
+            renderer.remove_surface_maps(id);
+        }
+        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+    }
+}
+
+/// A layered mesh's sway slot holds its overlay's coordinates (`static_mesh.rs`, *Vertex
+/// formats*): no pass reads them as sway. Coordinates far past 1 would throw it metres in a
+/// stiff wind, yet it casts the same shadow, fills the same prepass and draws the same picture
+/// as in still air, in either vertex format, retained (culled on the GPU at `High`) or
+/// transient.
+#[test]
+fn a_layered_mesh_stands_still_in_the_wind_in_every_pass() {
+    for packed_vertices in [true, false] {
+        let settings = Settings {
+            packed_vertices,
+            shadows: true,
+            ambient_occlusion: true,
+            shadow_resolution: 256,
+            shadow_cache: false,
+            image_samples: 1,
+            ..all_off(Settings::default())
+        };
+        let mut renderer = match pollster::block_on(Renderer::headless(64, 64, settings)) {
+            Ok(renderer) => renderer,
+            Err(error) => return eprintln!("skipped: {error}"),
+        };
+        let renderer = &mut renderer;
+        renderer.capture_errors();
+        let [base, overlay] = layered_maps(renderer);
+        let vertices = quad();
+        // The overlay tiled forty times over: sway of 40, read as one, would move it metres.
+        let uv2 = vertices.map(|v| [v.params[0] * 40.0, v.params[1] * 40.0 + 1.0]);
+        let mesh = renderer.upload_layered_mesh(&vertices, &[0, 1, 2, 0, 2, 3], base, overlay, &uv2).unwrap();
+        let at = [placed(0.0, 1.0, 0.0)];
+        let set = renderer.upload_mesh_instances(mesh, &at);
+        let ground = [Instance::new([0.0, -0.05, 0.0], [6.0, 0.05, 6.0], [0.5, 0.5, 0.45])];
+        for batch in [MeshBatch::Retained(set), MeshBatch::Transient { mesh, instances: &at }] {
+            let batches = [batch];
+            let still = Frame { boxes: &ground, meshes: &batches, time: 3.0, ..frame(&[]) };
+            let windy = Frame { wind: [6.0, 2.0], ..still };
+            let mut triangles = |frame: &Frame| -> [u64; 2] {
+                renderer.draw(frame).expect("draws");
+                let passes = &renderer.frame_stats().passes;
+                ["shadows", "prepass"].map(|pass| passes.iter().filter(|p| p.pass == pass).map(|p| p.triangles).sum())
+            };
+            let [shadows, prepass] = triangles(&still);
+            let bare = triangles(&Frame { meshes: &[], ..still });
+            assert!(shadows >= bare[0] + 2 && prepass >= bare[1] + 2, "drawn in both: {shadows} {prepass} {bare:?}");
+            let calm = renderer.render_image(&still).expect("draws");
+            let blown = renderer.render_image(&windy).expect("draws");
+            assert!(renderer.meshes.windy, "the wind is strong enough to sway what sways");
+            let bare = renderer.render_image(&Frame { meshes: &[], ..still }).expect("draws");
+            assert!(calm != bare, "it is drawn");
+            assert!(blown == calm, "packed {packed_vertices}: moved by the wind ({})", mean_difference(&blown, &calm));
+        }
+        renderer.remove_mesh(mesh);
+        renderer.remove_surface_maps(base);
+        renderer.remove_surface_maps(overlay);
+        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
     }
 }
