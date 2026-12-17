@@ -86,6 +86,8 @@ pub struct Settings {
     /// The eye adapts to the scene (see [`Lens::exposure`]). Kept as asked; only `High` meters,
     /// so elsewhere it changes nothing.
     pub auto_exposure: bool,
+    /// How exposed light is mapped to the display. Defaults to [`ToneMapping::AgX`].
+    pub tone_mapping: ToneMapping,
     /// How far from the camera local lights light anything, metres: they fade out over the last
     /// part of it (lights.rs).
     pub lamp_distance: f32,
@@ -187,6 +189,7 @@ impl Default for Settings {
             render_scale: 1.0,
             sharpen: DEFAULT_SHARPEN,
             auto_exposure: true,
+            tone_mapping: ToneMapping::AgX,
             lamp_distance: DEFAULT_LAMP_DISTANCE,
             lights: u32::MAX,
             hero_shadows: 0,
@@ -374,6 +377,18 @@ impl Settings {
     }
 }
 
+/// The display transform, shared by the composite and the Flat path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "lowercase"))]
+pub enum ToneMapping {
+    /// Roll off highlights with the grade's contrast and the AgX look.
+    AgX,
+    /// Keep exposed light linear up to display white, clipping brighter values.
+    /// White balance, night adaptation and saturation still apply. Contrast is ignored.
+    /// For fixed exposure also turn off [`Settings::auto_exposure`].
+    Linear,
+}
+
 /// How the sky's clouds are drawn: not at all, as a flat layer (one lookup of their coverage, no
 /// shadows cast), or marched through as a volume casting shadows on the ground.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -416,9 +431,15 @@ mod tests {
     #[cfg(feature = "serde")]
     #[test]
     fn settings_are_read_and_written_by_their_names_and_the_switches_are_never_written() {
-        let measured = Settings { clouds: CloudDetail::Flat, vfx_volumes: VolumeDetail::Lean, ..Settings::default() }
-            .with_switches("shadow_cache=off&depth_first=off");
+        let measured = Settings {
+            tone_mapping: ToneMapping::Linear,
+            clouds: CloudDetail::Flat,
+            vfx_volumes: VolumeDetail::Lean,
+            ..Settings::default()
+        }
+        .with_switches("shadow_cache=off&depth_first=off");
         let json = serde_json::to_value(measured).expect("written");
+        assert_eq!(json["toneMapping"], "linear");
         assert_eq!(json["shadowResolution"], 2048);
         assert_eq!((json["clouds"].as_str(), json["vfxVolumes"].as_str()), (Some("flat"), Some("lean")));
         assert_eq!((json["volumetrics"].as_str(), json["vfxResolution"].as_str()), (Some("full"), Some("full")));

@@ -1451,13 +1451,20 @@ mod tests {
     fn every_shader_draws_with_the_one_srgb_curve() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders");
         let mut copies: std::collections::BTreeMap<&str, Vec<(String, String)>> = Default::default();
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
+        let mut pending = vec![dir.clone()];
+        while let Some(path) = pending.pop() {
+            if path.is_dir() {
+                pending.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "wgsl") {
+                continue;
+            }
             let text = std::fs::read_to_string(&path).unwrap();
             for name in ["srgb_decode", "srgb_encode"] {
                 if let Some(at) = text.find(&format!("fn {name}(")) {
                     let end = at + text[at..].find("\n}").expect("a function's end") + 2;
-                    let file = path.file_name().unwrap().to_string_lossy().into_owned();
+                    let file = path.strip_prefix(&dir).unwrap().to_string_lossy().into_owned();
                     copies.entry(name).or_default().push((file, text[at..end].to_owned()));
                 }
             }

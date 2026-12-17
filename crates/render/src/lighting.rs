@@ -227,8 +227,8 @@ impl Deck {
     pub const NONE: Deck = Deck { height: 0.0, relief: 0.0, size: 100.0, clear: [0.0; 3] };
 }
 
-/// The colour grade, applied in this order: exposure, white balance, saturation, tone mapping
-/// (AgX, with `contrast` around middle grey), vignette. At night (`night`) dim light is seen as a
+/// The colour grade: exposure, white balance, [`crate::ToneMapping`] (AgX by default),
+/// saturation and vignette. At night (`night`) dim light is seen as a
 /// dark-adapted eye sees it, greyer and bluer, while bright light keeps its colour.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Grade {
@@ -238,7 +238,7 @@ pub struct Grade {
     pub temperature: f32,
     /// Positive towards green, negative towards magenta.
     pub tint: f32,
-    /// 1 neutral; above 1 steeper (punchier) tone curve.
+    /// AgX only. 1 neutral; above 1 steeper (punchier) tone curve.
     pub contrast: f32,
     /// 1 neutral; 0 grey.
     pub saturation: f32,

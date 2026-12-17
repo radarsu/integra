@@ -13,7 +13,7 @@ struct Post {
     a: vec4<f32>,
     // x: contrast, y: saturation, z: vignette, w: bloom levels
     grade: vec4<f32>,
-    // rgb: white-balance multipliers
+    // rgb: white-balance multipliers, w: 1 for linear tone mapping
     balance: vec4<f32>,
     // x: projection[0][0], y: projection[1][1], z: AO radius in metres, w: AO intensity
     ao: vec4<f32>,
@@ -564,6 +564,9 @@ fn grade_color(color: vec3<f32>) -> vec3<f32> {
     }
     let exposed = color * exposure();
     let dim = night_dim(exposed, post.dim);
+    if (post.balance.w > 0.5) {
+        return linear_grade(exposed * post.balance.rgb * dim.rgb, dim.w, post.grade.y);
+    }
     return look(night_grey(agx_base(exposed * post.balance.rgb * dim.rgb, post.grade.x), dim.w));
 }
 

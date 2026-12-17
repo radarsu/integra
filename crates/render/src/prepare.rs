@@ -439,7 +439,7 @@ impl Renderer {
         let exposure = 2f32.powf(grade.exposure);
         let flat = self.pipelines.want.flat;
         scene.display = [exposure, grade.contrast.max(0.1), grade.saturation.max(0.0), 0.0];
-        scene.balance = [balance[0], balance[1], balance[2], 0.0];
+        scene.balance = [balance[0], balance[1], balance[2], flag(self.settings.tone_mapping == ToneMapping::Linear)];
         let lens = self.lens.as_mut().filter(|_| !flat).map(|lens| {
             lens.prepare(
                 &self.queue,
@@ -468,7 +468,7 @@ impl Renderer {
                 grade.vignette.max(0.0),
                 self.targets.bloom_down.len() as f32,
             ],
-            balance: [balance[0], balance[1], balance[2], 0.0],
+            balance: scene.balance,
             ao: [projection.0[0][0], projection.0[1][1], lighting.occlusion_radius.max(0.01), 2.5],
             speed: [
                 frame.speed.amount.clamp(0.0, 1.0),

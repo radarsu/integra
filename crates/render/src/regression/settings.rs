@@ -4,6 +4,37 @@
 use super::*;
 
 #[test]
+fn linear_tone_mapping_exposes_then_clips_on_both_paths() {
+    let Some(mut renderer) = renderer(32) else { return };
+    renderer.capture_errors();
+    let mut lighting = Lighting::studio();
+    // Two times this radiance gives 0.25, 0.5 and a clipped 1 in display-linear light.
+    let color = [0.125, 0.25, 0.75];
+    lighting.sky = Sky { zenith: color, horizon: color, ground: color, ..lighting.sky };
+    lighting.grade = Grade { exposure: 1.0, temperature: 0.0, saturation: 1.0, vignette: 0.0, ..Grade::default() };
+    let scene = Frame { lighting, ..frame(&[]) };
+    let settings = all_off(renderer.settings());
+    assert_eq!(settings.tone_mapping, ToneMapping::AgX);
+    for flat in [false, true] {
+        let agx = Settings { flat, ..settings };
+        pollster::block_on(renderer.set_settings(agx));
+        let original = renderer.render_image(&scene).expect("AgX");
+        let linear = Settings { tone_mapping: ToneMapping::Linear, ..agx };
+        pollster::block_on(renderer.set_settings(linear));
+        let image = renderer.render_image(&scene).expect("linear");
+        assert!(mean_difference(&image, &original) > 1.0);
+        for pixel in image.as_chunks::<4>().0 {
+            for (value, expected) in pixel.iter().zip([137, 188, 255]) {
+                assert!(value.abs_diff(expected) <= 3, "flat={flat}, sRGB pixel {pixel:?}");
+            }
+        }
+        pollster::block_on(renderer.set_settings(agx));
+        assert_eq!(original, renderer.render_image(&scene).expect("AgX again"));
+    }
+    assert!(renderer.take_errors().is_empty());
+}
+
+#[test]
 fn quality_flags_reuse_render_targets() {
     let Some(mut renderer) = renderer(32) else { return };
     let renderer = &mut renderer;
