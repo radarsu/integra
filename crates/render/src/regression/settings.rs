@@ -23,7 +23,7 @@ fn linear_tone_mapping_exposes_then_clips_on_both_paths() {
         pollster::block_on(renderer.set_settings(linear));
         let image = renderer.render_image(&scene).expect("linear");
         assert!(mean_difference(&image, &original) > 1.0);
-        for pixel in image.chunks_exact(4) {
+        for pixel in image.as_chunks::<4>().0 {
             for (value, expected) in pixel.iter().zip([137, 188, 255]) {
                 assert!(value.abs_diff(expected) <= 3, "flat={flat}, sRGB pixel {pixel:?}");
             }
