@@ -452,8 +452,14 @@ fn phase_hg(cos_angle: f32, g: f32) -> f32 {
 /// divided by π, with the basis constants folded in: evaluating them at a normal (see
 /// `sh_irradiance` in common.wgsl) gives the light a white diffuse surface reflects.
 pub(crate) fn sky_harmonics(lighting: &Lighting) -> [[f32; 4]; 9] {
-    const THETA: usize = 24;
-    const PHI: usize = 48;
+    project_sky(|d, _, _| sky_radiance(lighting, d))
+}
+
+pub(crate) const THETA: usize = 24;
+pub(crate) const PHI: usize = 48;
+
+/// Sample one direction per cell of the equirectangular grid, starting at +X towards +Z.
+pub(crate) fn project_sky(sample: impl Fn(Vec3, usize, usize) -> Vec3) -> [[f32; 4]; 9] {
     let mut coefficients = [[0.0f32; 3]; 9];
     let pi = std::f32::consts::PI;
     for i in 0..THETA {
@@ -462,7 +468,7 @@ pub(crate) fn sky_harmonics(lighting: &Lighting) -> [[f32; 4]; 9] {
         for j in 0..PHI {
             let phi = (j as f32 + 0.5) / PHI as f32 * 2.0 * pi;
             let d = [theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin()];
-            let l = sky_radiance(lighting, d);
+            let l = sample(d, j, i);
             let (x, y, z) = (d[0], d[1], d[2]);
             let basis = [
                 0.282095,

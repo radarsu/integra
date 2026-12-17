@@ -315,7 +315,8 @@ impl Renderer {
                 wind: [1.0, 0.0, 0.0, 0.0],
             };
         }
-        scene.sh = self.sky_harmonics.get(lighting);
+        let panorama = self.air.as_ref().and_then(|tables| tables.panorama.as_ref());
+        scene.sh = panorama.map_or_else(|| self.sky_harmonics.get(lighting), |p| p.harmonics);
         // The sky's clouds carried over from the frame before (clouds.rs) while they are marched
         // and their pipelines are there; never for a still, which marches every pixel and leaves
         // the history as it was.
@@ -341,10 +342,13 @@ impl Renderer {
             None => None,
         };
         // The atmosphere: its tables on `High`, the volume as far as the shadows reach.
-        let volume = shadows && self.targets.air.as_ref().is_some_and(air::FrameAir::has_volume);
-        let drawn = self.air.is_some() && lighting.sky.air.is_some();
+        let volume = panorama.is_none() && shadows && self.targets.air.as_ref().is_some_and(air::FrameAir::has_volume);
+        let drawn = panorama.is_none() && self.air.is_some() && lighting.sky.air.is_some();
         let reach = if volume { shadow_distance.min(air::VOLUME_REACH) } else { 0.0 };
         scene.air = air::uniform(lighting, camera.eye[1], drawn, reach, camera.far);
+        if panorama.is_some() {
+            scene.air[0][0] = -1.0; // sky_view_map holds a panorama instead of the atmosphere's sky view.
+        }
         let air_plan = match &mut self.air {
             Some(tables) if drawn => tables.plan(lighting, camera.eye[1], volume),
             _ => air::AirPlan::default(),

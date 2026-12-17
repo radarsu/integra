@@ -42,17 +42,7 @@ impl Renderer {
         }
         self.shelter_size = size;
         self.shelter = Tex::new(&self.device, "shelter", (size, size), crate::SHADOW_FORMAT, 1);
-        let inputs = self.target_inputs();
-        let view_b = crate::targets::scene_group(
-            &self.device,
-            &inputs,
-            &self.targets.ao_view,
-            self.targets.air.as_ref(),
-            inputs.view_buffer,
-            "view and lighting",
-        );
-        self.targets.view_b = view_b;
-        self.scene_key = None;
+        self.rebind_scene();
     }
 }
 

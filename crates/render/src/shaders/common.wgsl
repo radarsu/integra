@@ -112,7 +112,7 @@ struct Scene {
     // The shelter map's view: the opaque scene around the camera seen from straight above.
     shelter: mat4x4<f32>,
     // The atmosphere (atmosphere.rs, air.wgsl), all per km. x: 1 when the sky and the air are
-    // drawn from it (`High` with an `Air`); y: the volumetric light's reach, metres (0: none);
+    // drawn from it, -1 for a panorama (`High`); y: the volumetric light's reach, metres (0: none);
     // z: where the aerial perspective's haze starts, metres; w: the aerial perspective's reach,
     // metres.
     air: vec4<f32>,
@@ -374,6 +374,9 @@ fn air_drawn() -> bool {
 
 // The sky's radiance in direction `d` (unit), with the sun disc if `disc`, without clouds.
 fn sky_radiance(d: vec3<f32>, disc: bool) -> vec3<f32> {
+    if (TIER == TIER_HIGH && scene.air.x < 0.0) {
+        return panorama_sky(d);
+    }
     var stars = vec3<f32>(0.0);
     if (disc && scene.aerosol.w > 0.0) {
         stars = night_stars(d);

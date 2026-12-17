@@ -29,6 +29,16 @@ fn air_sky_scale(y: f32) -> vec3<f32> {
     return mix(scene.sky_horizon.rgb, scene.sky_zenith.rgb, t);
 }
 
+// Azimuth wraps at +X. Longitude at the poles is arbitrary.
+fn panorama_sky(d: vec3<f32>) -> vec3<f32> {
+    var u = 0.0;
+    if (d.x != 0.0 || d.z != 0.0) {
+        u = atan2(d.z, d.x) / (2.0 * PI);
+    }
+    let v = acos(clamp(d.y, -1.0, 1.0)) / PI;
+    return textureSampleLevel(sky_view_map, air_sampler, vec2<f32>(u, v), 0.0).rgb;
+}
+
 fn air_sky(d: vec3<f32>, disc: bool) -> vec3<f32> {
     let r = air_eye_radius();
     var c = textureSampleLevel(sky_view_map, air_sampler, sky_view_uv(d, r), 0.0).rgb * air_sky_scale(d.y);

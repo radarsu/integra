@@ -809,7 +809,7 @@ pub(crate) fn upload_texture(
     label: &str,
     (width, height): (u32, u32),
     format: wgpu::TextureFormat,
-    levels: &[Vec<u8>],
+    levels: &[impl AsRef<[u8]>],
 ) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -831,7 +831,7 @@ pub(crate) fn upload_texture(
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            data,
+            data.as_ref(),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );

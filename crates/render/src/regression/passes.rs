@@ -96,3 +96,30 @@ fn depth_of_field_blurs_what_is_out_of_focus() {
     }
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }
+
+#[test]
+fn a_panorama_replaces_the_sky_until_cleared() {
+    let Some(mut renderer) = renderer(32) else { return };
+    let red = (16 << 27) | 256;
+    let blue = (16 << 27) | (256 << 18);
+    if renderer.tier() < Tier::High {
+        assert!(renderer.set_sky_panorama(1, 1, &[red]).is_err());
+        return;
+    }
+    renderer.capture_errors();
+    pollster::block_on(renderer.set_settings(all_off(renderer.settings())));
+    let scene = Frame { lighting: Lighting::studio(), ..frame(&[]) };
+    let before = renderer.render_image(&scene).expect("studio");
+    // The camera looks towards -Z, the last quarter of the panorama.
+    renderer.set_sky_panorama(4, 1, &[blue, blue, red, red]).expect("panorama");
+    assert!(renderer.set_sky_panorama(0, 0, &[]).is_err());
+    assert!(renderer.set_sky_panorama(2, 1, &[blue]).is_err());
+    let image = renderer.render_image(&scene).expect("red sky");
+    assert!(image.as_chunks::<4>().0.iter().all(|p| p[0] > p[2]));
+    renderer.set_sky_panorama(1, 1, &[blue]).expect("replacement");
+    let image = renderer.render_image(&scene).expect("blue sky");
+    assert!(image.as_chunks::<4>().0.iter().all(|p| p[2] > p[0]));
+    renderer.clear_sky_panorama();
+    assert_eq!(renderer.render_image(&scene).expect("studio again"), before);
+    assert!(renderer.take_errors().is_empty());
+}
