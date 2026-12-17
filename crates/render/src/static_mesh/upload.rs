@@ -178,16 +178,43 @@ impl StaticMeshes {
         vertices: &[MeshVertex],
         indices: &[u32],
         maps: SurfaceMapsId,
+        layer: Option<(SurfaceMapsId, &[[f32; 2]])>,
     ) -> Option<MeshId> {
         assert!(indices.len().is_multiple_of(3));
         assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
         let maps = self.maps.get(maps.0)?.as_ref()?;
-        let (mesh, decode, error) = if self.packed_vertices {
-            let (packed, decode) = packed::textured(vertices);
+        // Keep one layout for both paths. Single-layer draws bind the same views twice
+        // and skip the second set of samples with a per-mesh uniform.
+        let overlay = match layer {
+            Some((id, _)) => self.maps.get(id.0)?.as_ref()?,
+            None => maps,
+        };
+        let (mesh, mut decode, error) = if self.packed_vertices {
+            let (mut packed, decode) = packed::textured(vertices);
+            if let Some((_, uv2)) = layer {
+                for ((p, v), uv) in packed.iter_mut().zip(vertices).zip(uv2) {
+                    p.set_layer(v.occlusion, *uv);
+                }
+            }
             (Mesh::new(device, queue, "textured mesh", &packed, indices), decode, decode.position_error())
         } else {
-            (Mesh::new(device, queue, "textured mesh", vertices, indices), packed::TexturedDecode::default(), 0.0)
+            let mut layered;
+            let source = if let Some((_, uv2)) = layer {
+                // In the unpacked format params.z is free for occlusion.
+                layered = vertices.to_vec();
+                for (v, uv) in layered.iter_mut().zip(uv2) {
+                    v.params[2] = v.occlusion;
+                    [v.occlusion, v.sway] = *uv;
+                }
+                layered.as_slice()
+            } else {
+                vertices
+            };
+            (Mesh::new(device, queue, "textured mesh", source, indices), packed::TexturedDecode::default(), 0.0)
         };
+        if layer.is_some() {
+            decode.set_layered();
+        }
         let decode = uploads::buffer_init(
             device,
             queue,
@@ -206,9 +233,16 @@ impl StaticMeshes {
                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&maps.views[2]) },
                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&maps.sampler) },
                 wgpu::BindGroupEntry { binding: 7, resource: decode.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&overlay.views[0]) },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&overlay.views[1]) },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&overlay.views[2]) },
             ],
         });
-        let group = MeshGroup { group, views: maps.views.clone(), decode: Some(decode), atlas: Vec::new() };
+        let mut views = maps.views.clone();
+        if !std::ptr::eq(maps, overlay) {
+            views.extend_from_slice(&overlay.views);
+        }
+        let group = MeshGroup { group, views, decode: Some(decode), atlas: Vec::new() };
         let (center, radius) = bounding_sphere(vertices.iter().map(|v| v.position));
         self.meshes.push(Some((mesh, Shading::Textured)));
         self.sways.push(false);

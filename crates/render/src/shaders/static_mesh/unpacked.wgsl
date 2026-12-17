@@ -20,6 +20,9 @@ fn mesh_in(v: MeshIn) -> MeshVertex {
 alias TexturedIn = MeshIn;
 fn textured_in(v: TexturedIn) -> MeshVertex {
     var out = mesh_in(v);
+    if (textured_decode.position_min.w > 0.5) {
+        out.occlusion_sway = vec2<f32>(v.params.z, 0.0);
+    }
     out.params.z = 0.0;
     return out;
 }
