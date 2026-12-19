@@ -70,6 +70,7 @@ has the full tables; the bench reproduces them. A dash: not reported in that ses
 | Kernel | Where | Bench | Native | WASM (V8) | Hot | Trade-off | Session |
 |---|---|---|---|---|---|---|---|
 | [First frame and steady rendering](optimizations/frame-startup.md), 16,384 moving objects, **ms** | `crates/render` | `frame/{native,web}` | First present 1,484 → **625** (Bevy 739), mean interval 2.504 → **2.465** (4.689) with original poses | First submit 20,954 → **449** (three-instanced 417), mean interval 1.204 → **1.137** (1.627) | startup and every frame | First use of a new pipeline can stall. Explicit prewarming remains available. Web startup and some frame times remain open below. | sushi-r9gu |
+| [WebGPU follow-up](optimizations/frame-web-followup.md), **ms** | `crates/render` | `frame/web` | — | 16,384 moving, first submit 640 → **531** (three-instanced 608), first callback 1,050 → **762** (759). Camera-only mean 0.520 → **0.464** (0.498). 1,024 moving p95 0.358 → **0.333** (0.460) | startup and every frame | The first foliage upload pays for the bake. Selective mesh prewarming can move this and compilation to loading. Six rounds with variable startup times. | sushi-r9gu |
 | Shared Windows GNU pose math, **ms per 16,384 moving objects** | `bench/frame/scene` | `frame/native` | Integra update 1.527 → **0.233**, mean frame interval 2.258 → **0.824** (Bevy 4.382 → 4.377) | unchanged | arena only | Both engines use the reduced sine and cosine pair. Last bits can differ from MinGW. | sushi-r9gu |
 | `Rng::direction`: rejection-free equal-area map, one random word; centred height | `crates/math/src/random.rs` | `random_direction`, `js/random_direction.mjs` | 17.6 → **2.19** (Bevy 11.45) | 34.9 → **3.10** (three.js 29.8) | | existing seeds give a different direction sequence (paddle-tx2e); the centred height keeps every bit | paddle-tx2e, sub-paper-ukem |
 | `Rng::below`, `range_u32`: exact (Lemire 2019 on the whole word; one 64×64→128 multiply natively, two 32×32 products on wasm32) | `crates/math/src/random.rs` | `random_scalar`, `js/random_scalar.mjs` | 0.86 → **0.69** (rand 0.81) | 1.31 → 1.47 (three.js 4.72; rand's Canon port 1.00) | | exact where it was biased (2:1 for bounds between 2³¹ and 2³²); a draw differs from the old one about (n − 1)/2³³ of the time, so seeded games diverge rarely; native = WASM draws; WASM small-bound loss below | sub-paper-ukem |
@@ -137,6 +138,7 @@ has the full tables; the bench reproduces them. A dash: not reported in that ses
 The sessions' full write-ups, by kernel area:
 
 - [frame-startup.md](optimizations/frame-startup.md) covers pipeline demand, adapter selection, scene passes, visibility and the shared native pose calculation.
+- [frame-web-followup.md](optimizations/frame-web-followup.md) covers deferred leaf baking, the directional mesh shader, selective prewarming and six browser orders.
 - [quaternions.md](optimizations/quaternions.md): vector rotation, twist, axis-angle and rotation vectors (and axis-angle on the full angle), shortest rotation vector, product and rotation angle (and the product's calm native verdict), `Quat::scale`, `Quat::from_euler`, `nlerp`'s split lerp and shared blend factor, the slerp re-audit; early exits that keep vectorizing (`cold_path`), lone calls timed as lone calls, and the nlerp guard's trade-off; `from_euler` inlined and glibc's FMA `sincosf` against the native = WASM contract
 - [rotation-arc.md](optimizations/rotation-arc.md): `Quat::from_rotation_arc`: exact opposition, tiny-cross arithmetic, coordinate reversals, underflow research, the rotation-checking oracle and exact opposition out of line; exact reversals answered inline in f32, and Bevy f32 and f64 held to the rotation contract
 - [vector-math.md](optimizations/vector-math.md): `V3::normalize`, `length` and `cross` (and the all-zero trade-off), `vec::perpendicular`, `vec::face_normal`, `octahedral` / `from_octahedral`, `welded_vertex_normals`; the all-zero batch floor, octahedral edges divided in binary64 (double rounding proof) and the NaN decode
@@ -193,8 +195,8 @@ needs either a win or proof that the comparison is not apples to apples.
 
 | Kernel | Where it loses | Notes |
 |---|---|---|
-| [WebGPU first frame](optimizations/frame-startup.md) | 16,384 moving, fresh profile. Integra vs three-instanced in ms, 449 vs 417 to submit and 736 vs 552 to the queue callback | Three runs per engine. Browser reuse changes the submission ranking. |
-| [WebGPU frame intervals](optimizations/frame-startup.md) | 16,384 camera only, mean / p95 of 0.509 / 0.635 vs 0.483 / 0.560 ms. At 1,024 moving, p95 of 0.365 vs 0.335 ms | Integra wins the 1,024 mean. Sparse GPU timestamps in these two cases rule out precise attribution. |
+| [WebGPU first frame](optimizations/frame-web-followup.md) | 16,384 moving, fresh profile. Integra vs three-instanced, 761.6 vs 759.0 ms to the queue callback, 213.3 vs 143.0 ms from submission to callback | Submission order split three rounds each. Integra reached the callback first twice. The post-submit delay was longer in all six rounds. |
+| [WebGPU camera-only p95](optimizations/frame-web-followup.md) | 16,384 objects, 0.638 vs 0.610 ms for three-instanced | Three.js led in five of six rounds. Integra led on the mean in all six. Its GPU timestamps covered about 1% of these frames. |
 
 ## At the floor
 

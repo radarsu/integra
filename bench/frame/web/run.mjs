@@ -21,9 +21,10 @@
 // time frames without it. `--plain-chrome` leaves out the two flags this runner adds for its
 // measurements (WebGPU's developer features: timestamps not rounded to 0.1 ms; the heap counted
 // exactly), to check they change nothing else. `--query` adds to every page's query: `gpu=false`
-// runs the pages without GPU timestamps (what timing the GPU costs each engine). `--keep-going`
-// records a run that failed and goes on (not when the bench computer goes away); `--fresh` starts
-// the report in --out anew instead of adding to it.
+// runs the pages without GPU timestamps (what timing the GPU costs each engine). `prewarm=true`
+// warms Integra's plain mesh pipelines before the loop. Both first-frame clocks include that time.
+// `--keep-going` records a failed run and continues while the bench computer is available.
+// `--fresh` starts a new report in --out.
 //
 // From the sandbox, with nothing installed on the bench computer (it has Chrome and node):
 //

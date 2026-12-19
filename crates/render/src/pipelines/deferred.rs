@@ -7,32 +7,53 @@ use super::{Builder, PipelineKey, startup};
 use std::rc::Rc as Shared;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc as Shared;
-use std::sync::LazyLock;
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(not(target_arch = "wasm32"))]
 type Factory<T> = Box<dyn FnOnce() -> T + Send + Sync>;
 #[cfg(target_arch = "wasm32")]
-type Factory<T> = Box<dyn FnOnce() -> T>;
+type Factory<T> = Box<dyn Fn() -> T>;
 
 pub(crate) type RenderPipeline = Deferred<wgpu::RenderPipeline>;
 pub(crate) type ComputePipeline = Deferred<wgpu::ComputePipeline>;
 
+struct Recipe<T> {
+    made: OnceLock<T>,
+    make: Mutex<Option<Factory<T>>>,
+}
+
 #[derive(Clone)]
-pub(crate) struct Deferred<T>(Shared<LazyLock<T, Factory<T>>>);
+pub(crate) struct Deferred<T>(Shared<Recipe<T>>);
 
 impl<T> Deferred<T> {
     pub(crate) fn new(make: Factory<T>) -> Self {
-        Self(Shared::new(LazyLock::new(make)))
+        Self(Shared::new(Recipe { made: OnceLock::new(), make: Mutex::new(Some(make)) }))
     }
 
     pub(crate) fn get(&self) -> Option<&T> {
-        LazyLock::get(&self.0)
+        self.0.made.get()
+    }
+
+    /// Selective warm-up works on the live cache. Only replay the descriptor in
+    /// the browser's first pass. Its stand-in must never enter the OnceLock.
+    pub(super) async fn warm(&self, pass: Option<&startup::Pass<'_>>, key: &PipelineKey) {
+        startup::pipeline_step(pass, key, || {
+            #[cfg(target_arch = "wasm32")]
+            if pass.is_some() {
+                if let Some(make) = self.0.make.lock().unwrap().as_ref() {
+                    drop(make());
+                }
+                return;
+            }
+            let _ = &**self;
+        })
+        .await;
     }
 
     pub(super) async fn prepare(self, builder: &Builder<'_>, key: &PipelineKey) -> Self {
         if builder.prewarm {
             startup::pipeline_step(builder.pass, key, || {
-                LazyLock::force(&self.0);
+                let _ = &*self;
             })
             .await;
         }
@@ -43,7 +64,10 @@ impl<T> Deferred<T> {
 impl<T> std::ops::Deref for Deferred<T> {
     type Target = T;
     fn deref(&self) -> &T {
-        LazyLock::force(&self.0)
+        self.0.made.get_or_init(|| {
+            let make = self.0.make.lock().unwrap().take().expect("unbuilt pipeline has a recipe");
+            make()
+        })
     }
 }
 

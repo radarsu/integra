@@ -436,7 +436,7 @@ pub(crate) struct PassPipelines<'a> {
     pub(crate) impostor: Option<&'a crate::RenderPipeline>,
 }
 
-impl PassPipelines<'_> {
+impl<'a> PassPipelines<'a> {
     /// No shading drawn.
     pub(crate) const NONE: PassPipelines<'static> = PassPipelines {
         merged_plain: None,
@@ -456,7 +456,7 @@ impl PassPipelines<'_> {
         impostor: None,
     };
 
-    fn of(&self, shading: Shading, merged: bool) -> Option<&crate::RenderPipeline> {
+    pub(crate) fn of(&self, shading: Shading, merged: bool) -> Option<&'a crate::RenderPipeline> {
         if merged {
             return match shading {
                 Shading::Plain => self.merged_plain,

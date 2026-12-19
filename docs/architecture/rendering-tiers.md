@@ -284,6 +284,14 @@ and everything written for a tier may use what it promises without checking agai
   `Renderer::new` and `Renderer::headless` prepare recipes for the selected passes. A first
   draw, dispatch or bundle recording creates each pipeline it binds, including its shader
   modules. Later draws share it. The first use of a new material or effect can therefore stall.
+  When only a few materials are known ahead of time, call
+  `renderer.prewarm_mesh_shadings(&[Shading::Bark, Shading::Foliage]).await` after installing
+  the desired settings. This prepares the installed mesh passes for those materials, including
+  their merged and depth variants where applicable. It skips pipelines already in the cache.
+  Chromium compiles the selected descriptors asynchronously before the live cache takes the
+  results. Sky, post-processing, culling and effects remain separate. The first foliage upload
+  or warm-up also submits the leaf texture bake. A replacement device repeats the bake if the
+  original renderer had prepared it.
   `Renderer::new_prewarmed` pays for the configured passes during loading. The game's
   `Renderer::new_preview` warms character rendering first and stages the world in two builds.
   Both warm the separate helpers, including culling, skinning, mipmaps and UI, and use

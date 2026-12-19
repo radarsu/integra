@@ -388,6 +388,18 @@ const POST: &[Source] = &[
 const MODULES: &[(&str, &[Tier], &[Source])] = &[
     ("mipmaps", BOTH, &[wgsl!("mipmaps.wgsl")]),
     (
+        "mesh directional clear",
+        BOTH,
+        // Keep the scene layout switches in the pipeline key, even though
+        // reachability drops their unused functions and texture declarations.
+        scene![
+            wgsl!("static_mesh.wgsl"),
+            wgsl!("static_mesh/packed.wgsl").when(When::Packed(true)),
+            wgsl!("static_mesh/unpacked.wgsl").when(When::Packed(false)),
+            wgsl!("mesh_directional.wgsl"),
+        ],
+    ),
+    (
         "mesh directional",
         BOTH,
         scene![@sources [wgsl!("indirect_fallback.wgsl"), wgsl!("lights_off.wgsl")],
@@ -670,6 +682,7 @@ fn assemble(tier: Tier, variant: Variant, label: &str, sources: &[Source]) -> As
     // Narrow the roots for the common plain geometry and final composite. Keep the
     // complete modules for prewarming and for the more elaborate materials and effects.
     let entries: Option<&[&str]> = match label {
+        "mesh directional clear" => Some(&["vs_plain", "vs_plain_merged", "fs_mesh_directional"]),
         "mesh plain" | "mesh directional" => Some(&[
             "vs_mesh",
             "vs_merged_plain",
@@ -824,6 +837,7 @@ mod tests {
             "static mesh",
             "mesh plain",
             "mesh directional",
+            "mesh directional clear",
             "post still",
             "model",
             "sky",

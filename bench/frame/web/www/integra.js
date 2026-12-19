@@ -11,10 +11,14 @@ export async function create({ canvas, width, height, count, motion, config, loo
   const path = params.get('path') ?? look.integra_path;
   const occlusion = (params.get('occlusion') ?? String(look.integra_occlusion_culling)) === 'true';
   const arena = await createArena(canvas, width, height, count, motion, config, path, occlusion, gpuTiming, look.sun, look.integra_exposure);
+  const created = performance.now();
+  const prewarm = params.get('prewarm') === 'true';
+  if (prewarm) await arena.prewarm();
+  const prewarmMs = prewarm ? performance.now() - created : 0;
   // Where the start goes: the module's compile and instantiation, then the renderer's set-up (its
   // ahead-of-time compiles, if any). First-use compiles are included in first_done_ms.
   const compiles = JSON.parse(arena.compiles());
-  const startup = { wasm_ms: loaded - begun, create_ms: performance.now() - loaded, compiles };
+  const startup = { wasm_ms: loaded - begun, create_ms: created - loaded, prewarm_ms: prewarmMs, compiles };
   let request = null;
   return {
     /** Call `callback(timestamp)` every animation frame until `stop`. */

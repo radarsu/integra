@@ -5,6 +5,7 @@
 //   index.html?engine=integra|three-mesh|three-instanced&count=16384&motion=static|orbit|dynamic|churn
 //             &config=lit|shadows[&warmup=3][&measure=15][&at=<t: draw the scene standing at t, no timing>]
 //             [&path=transient|retained][&occlusion=true|false]   (integra's, look.json's otherwise)
+//             [&prewarm=true: compile all installed plain mesh variants before timing the loop]
 //             [&gpu=false: no GPU timestamps, to see what timing the GPU costs each engine]
 //
 // Per frame: the rAF timestamp (`interval_ms` is the step between two), `cpu_ms` (the main thread's
@@ -35,21 +36,23 @@ try {
   // The drawing buffer is 1920×1080 whatever the window: the page is laid out at it, 1:1.
   canvas.width = WIDTH;
   canvas.height = HEIGHT;
-  const look = await (await fetch('look.json', { cache: 'no-store' })).json();
-  const setup = { canvas, width: WIDTH, height: HEIGHT, count, motion, config, look, params, idiom: engine, gpuTiming };
-  let e;
-  // three.js is handed the scene's JSON (integra makes the scene in Rust): its fetch and check, ms.
+  // Start the selected module, its data and the shared look in parallel. Navigation
+  // remains the start of both first-frame clocks, including all of these requests.
+  const three = engine === 'three-mesh' || engine === 'three-instanced';
+  if (!three && engine !== 'integra') throw new Error(`no engine ${engine}`);
   let sceneMs = null;
-  if (engine === 'integra') {
-    e = await (await import('./integra.js')).create(setup);
-  } else if (engine === 'three-mesh' || engine === 'three-instanced') {
-    const t0 = performance.now();
-    const scene = await load(count);
-    sceneMs = performance.now() - t0;
-    e = await (await import('./three-arena.js')).create({ ...setup, scene });
-  } else {
-    throw new Error(`no engine ${engine}`);
-  }
+  const sceneStart = performance.now();
+  const [module, look, scene] = await Promise.all([
+    three ? import('./three-arena.js') : import('./integra.js'),
+    fetch('look.json', { cache: 'no-store' }).then((response) => response.json()),
+    three ? load(count).then((scene) => {
+      sceneMs = performance.now() - sceneStart;
+      return scene;
+    }) : null,
+  ]);
+  const e = await module.create({
+    canvas, width: WIDTH, height: HEIGHT, count, motion, config, look, params, idiom: engine, gpuTiming, scene,
+  });
   const ready = performance.now();
 
   const ts = [];

@@ -433,6 +433,9 @@ impl Renderer {
     /// culled, except for [`Shading::Foliage`], which is seen from both sides). Draw it by naming
     /// the id in a [`MeshBatch`]; the id stays valid until [`Renderer::remove_mesh`].
     pub fn upload_mesh(&mut self, vertices: &[MeshVertex], indices: &[u32], shading: Shading) -> MeshId {
+        if shading == Shading::Foliage {
+            self.ensure_leaf_cards();
+        }
         self.meshes.upload(&self.device, &self.queue, vertices, indices, shading)
     }
 

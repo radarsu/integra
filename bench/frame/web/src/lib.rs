@@ -233,6 +233,11 @@ pub async fn create(
 
 #[wasm_bindgen]
 impl Arena {
+    /// Optional loading phase to exercise the renderer's selective warm-up.
+    pub async fn prewarm(&mut self) {
+        self.renderer.prewarm_mesh_shadings(&[Shading::Plain]).await;
+    }
+
     /// Draw the frame at `t` seconds, frame `frame` of the run (what `churn` removes and makes
     /// again): the objects moved and handed over, the frame rendered and presented. Answers the
     /// renderer's number for the frame (its frames drawn so far).
@@ -254,9 +259,9 @@ impl Arena {
         }
         let view = arena::camera(&self.scene, self.motion, t);
         let camera = Camera { eye: view.eye, target: view.target, fov_y: view.fov_y, near: view.near, far: view.far, up: Camera::UP };
-        let batches: Vec<MeshBatch> = match self.sets {
-            Some(sets) => sets.map(MeshBatch::Retained).to_vec(),
-            None => (0..2).map(|k| MeshBatch::Transient { mesh: self.meshes[k], instances: &self.lists[k] }).collect(),
+        let batches = match self.sets {
+            Some(sets) => sets.map(MeshBatch::Retained),
+            None => [0, 1].map(|k| MeshBatch::Transient { mesh: self.meshes[k], instances: &self.lists[k] }),
         };
         let frame = Frame {
             camera,

@@ -29,6 +29,9 @@ fn a_renderer_taking_over_draws_what_the_lost_one_held() {
     let ball = ball(&mut lost);
     let plain = cube_mesh(&mut lost, Shading::Plain);
     let bark = cube_mesh(&mut lost, Shading::Bark);
+    assert!(!lost.leaf_cards_ready);
+    let leaves = cube_mesh(&mut lost, Shading::Foliage);
+    assert!(lost.leaf_cards_ready);
     let worn = lost.weathering(&Weathering { wear: 0.8, ..Weathering::default() });
     let built = Built {
         pattern: Pattern::Masonry,
@@ -88,7 +91,13 @@ fn a_renderer_taking_over_draws_what_the_lost_one_held() {
         dissolve: ModelInstance::SOLID,
     };
     let models = [instance(ball)];
-    let batches = [MeshBatch::Retained(small), MeshBatch::Retained(barks), MeshBatch::Retained(wall)];
+    let plants = [placed(1.0, 0.5, 0.0)];
+    let batches = [
+        MeshBatch::Retained(small),
+        MeshBatch::Retained(barks),
+        MeshBatch::Retained(wall),
+        MeshBatch::Transient { mesh: leaves, instances: &plants },
+    ];
     let sets = [floor];
     let fields = [field];
     let scene = Frame {
@@ -107,6 +116,7 @@ fn a_renderer_taking_over_draws_what_the_lost_one_held() {
     let mut renderer = pollster::block_on(Renderer::headless(64, 64, settings)).expect("a second renderer");
     renderer.capture_errors();
     renderer.take_over(lost);
+    assert!(renderer.leaf_cards_ready);
     assert_eq!(renderer.restores(), 1);
     let after = renderer.render_image(&scene).expect("draws");
     write_images("RESTORE_IMAGES", &[("before", &before), ("after", &after)], 64, 64);

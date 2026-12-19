@@ -534,6 +534,60 @@ pub(crate) enum Pass {
     Blended,
 }
 
+impl Renderer {
+    /// Compile the installed static mesh passes for the given materials before they enter
+    /// view. Call during loading after choosing settings. This includes merged variants,
+    /// depth and shadow passes when available, and the leaf bake for [`Shading::Foliage`].
+    /// Repeated calls skip ready pipelines. Unrelated passes (sky, post, culling, effects)
+    /// still build on demand. See [`Self::new_prewarmed`] to warm the whole renderer.
+    ///
+    /// Yields between builds on the web. Chromium WebGPU also waits for asynchronous
+    /// pipeline compilation. This does not wait for submitted GPU work to finish.
+    pub async fn prewarm_mesh_shadings(&mut self, shadings: &[Shading]) {
+        if shadings.contains(&Shading::Foliage) && !self.leaf_cards_ready {
+            startup::step(|| self.ensure_leaf_cards()).await;
+        }
+        let mut selected = Vec::new();
+        for pass in [
+            Pass::Opaque { clear: true },
+            Pass::Opaque { clear: false },
+            Pass::Blended,
+            Pass::Shadow,
+            Pass::Prepass,
+            Pass::DepthFirst,
+        ] {
+            let pipelines = self.pipelines.mesh_passes(pass);
+            for &shading in shadings {
+                for merged in [false, true] {
+                    if let Some(pipeline) = pipelines.of(shading, merged)
+                        && pipeline.get().is_none()
+                        && !selected.contains(&pipeline)
+                    {
+                        selected.push(pipeline);
+                    }
+                }
+            }
+        }
+        if selected.is_empty() {
+            return;
+        }
+        let ahead = startup::Ahead::new(&self.device);
+        let (_, compiles) = startup::compiled_ahead(
+            ahead.as_deref(),
+            async |pass| {
+                for (key, pipeline) in &self.pipelines.cache {
+                    if selected.contains(&pipeline) {
+                        pipeline.warm(pass, key).await;
+                    }
+                }
+            },
+            || (),
+        )
+        .await;
+        self.compiles.extend(compiles);
+    }
+}
+
 impl Pipelines {
     /// [`PipelineSet::shader_bytes`].
     pub(crate) fn shader_bytes(&self) -> Vec<(&'static str, usize)> {

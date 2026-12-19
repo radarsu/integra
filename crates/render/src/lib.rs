@@ -616,6 +616,7 @@ pub struct Renderer {
     /// The frame's local lights, their clusters and hero shadows (lights.rs).
     local: lights::Local,
     view_a: wgpu::BindGroup,
+    leaf_cards_ready: bool,
     shadow_atlas: Tex,
     /// What static casters wrote into the shadow maps (`Settings::shadow_cache`).
     shadow_cache: Option<shadow_cache::ShadowCache>,
@@ -712,7 +713,7 @@ pub struct Renderer {
 impl Renderer {
     /// Prepare a full world at the adapter's supported settings. Each pipeline
     /// compiles once, when a draw first needs it. For interactive loading screens
-    /// see [Self::new_preview] or [Self::new_prewarmed].
+    /// see [Self::new_preview], [Self::new_prewarmed] or [Self::prewarm_mesh_shadings].
     pub async fn new(gpu: Gpu, settings: Settings) -> Renderer {
         Renderer::build(gpu, settings, true, false).await
     }
@@ -825,17 +826,13 @@ impl Renderer {
             (tier >= Tier::High).then(|| UniformBuffer::new(&device, "decals", decals::BLOCK_BYTES));
         let indirect = indirect::Indirect::new(&device, tier >= Tier::High, settings.probes);
         let local = lights::Local::new(&device, tier >= Tier::High, settings.hero_shadows > 0);
-        let leaf_cards = leaf_cards::LeafCards::new(&device, &queue, tier);
-        let view_a = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("view"),
-            layout: &layouts.view_a,
-            entries: &[
-                view_entry(&view_buffer),
-                wgpu::BindGroupEntry { binding: 1, resource: scene_buffer.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&leaf_cards.view) },
-                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Sampler(&leaf_cards.sampler) },
-            ],
-        });
+        let view_a = leaf_cards::depth_group(
+            &device,
+            &layouts.view_a,
+            &view_buffer,
+            &scene_buffer,
+            prewarm.then_some((&queue, tier)),
+        );
         let linear = |address: wgpu::AddressMode, aniso: u16| wgpu::SamplerDescriptor {
             address_mode_u: address,
             address_mode_v: address,
@@ -991,6 +988,7 @@ impl Renderer {
             indirect,
             local,
             view_a,
+            leaf_cards_ready: prewarm,
             shadow_cache,
             held_cascades: shadow::Held::default(),
             skin,

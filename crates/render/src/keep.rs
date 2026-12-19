@@ -46,6 +46,9 @@ impl Renderer {
     /// anything is uploaded to it. What was not kept is lost (see [`Renderer::restores`]).
     pub fn take_over(&mut self, lost: Renderer) {
         assert!(self.models.is_empty(), "a renderer takes over before anything is uploaded to it");
+        if lost.leaf_cards_ready {
+            self.ensure_leaf_cards();
+        }
         let Renderer {
             models,
             kept_models,

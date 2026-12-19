@@ -69,6 +69,7 @@ fn features_switched_off_cost_nothing() {
     // sharpen (a still under a render scale is upscaled). Everything else is
     // as a real-time renderer has it, and frames (not stills) are drawn.
     let mut renderer = pollster::block_on(Renderer::new_prewarmed(gpu, cheap));
+    assert!(renderer.leaf_cards_ready);
     let renderer = &mut renderer;
     renderer.capture_errors();
     let check_off = |renderer: &Renderer| {
@@ -333,6 +334,7 @@ fn first_draw_compiles_only_bound_pipelines() {
     assert_eq!((first.pipelines, first.shader_modules), (2, 2), "{:?}", r.shader_bytes());
     assert!(r.pipelines.sky_clear.get().is_none());
     assert!(r.pipelines.mesh_clear.get().is_some());
+    assert!(!r.leaf_cards_ready);
     let original = r.read_image().unwrap();
     let mesh = r.pipelines.mesh_clear.clone();
     r.draw(&scene).unwrap();
@@ -348,7 +350,7 @@ fn first_draw_compiles_only_bound_pipelines() {
     assert_eq!(original, r.read_image().unwrap());
     // Rebuilding with local lighting available must not reuse the directional-only
     // shader. With no lights in this frame, the result must still be identical.
-    assert!(r.shader_bytes().iter().any(|&(label, _)| label == "mesh directional"));
+    assert!(r.shader_bytes().iter().any(|&(label, _)| label == "mesh directional clear"));
     let composite = r.pipelines.composite[&r.format].still.clone();
     pollster::block_on(r.set_settings(Settings { lights: 4, ..settings }));
     assert_ne!(mesh, r.pipelines.mesh_clear);
@@ -370,5 +372,77 @@ fn first_draw_compiles_only_bound_pipelines() {
     scene.effects.lights = &lights;
     r.draw(&scene).unwrap();
     assert_eq!(lit, r.read_image().unwrap());
+    assert!(r.take_errors().is_empty());
+}
+
+#[test]
+fn directional_clear_matches_general_lighting_after_layout_changes() {
+    let settings = Settings {
+        packed_vertices: true,
+        ..all_off(Settings { image_samples: 1, lights: 0, shadow_resolution: 64, ..Settings::default() })
+    };
+    let Ok(mut r) = pollster::block_on(Renderer::headless(96, 64, settings)) else { return };
+    r.capture_errors();
+    let mesh = cube_mesh(&mut r, Shading::Plain);
+    let glossy = |x| {
+        let mut instance = placed(x, 1.0, 0.0);
+        instance.color[3] = 0.9;
+        instance
+    };
+    let set = r.upload_mesh_instances(mesh, &[glossy(-1.5), glossy(1.5)]);
+    let instances = [glossy(0.0)];
+    let meshes = [MeshBatch::Retained(set), MeshBatch::Transient { mesh, instances: &instances }];
+    let mut scene = Frame { meshes: &meshes, lighting: Lighting::studio(), ..frame(&[]) };
+    // Keep the fill lights and gradient reflections, but leave the sun off so
+    // toggling shadow bindings must preserve the frame and the clear pass.
+    scene.lighting.sun.intensity = 0.0;
+    r.draw(&scene).unwrap();
+    let original = r.read_image().unwrap();
+    let instanced = r.pipelines.mesh_clear.clone();
+    let merged = r.pipelines.merged_clear.clone();
+    assert!(instanced.get().is_some() && merged.get().is_some());
+    pollster::block_on(r.set_settings(Settings { shadows: true, ..settings }));
+    assert_ne!(instanced, r.pipelines.mesh_clear);
+    assert_ne!(merged, r.pipelines.merged_clear);
+    r.draw(&scene).unwrap();
+    assert_eq!(original, r.read_image().unwrap());
+    pollster::block_on(r.set_settings(Settings { lights: 4, ..settings }));
+    r.draw(&scene).unwrap();
+    assert_eq!(original, r.read_image().unwrap());
+    assert!(r.take_errors().is_empty());
+}
+
+#[test]
+fn selective_prewarm_reuses_the_live_mesh_pipelines() {
+    let settings = all_off(Settings { image_samples: 1, lights: 0, ..Settings::default() });
+    let Ok(mut r) = pollster::block_on(Renderer::headless(64, 64, settings)) else { return };
+    r.capture_errors();
+    // Load the sky and composite. No material has been drawn yet.
+    let scene = frame(&[]);
+    r.draw(&scene).unwrap();
+    let empty = r.read_image().unwrap();
+    let before = r.footprint();
+    pollster::block_on(r.prewarm_mesh_shadings(&[]));
+    assert_eq!(before, r.footprint());
+    pollster::block_on(r.prewarm_mesh_shadings(&[Shading::Bark, Shading::Bark]));
+    let warm = r.footprint();
+    assert!(warm.pipelines > before.pipelines);
+    assert!(r.pipelines.bark_main.as_ref().unwrap().get().is_some());
+    assert!(r.pipelines.mesh_clear.get().is_none());
+    assert!(r.pipelines.foliage_main.as_ref().unwrap().get().is_none());
+    assert!(!r.leaf_cards_ready);
+    let mesh = cube_mesh(&mut r, Shading::Bark);
+    let instances = [placed(0.0, 1.0, 0.0)];
+    let meshes = [MeshBatch::Transient { mesh, instances: &instances }];
+    r.draw(&Frame { meshes: &meshes, ..scene }).unwrap();
+    assert_ne!(empty, r.read_image().unwrap());
+    assert_eq!(warm, r.footprint());
+    pollster::block_on(r.prewarm_mesh_shadings(&[Shading::Bark]));
+    assert_eq!(warm, r.footprint());
+    pollster::block_on(r.prewarm_mesh_shadings(&[Shading::Foliage]));
+    assert!(r.leaf_cards_ready);
+    let depth = r.view_a.clone();
+    cube_mesh(&mut r, Shading::Foliage);
+    assert_eq!(depth, r.view_a);
     assert!(r.take_errors().is_empty());
 }

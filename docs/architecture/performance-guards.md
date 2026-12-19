@@ -152,6 +152,14 @@ with the original scene math. The browser now reports both first submission
 For native Bevy the report keeps both first present and a separate estimate of the first
 complete picture, when its pipeline queue has drained.
 
+The [next WebGPU comparison](../../bench/optimizations/frame-web-followup.md) uses
+all six orders of the old renderer, the updated renderer and instanced three.js. With
+16,384 moving objects, deferring leaf baking and specializing plain meshes helped cut
+the median first queue callback from 1,050 to 762 ms. Three.js took 759 ms, with wide
+variation. Integra led on camera-only mean interval and on p95 for 1,024 moving objects.
+Three.js still led on camera-only p95. The frame arena's `--query prewarm=true` prepares
+plain mesh pipelines during loading and counts that time in both first-frame clocks.
+
 **Characters in a town.** `physics.character` (the game's case: it runs with the game) walks 64
 walkers for 300 ticks through the wood city's town as the game plans and builds it, each on a
 fixed script of runs, turns and jumps with the game's walker and tuning. integra sweeps each

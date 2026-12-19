@@ -1,5 +1,8 @@
 # First frame and steady rendering
 
+The [next WebGPU study](frame-web-followup.md) measures the subsequent renderer
+against instanced three.js and explains how to prewarm selected materials.
+
 Session `sushi-r9gu`, following `jewel-vync`. Baseline Integra `20d35ab`.
 At 16,384 moving objects the original renderer prepared 55 pipelines before its first draw.
 The measured scene uses two render pipelines. Creating only the pipelines used by the frame

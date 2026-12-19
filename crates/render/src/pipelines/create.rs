@@ -99,6 +99,7 @@ pub(crate) async fn create_pipelines(
     for label in ["scene", "static mesh", "model", "sky", "post"]
         .into_iter()
         .chain((!prewarm).then_some([plain_label, "post still"]).into_iter().flatten())
+        .chain((!prewarm && want.directional_only && !variant.flat).then_some("mesh directional clear"))
         .chain(world.then_some("blades"))
         .chain(rest.then_some(rest_shaders).into_iter().flatten())
         .chain((rest && want.weather).then_some("weather"))
@@ -130,6 +131,10 @@ pub(crate) async fn create_pipelines(
     let scene_module = shaders["scene"].clone();
     let mesh_module = shaders["static mesh"].clone();
     let plain = shaders.get(plain_label).unwrap_or(&mesh_module);
+    let (clear, clear_vertex, clear_merged, clear_fragment) = match shaders.get("mesh directional clear") {
+        Some(shader) => (shader, "vs_plain", "vs_plain_merged", "fs_mesh_directional"),
+        None => (plain, "vs_mesh", "vs_merged_plain", "fs_mesh_clear"),
+    };
     let model_module = shaders["model"].clone();
     let sky_module = shaders["sky"].clone();
     let post_module = shaders["post"].clone();
@@ -484,9 +489,9 @@ pub(crate) async fn create_pipelines(
             b.pipeline(spec(
                 "merged static mesh clear",
                 &scene_main,
-                plain,
-                "vs_merged_plain",
-                Some("fs_mesh_clear"),
+                clear,
+                clear_merged,
+                Some(clear_fragment),
                 merged_plain,
                 back,
                 main,
@@ -681,9 +686,9 @@ pub(crate) async fn create_pipelines(
             b.pipeline(spec(
                 "static mesh clear",
                 &scene_main,
-                plain,
-                "vs_mesh",
-                Some("fs_mesh_clear"),
+                clear,
+                clear_vertex,
+                Some(clear_fragment),
                 meshes,
                 back,
                 main,
