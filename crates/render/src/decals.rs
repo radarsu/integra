@@ -240,38 +240,78 @@ fn glow(glow: [f32; 3]) -> u32 {
 /// Every set of decals, and what was drawn last.
 pub(crate) struct Decals {
     sets: Vec<Option<Vec<Decal>>>,
+    /// Total decals across all live sets: skips gathering and 8 KB bin clears when 0.
+    active: usize,
+    /// Whether the GPU block currently holds `info.x == 0` (buffer starts zero-initialized).
+    last_empty: bool,
     block: Box<Block>,
     scratch: Vec<(f32, usize, usize)>,
 }
 
 impl Decals {
     pub(crate) fn new() -> Decals {
-        Decals { sets: Vec::new(), block: Box::new(Block::zeroed()), scratch: Vec::new() }
+        Decals { sets: Vec::new(), active: 0, last_empty: true, block: Box::new(Block::zeroed()), scratch: Vec::new() }
     }
 
     pub(crate) fn add(&mut self, decals: &[Decal]) -> DecalsId {
+        self.active += decals.len();
         self.sets.push(Some(decals.to_vec()));
         DecalsId(self.sets.len() - 1)
     }
 
     pub(crate) fn replace(&mut self, id: DecalsId, decals: &[Decal]) {
         if let Some(Some(set)) = self.sets.get_mut(id.0) {
+            self.active = self.active - set.len() + decals.len();
             set.clear();
             set.extend_from_slice(decals);
         }
     }
 
     pub(crate) fn remove(&mut self, id: DecalsId) {
-        if let Some(set) = self.sets.get_mut(id.0) {
-            *set = None;
+        if let Some(slot) = self.sets.get_mut(id.0)
+            && let Some(set) = slot.take()
+        {
+            self.active -= set.len();
         }
+    }
+
+    /// Update `buffer` for `eye` and `frame`: when no decals are drawn and the GPU already holds
+    /// count 0, skips the 8 KB bin clear, 28.7 KB byte diff and GPU upload completely.
+    pub(crate) fn prepare_into(
+        &mut self,
+        queue: &wgpu::Queue,
+        buffer: &mut crate::UniformBuffer,
+        eye: [f32; 3],
+        frame: &[Decal],
+    ) {
+        let drawn = if self.active == 0 && frame.is_empty() { 0 } else { self.gather(eye, frame) };
+        if drawn == 0 {
+            if !self.last_empty {
+                self.block.info = [0.0; 4];
+                buffer.write(queue, 0, bytemuck::bytes_of(&self.block.info));
+                self.last_empty = true;
+            }
+            return;
+        }
+        self.last_empty = false;
+        let used = std::mem::offset_of!(Block, decals) + drawn * size_of::<Entry>();
+        buffer.write(queue, 0, &bytemuck::bytes_of(&*self.block)[..used]);
     }
 
     /// The block to draw from `eye` with: the nearest decals, binned round it, the frame's own
     /// (`frame`: an effect's marks, [`Vfx::decals`](crate::Vfx::decals)) with them. Where more are
     /// near than are drawn, the frame's nearest are drawn first and the nearest of those placed
     /// fill what is left; the frame's are laid over those placed.
+    #[cfg(test)]
     pub(crate) fn prepare(&mut self, eye: [f32; 3], frame: &[Decal]) -> &[u8] {
+        let drawn = self.gather(eye, frame);
+        if drawn == 0 {
+            self.block.info = [0.0, CELL, 0.0, 0.0];
+        }
+        bytemuck::bytes_of(&*self.block)
+    }
+
+    fn gather(&mut self, eye: [f32; 3], frame: &[Decal]) -> usize {
         let half = GRID as f32 * CELL * 0.5;
         let corner = [(eye[0] / CELL).round() * CELL - half, (eye[2] / CELL).round() * CELL - half];
         let away = |d: &Decal| {
@@ -298,6 +338,9 @@ impl Decals {
         }
         let placed = nearest(&mut self.scratch[theirs..], MAX_DRAWN - theirs);
         self.scratch.truncate(theirs + placed);
+        if self.scratch.is_empty() {
+            return 0;
+        }
         // Laid in the order they were placed, as when all are drawn: decals over each other are
         // laid one over the other in their slots' order, which would otherwise follow the
         // camera's every move.
@@ -319,8 +362,9 @@ impl Decals {
                 }
             }
         }
-        block.info = [self.scratch.len() as f32, CELL, corner[0], corner[1]];
-        bytemuck::bytes_of(block)
+        let drawn = self.scratch.len();
+        block.info = [drawn as f32, CELL, corner[0], corner[1]];
+        drawn
     }
 }
 

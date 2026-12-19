@@ -50,7 +50,7 @@ use integra_math::vec::dot;
 
 use crate::gpu::{Tex, UniformBuffer};
 use crate::math::{Mat4, Vec3};
-use crate::pipelines::{Builder, PipelineKey, Shader};
+use crate::pipelines::{Builder, DepthTest, PipelineSpec, Shader, Target};
 
 /// Its shader module's label (`tier.rs`).
 pub(crate) const MODULE: &str = "clouds";
@@ -83,43 +83,27 @@ pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// The march into the half-resolution target (`fs_clouds`): no depth, one sample.
-pub(crate) async fn march_pipeline(b: &Builder<'_>, layout: &wgpu::PipelineLayout, module: &Shader) -> wgpu::RenderPipeline {
-    let key = PipelineKey {
-        label: "cloud march".to_string(),
-        vertex: "vs_clouds".to_string(),
-        fragment: Some("fs_clouds".to_string()),
-        samples: 1,
-        color: Some(FORMAT),
-        depth: None,
-        source: module.source,
-        module: module.variant,
-    };
-    b.reuse_or(key, async |key| {
-        crate::startup::pipeline_step(b.pass, key, || {
-            b.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("cloud march"),
-                layout: Some(layout),
-                vertex: wgpu::VertexState {
-                    module: &module.module,
-                    entry_point: Some("vs_clouds"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module.module,
-                    entry_point: Some("fs_clouds"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState { format: FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        })
-        .await
+/// The march into the half-resolution target (no depth, one sample).
+pub(crate) async fn march_pipeline(
+    b: &Builder<'_>,
+    layout: &wgpu::PipelineLayout,
+    module: &Shader,
+) -> crate::RenderPipeline {
+    b.pipeline(PipelineSpec {
+        label: "cloud march",
+        layout,
+        module,
+        vertex: "vs_clouds",
+        fragment: Some("fs_clouds"),
+        buffers: &[],
+        cull: None,
+        target: Target { color: Some(FORMAT), depth: None, samples: 1, shadow: false },
+        depth_write: false,
+        depth_test: DepthTest::Always,
+        blend: None,
+        color_writes: wgpu::ColorWrites::ALL,
+        alpha_to_coverage: false,
+        strip: false,
     })
     .await
 }

@@ -16,14 +16,15 @@ const FORMATS: [wgpu::TextureFormat; 3] =
 
 pub(crate) struct Mipmaps {
     tier: Tier,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     layout: wgpu::BindGroupLayout,
-    pipeline: wgpu::RenderPipeline,
+    pipeline: std::cell::OnceCell<wgpu::RenderPipeline>,
     sampler: wgpu::Sampler,
     /// An impostor atlas's levels: their sources' layout and the pipeline (`covered_levels`).
     covered: std::cell::OnceCell<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
 }
 impl Mipmaps {
-    pub(crate) fn new(device: &wgpu::Device, tier: Tier) -> Self {
+    pub(crate) fn new(device: &wgpu::Device, tier: Tier, pipeline_cache: Option<wgpu::PipelineCache>) -> Self {
         let mut entries: Vec<_> = (0..3)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -52,36 +53,48 @@ impl Mipmaps {
             label: Some("mipmap sources"),
             entries: &entries,
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("mipmaps"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
-        let shader = crate::tier::shader_module(device, tier, "mipmaps", crate::Variant::FULL);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("surface mipmaps"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_mip"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_mip"),
-                compilation_options: Default::default(),
-                targets: &FORMATS.map(|format| {
-                    Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })
+        Self {
+            tier,
+            pipeline_cache,
+            layout,
+            pipeline: std::cell::OnceCell::new(),
+            sampler,
+            covered: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn surface_pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.pipeline.get_or_init(|| {
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("mipmaps"),
+                bind_group_layouts: &[Some(&self.layout)],
+                immediate_size: 0,
+            });
+            let shader = crate::tier::shader_module(device, self.tier, "mipmaps", crate::Variant::FULL);
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("surface mipmaps"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_mip"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_mip"),
+                    compilation_options: Default::default(),
+                    targets: &FORMATS.map(|format| {
+                        Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })
+                    }),
                 }),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        Self { tier, layout, pipeline, sampler, covered: std::cell::OnceCell::new() }
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: self.pipeline_cache.as_ref(),
+            })
+        })
     }
 
     /// Fill levels 1.. of an impostor's atlas (`[albedo, detail]`, impostor.rs's formats, square
@@ -256,7 +269,7 @@ impl Mipmaps {
                     color_attachments: &attachments,
                     ..Default::default()
                 });
-                pass.set_pipeline(&self.pipeline);
+                pass.set_pipeline(self.surface_pipeline(device));
                 pass.set_bind_group(0, &group, &[]);
                 // The vertex range names the source level (see mipmaps.wgsl).
                 pass.draw(3 * (level - 1)..3 * level, 0..1);
@@ -419,7 +432,7 @@ mod tests {
         };
         let (device, queue) = (&gpu.device, &gpu.queue);
         for tier in [Tier::High, Tier::Fallback] {
-            let filter = Mipmaps::new(device, tier);
+            let filter = Mipmaps::new(device, tier, gpu.pipeline_cache.clone());
             for coherent in [false, true] {
                 for (width, height) in [(1, 1), (2, 2), (8, 8), (6, 10), (7, 5), (31, 17), (1, 9), (9, 1)] {
                     let bytes = (width * height * 4) as usize;

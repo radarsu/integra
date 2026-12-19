@@ -51,7 +51,8 @@ fn reference_pipelines(renderer: &Renderer) -> Pipelines {
         immediate_size: 0,
     });
     let empty = HashMap::new();
-    let builder = Builder { device, old: &empty, new: RefCell::default(), pass: None };
+    let builder =
+        Builder { device, prewarm: false, pipeline_cache: None, old: &empty, new: RefCell::default(), pass: None };
     let shader = &p.shaders["static mesh"];
     let spec = |label, layout, vertex, fragment, color, shadow| PipelineSpec {
         label,

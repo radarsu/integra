@@ -115,9 +115,9 @@ the results), at 1k to 64k objects, uncapped and at vsync. Per frame: the interv
 presented frames, the frame's CPU work and its GPU time from each engine's own timestamp queries;
 per run mean, p50, p95, p99, max and the frames over 16.7 and 33.3 ms. A fresh page or process per
 run, 3 s of warm-up, 15 s measured, engines interleaved over 3 repetitions, each run under `quiet`
-and only while nothing else times on the bench computer (the two runners take turns there). In
-every engine integra keeps what it cannot switch off (an HDR target, its sky, its composite pass),
-so it draws at least what the competitor draws. Both runners keep their state in the bench
+and only while nothing else times on the bench computer (the two runners take turns there).
+Integra keeps its HDR target, sky lighting and composite pass. A constant sky can now be drawn
+by the target clear. Both runners keep their state in the bench
 computer's home folder, `FRAME_ARENA_HOME` (Windows). Neither runner is a guard yet: they are run by
 hand, and each run's `report.json` and `report.md` name the machine, the versions and every caveat.
 
@@ -131,17 +131,26 @@ p95 in ms:
 | dynamic | 1.63 / 2.19 | 2.62 / 3.60 | 104 / 134 | 1.86 / 2.28 | 5.37 / 6.43 |
 | churn | 1.69 / 2.31 | 2.79 / 4.01 | 120 / 153 | 2.01 / 2.53 | 6.79 / 8.34 |
 
-Natively integra is 2.4–6× Bevy's frame on every motion, count and config, p95 included (Bevy's
-render world alone costs about 2.2 ms a frame at any count; it spends 3–5 cores, integra one). In
-the browser it is 45–93× three.js written a Mesh an object, but against instanced three.js 0.77×
-(1024 objects) to 2.0× (65536) with objects moving and 0.79× in `orbit`, where both are GPU-bound
-and integra's sky and composite passes cost more than three's whole frame saves; most of its lead
-there is the page's own work (the poses in Rust against JavaScript), the renderers' main-thread
-work being about equal. Each engine's p95 follows its mean (1.2–1.6× it); garbage collection
-was at most 1.2% of three's main thread. `static` is not a drawing figure: integra composites the
-image it kept when nothing changed. integra loses its first frame everywhere: 1.2 s against Bevy's
-0.5 s natively, 16–19 s against three's 3 s in the browser, building every pipeline it has (55,
-853 KB of WGSL) before it draws one.
+In that run, native Integra was 2.4–6× as fast as Bevy across the measured cases, including p95.
+Bevy's render world took about 2.2 ms a frame at every count. Bevy used 3–5 cores and Integra
+used one. In the browser Integra ran at 45–93× the rate of three.js with a Mesh per object.
+Against instanced three.js the ratio ranged from 0.77× at 1,024 moving objects to 2.0× at
+65,536. Most of the lead in large moving scenes came from calculating poses in Rust instead of
+JavaScript. The two renderers spent about the same time on the main thread. With only the
+camera moving, both were GPU-bound and Integra ran at 0.79× the rate of three.js. Its sky and
+composite passes were significant costs. In `static`, Integra composites the saved image.
+
+The original browser build compiled 55 pipelines before drawing. The first frame took
+16–19 s against three.js's 3 s in the browser and 1.2 s against Bevy's 0.5 s natively.
+
+The [startup follow-up](../../bench/optimizations/frame-startup.md) compares both Integra
+builds on a different machine (RTX 5080 Laptop). At 16,384 moving objects, deferring unused
+pipelines and simplifying setup cut the median first native present from 1,484 to 625 ms
+with the original scene math. The browser now reports both first submission
+(`first_frame_ms`, 20,954 to 449 ms) and the queue completion callback
+(`first_done_ms`, 21,856 to 736 ms), measured from navigation. Neither measures scanout.
+For native Bevy the report keeps both first present and a separate estimate of the first
+complete picture, when its pipeline queue has drained.
 
 **Characters in a town.** `physics.character` (the game's case: it runs with the game) walks 64
 walkers for 300 ticks through the wood city's town as the game plans and builds it, each on a

@@ -418,22 +418,22 @@ pub(crate) enum Layer {
 
 /// The pipelines of one pass, by shading; `None` where a shading takes no part in that pass.
 pub(crate) struct PassPipelines<'a> {
-    pub(crate) merged_plain: Option<&'a wgpu::RenderPipeline>,
+    pub(crate) merged_plain: Option<&'a crate::RenderPipeline>,
     /// Whether `merged_plain` reads the positions stream alone ([`VertexLayouts::merged_plain_positions`]).
     pub(crate) merged_positions: bool,
-    pub(crate) merged_ground: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) merged_stone: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) plain: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) ground: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) bark: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) stone: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) foliage: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) textured: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) layered: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) water: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) fall: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) built: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) impostor: Option<&'a wgpu::RenderPipeline>,
+    pub(crate) merged_ground: Option<&'a crate::RenderPipeline>,
+    pub(crate) merged_stone: Option<&'a crate::RenderPipeline>,
+    pub(crate) plain: Option<&'a crate::RenderPipeline>,
+    pub(crate) ground: Option<&'a crate::RenderPipeline>,
+    pub(crate) bark: Option<&'a crate::RenderPipeline>,
+    pub(crate) stone: Option<&'a crate::RenderPipeline>,
+    pub(crate) foliage: Option<&'a crate::RenderPipeline>,
+    pub(crate) textured: Option<&'a crate::RenderPipeline>,
+    pub(crate) layered: Option<&'a crate::RenderPipeline>,
+    pub(crate) water: Option<&'a crate::RenderPipeline>,
+    pub(crate) fall: Option<&'a crate::RenderPipeline>,
+    pub(crate) built: Option<&'a crate::RenderPipeline>,
+    pub(crate) impostor: Option<&'a crate::RenderPipeline>,
 }
 
 impl PassPipelines<'_> {
@@ -456,7 +456,7 @@ impl PassPipelines<'_> {
         impostor: None,
     };
 
-    fn of(&self, shading: Shading, merged: bool) -> Option<&wgpu::RenderPipeline> {
+    fn of(&self, shading: Shading, merged: bool) -> Option<&crate::RenderPipeline> {
         if merged {
             return match shading {
                 Shading::Plain => self.merged_plain,
@@ -526,7 +526,7 @@ pub(crate) struct StaticMeshes {
     /// The camera's depth-first draws (`Pass::DepthFirst`), recorded as `main_bundle` is.
     first_bundle: Option<MeshBundle>,
     /// GPU-driven culling, at `High` (cull.rs).
-    culling: Option<Culling>,
+    pub(crate) culling: Option<Culling>,
     /// Per impostor, textured or layered mesh, what its pipelines bind as group 1: an impostor's
     /// atlas, a scan's surface maps (with their views, for [`StaticMeshes::walk`]).
     groups: std::collections::HashMap<usize, MeshGroup>,
@@ -565,8 +565,11 @@ struct MeshBundle {
     /// What it records, as a fingerprint (draw.rs `bundle_key`): every draw's pipeline, buffers,
     /// ranges and group, the scene's group, the attachments' format and samples, the sky.
     key: u64,
-    sky: Option<wgpu::RenderPipeline>,
-    bundle: wgpu::RenderBundle,
+    sky: Option<crate::RenderPipeline>,
+    /// Baked only once the exact same command list appears two frames in a row (2-frame
+    /// hysteresis), so moving cameras whose merged CPU ranges change every frame never create and
+    /// destroy throwaway `GPURenderBundle`s.
+    bundle: Option<wgpu::RenderBundle>,
 }
 
 /// How far wind may move a vertex beyond its mesh's bounds, metres: what culling adds to every
@@ -680,6 +683,57 @@ pub fn cull_instances(
     }
     // SAFETY: the first `kept` slots past `start` were written above (`kept` ≤ `instances.len()`,
     // the capacity reserved).
+    unsafe { out.set_len(start + kept) };
+}
+
+/// Vectorized single-frustum [`cull_instances`]: tests 4 instances per SIMD packet via
+/// [`crate::Frustum::intersects_spheres4`], bulk-copies all 4 (320 B) when every lane passes,
+/// skips writes completely when all 4 fail, and avoids the local-centre matrix multiply when the
+/// mesh is centred at the origin.
+pub(crate) fn cull_instances_frustum(
+    instances: &[MeshInstance],
+    bounds: ([f32; 3], f32),
+    frustum: &crate::Frustum,
+    out: &mut Vec<MeshInstance>,
+) {
+    let (centre, radius) = bounds;
+    let centered = centre == [0.0; 3];
+    out.reserve(instances.len());
+    let start = out.len();
+    let spare = &mut out.spare_capacity_mut()[..instances.len()];
+    let mut kept = 0usize;
+    let (chunks, tail) = instances.as_chunks::<4>();
+    for chunk in chunks {
+        let spheres: [[f32; 4]; 4] = std::array::from_fn(|k| {
+            if !centered {
+                let ([x, y, z], r) = instance_sphere(&chunk[k], bounds);
+                return [x, y, z, r];
+            }
+            let t = &chunk[k].transform;
+            let scale = (t[0][0] * t[0][0] + t[0][1] * t[0][1] + t[0][2] * t[0][2]).sqrt();
+            [t[3][0], t[3][1], t[3][2], radius * scale + SWAY_MARGIN]
+        });
+        let mask = frustum.intersects_spheres4(&spheres);
+        if mask == 0xF {
+            // SAFETY: `kept + 4 <= instances.len()` because at most 4 items are kept per 4-chunk.
+            unsafe {
+                std::ptr::copy_nonoverlapping(chunk.as_ptr(), spare.as_mut_ptr().add(kept) as *mut MeshInstance, 4);
+            }
+            kept += 4;
+        } else if mask != 0 {
+            for k in 0..4 {
+                spare[kept].write(chunk[k]);
+                kept += ((mask >> k) & 1) as usize;
+            }
+        }
+    }
+    for instance in tail {
+        let (world, r) = instance_sphere(instance, bounds);
+        let keep = frustum.intersects_sphere(world, r);
+        spare[kept].write(*instance);
+        kept += keep as usize;
+    }
+    // SAFETY: the first `kept` slots past `start` were written above (`kept` <= `instances.len()`).
     unsafe { out.set_len(start + kept) };
 }
 

@@ -281,14 +281,25 @@ and everything written for a tier may use what it promises without checking agai
   bindings name a texel-sized stand-in that nothing samples), its passes not encoded
   (`Renderer::footprint` counts what is held, the shader bytes and bindings too, and a test checks
   the all-off renderer against it).
-  Pipelines are built per `Want` (multisampling, the world's passes, each feature) through a cache
-  keyed by what tells pipelines apart, so a change compiles only the pipelines it changes,
-  reuses every shader module, and drops what is no longer used; until a build is installed a
-  feature switched on is simply not drawn. One `Want` follows the scene rather than a setting:
+  `Renderer::new` and `Renderer::headless` prepare recipes for the selected passes. A first
+  draw, dispatch or bundle recording creates each pipeline it binds, including its shader
+  modules. Later draws share it. The first use of a new material or effect can therefore stall.
+  `Renderer::new_prewarmed` pays for the configured passes during loading. The game's
+  `Renderer::new_preview` warms character rendering first and stages the world in two builds.
+  Both warm the separate helpers, including culling, skinning, mipmaps and UI, and use
+  Chromium's asynchronous compilation path for the main render and VFX compute pipelines.
+  `footprint()` counts realized render pipelines in the main and shadow caches and assembled
+  modules. It excludes pending recipes and separately managed helpers. See the
+  [startup measurements and trade-offs](../../bench/optimizations/frame-startup.md).
+
+  A `Want` describes multisampling, the world's passes and each feature. Builds reuse matching
+  recipes and compiled pipelines by key, including the shader source and variant. A newly
+  enabled feature becomes available when its build is installed. One `Want` follows the scene
+  rather than a setting:
   layered scans (`Shading::Layered`, `Renderer::upload_layered_mesh`: a scan's maps with an
   overlay at UVs of its own) have a group layout, entry points and pipelines of their own, built
-  with the first layered mesh (the renderer runs that build itself: natively at once, in a browser
-  compiled ahead in the background) and with the world's passes from then on, so the
+  with the first layered mesh (the renderer runs that build itself, with background compilation
+  in a prewarmed browser renderer) and with the world's passes from then on, so the
   single-layer textured scans bind, interpolate and compile exactly what they did and a world
   without one builds none. Their fragment stage sees 16 sampled textures at `High` with every
   feature on (WebGPU's default per-stage limit; a textured one 13): a texture more in the scene's

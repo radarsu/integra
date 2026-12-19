@@ -22,6 +22,7 @@ impl StaticMeshes {
         queue: &wgpu::Queue,
         batches: &[MeshBatch],
         views: &[MeshView],
+        has_prepass: bool,
         camera: CullCamera,
     ) {
         let mut order = std::mem::take(&mut self.order_scratch);
@@ -29,10 +30,11 @@ impl StaticMeshes {
         self.depth_eye = camera.depth_eye;
         // Per batch, its index among the sets culled on the GPU this frame.
         let mut culled = vec![None; batches.len()];
+        let gpu_slots = views.len() + usize::from(has_prepass);
         if let Some(culling) = &mut self.culling {
             // What earlier frames counted, before this one takes a readback of its own.
             culling.collect(device);
-            culling.begin(views.len() + 1, camera);
+            culling.begin(gpu_slots, has_prepass, camera);
         }
         self.packed.clear();
         self.buckets.clear();
@@ -154,9 +156,13 @@ impl StaticMeshes {
             }
         }
         if let Some(culling) = &mut self.culling {
-            let mut slots = views.to_vec();
-            slots.push(views[0]);
-            culling.finish(device, queue, &slots, SWAY_MARGIN);
+            if has_prepass {
+                let mut slots = views.to_vec();
+                slots.push(views[0]);
+                culling.finish(device, queue, &slots, SWAY_MARGIN);
+            } else {
+                culling.finish(device, queue, views, SWAY_MARGIN);
+            }
         }
         // The camera's and the prepass's draws by shading, occluders first and the ground last
         // ([`Shading::draw_rank`]), each in the caller's order; the depth-only
@@ -177,8 +183,12 @@ impl StaticMeshes {
         let two_phase = self.two_phase_occlusion();
         self.draws.resize_with(views.len() + 2, Vec::new);
         let (draws, retry) = self.draws.split_at_mut(prepass + 1);
+        if !has_prepass {
+            draws[prepass].clear();
+        }
+        let active_views = views.len() + usize::from(has_prepass);
         let mut camera_ranges: Vec<Option<Range<u32>>> = vec![None; batches.len()];
-        for (v, list) in draws.iter_mut().enumerate() {
+        for (v, list) in draws[..active_views].iter_mut().enumerate() {
             list.clear();
             let view = &views[if v == prepass { 0 } else { v }];
             let order = if v == 0 || v == prepass { &self.order } else { &self.by_mesh };
@@ -214,7 +224,7 @@ impl StaticMeshes {
                             continue;
                         }
                         let start = self.packed.len() as u32;
-                        cull_instances(instances, self.bounds[mesh], |c, r| view.sees(c, r), &mut self.packed);
+                        view.cull_instances(instances, self.bounds[mesh], &mut self.packed);
                         let end = self.packed.len() as u32;
                         if end > start {
                             camera_ranges[index] = Some(start..end);

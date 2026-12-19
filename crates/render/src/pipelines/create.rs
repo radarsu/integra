@@ -23,6 +23,8 @@ pub(crate) async fn create_pipelines(
     format: wgpu::TextureFormat,
     previous: Option<&Pipelines>,
     pass: Option<&startup::Pass<'_>>,
+    prewarm: bool,
+    pipeline_cache: Option<&wgpu::PipelineCache>,
 ) -> Pipelines {
     let world = want.world;
     // What the world's first frame does not need (`Want::whole`): built once that frame is drawn.
@@ -33,8 +35,14 @@ pub(crate) async fn create_pipelines(
     // The Flat path's shader variants share nothing with the others.
     let variant = want.variant(caps.tier);
     let empty = PipelineCache::new();
-    let b =
-        Builder { device, old: previous.map_or(&empty, |p| &p.cache), new: RefCell::new(PipelineCache::new()), pass };
+    let b = Builder {
+        device,
+        prewarm,
+        pipeline_cache,
+        old: previous.map_or(&empty, |p| &p.cache),
+        new: RefCell::new(PipelineCache::new()),
+        pass,
+    };
     let pipeline_layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some(label),
@@ -87,8 +95,10 @@ pub(crate) async fn create_pipelines(
     let previous_shaders = previous.map(|p| p.shaders.clone()).unwrap_or_default();
     let mut shaders: HashMap<&'static str, Shader> = HashMap::new();
     let rest_shaders = ["guides", "particles", "effects", "vfx"];
+    let plain_label = if want.directional_only { "mesh directional" } else { "mesh plain" };
     for label in ["scene", "static mesh", "model", "sky", "post"]
         .into_iter()
+        .chain((!prewarm).then_some([plain_label, "post still"]).into_iter().flatten())
         .chain(world.then_some("blades"))
         .chain(rest.then_some(rest_shaders).into_iter().flatten())
         .chain((rest && want.weather).then_some("weather"))
@@ -103,14 +113,23 @@ pub(crate) async fn create_pipelines(
         let shader = match previous_shaders.get(label) {
             Some(shader) if shader.variant == variant => shader.clone(),
             _ => {
-                let (module, bytes) = startup::step(|| tier::sized_shader_module(device, caps.tier, label, variant)).await;
-                Shader { module, source: label, variant, bytes }
+                let device = device.clone();
+                let module =
+                    Deferred::new(Box::new(move || tier::sized_shader_module(&device, caps.tier, label, variant)));
+                if prewarm {
+                    startup::step(|| {
+                        let _ = &*module;
+                    })
+                    .await;
+                }
+                Shader { module, source: label, variant }
             }
         };
         shaders.insert(label, shader);
     }
     let scene_module = shaders["scene"].clone();
     let mesh_module = shaders["static mesh"].clone();
+    let plain = shaders.get(plain_label).unwrap_or(&mesh_module);
     let model_module = shaders["model"].clone();
     let sky_module = shaders["sky"].clone();
     let post_module = shaders["post"].clone();
@@ -247,7 +266,13 @@ pub(crate) async fn create_pipelines(
     let strand_points = &strand_buffers[..];
 
     let post_target = if caps.float { FLOAT_FORMAT } else { caps.hdr };
-    let full = async |fragment, format| b.full(&post_layout, &post_module, fragment, format).await;
+    let full = async |fragment, format| {
+        let module = match fragment {
+            "fs_composite_still" => shaders.get("post still").unwrap_or(&post_module),
+            _ => &post_module,
+        };
+        b.full(&post_layout, module, fragment, format).await
+    };
     let mut composite = HashMap::new();
     let formats: Vec<_> = previous.map(|p| p.composite.keys().copied().collect()).unwrap_or_default();
     for format in formats.into_iter().chain([format]) {
@@ -303,9 +328,9 @@ pub(crate) async fn create_pipelines(
                     let step_layout = pipeline_layout("vfx sim step", &[Some(&l.sim)]);
                     let draw_layout = pipeline_layout("vfx sim draw", &[Some(&l.sim), Some(&l.looks)]);
                     Some(VfxCompute {
-                        step: compute_pipeline(device, "vfx sim step", &step_layout, sim, "cs_step", pass).await,
-                        draw: compute_pipeline(device, "vfx sim draw", &draw_layout, sim, "cs_draw", pass).await,
-                        emit: compute_pipeline(device, "vfx emitters", &emit_layout, emit, "cs_emit", pass).await,
+                        step: compute_pipeline(&b, "vfx sim step", &step_layout, sim, "cs_step").await,
+                        draw: compute_pipeline(&b, "vfx sim draw", &draw_layout, sim, "cs_draw").await,
+                        emit: compute_pipeline(&b, "vfx emitters", &emit_layout, emit, "cs_emit").await,
                         layouts: l.clone(),
                     })
                 }
@@ -449,6 +474,7 @@ pub(crate) async fn create_pipelines(
     };
 
     let mut pipelines = Pipelines {
+        prewarm,
         want,
         cache: PipelineCache::new(),
         impostor_bake,
@@ -458,7 +484,7 @@ pub(crate) async fn create_pipelines(
             b.pipeline(spec(
                 "merged static mesh clear",
                 &scene_main,
-                &mesh_module,
+                plain,
                 "vs_merged_plain",
                 Some("fs_mesh_clear"),
                 merged_plain,
@@ -471,7 +497,7 @@ pub(crate) async fn create_pipelines(
             b.pipeline(spec(
                 "merged static mesh",
                 &scene_main,
-                &mesh_module,
+                plain,
                 "vs_merged_plain",
                 Some("fs_mesh"),
                 merged_plain,
@@ -485,7 +511,7 @@ pub(crate) async fn create_pipelines(
                 b.pipeline(spec(
                     "merged plain prepass",
                     &scene_depth,
-                    &mesh_module,
+                    plain,
                     "vs_merged_plain",
                     Some("fs_mesh_prepass"),
                     merged_plain,
@@ -502,7 +528,7 @@ pub(crate) async fn create_pipelines(
                 b.pipeline(spec(
                     "merged plain shadow",
                     &scene_depth,
-                    &mesh_module,
+                    plain,
                     "vs_merged_plain_shadow",
                     None,
                     merged_plain_positions,
@@ -655,7 +681,7 @@ pub(crate) async fn create_pipelines(
             b.pipeline(spec(
                 "static mesh clear",
                 &scene_main,
-                &mesh_module,
+                plain,
                 "vs_mesh",
                 Some("fs_mesh_clear"),
                 meshes,
@@ -665,8 +691,7 @@ pub(crate) async fn create_pipelines(
             .await
         },
         mesh_main: {
-            b.pipeline(spec("static mesh", &scene_main, &mesh_module, "vs_mesh", Some("fs_mesh"), meshes, back, main))
-                .await
+            b.pipeline(spec("static mesh", &scene_main, plain, "vs_mesh", Some("fs_mesh"), meshes, back, main)).await
         },
         ground_main,
         bark_main: if world {
@@ -1373,7 +1398,7 @@ pub(crate) async fn create_pipelines(
                 b.pipeline(spec(
                     "static mesh prepass",
                     &scene_depth,
-                    &mesh_module,
+                    plain,
                     "vs_mesh",
                     Some("fs_mesh_prepass"),
                     meshes,
@@ -1449,7 +1474,7 @@ pub(crate) async fn create_pipelines(
                 b.pipeline(spec(
                     "static mesh shadow",
                     &scene_depth,
-                    &mesh_module,
+                    plain,
                     "vs_mesh_shadow",
                     None,
                     meshes,

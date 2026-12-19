@@ -17,13 +17,12 @@
 //! for real, each pipeline taken from Dawn's cache. Other browsers, WebGL2 and native builds run a
 //! build once, as it is.
 //!
-//! So a pipeline the frames draw with belongs in a build (`pipelines::create_pipelines`), never
-//! made on first use: the VFX's compute passes were (`Pipelines::vfx_compute` now), and the page
-//! stood still for 0.36 s the first time a fight handed over a flipbook emitter and 0.8 s the
-//! first time it simulated particles (RTX 3080 Laptop, Chrome). The pipelines still made outside a
-//! build are made with the renderer (GPU culling, skinning, the air's tables, the water's depth,
-//! the lens, mipmaps, the UI, the shadow cache) or with the first impostor baked (its atlas's
-//! mipmaps: as a world's props load): on the GPU process's main thread, but not mid-fight.
+//! A preview or prewarmed renderer makes its render and VFX compute pipelines here.
+//! On a 3080 Laptop, the first flipbook emitter and simulated particles otherwise
+//! stalled combat for 0.36 and 0.8 seconds. Direct world construction instead
+//! defers each recipe to its first bind, for scenes that use few of the passes.
+//! Separate helpers (culling, skinning, air, water depth, lens, mipmaps, UI and
+//! shadow caching) warm during preview and prewarmed construction, or on first use otherwise.
 //!
 //! The compiles are held by one [`Ahead`] per renderer, by what each pipeline is
 //! ([`PipelineKey`]), for every build on it: a pipeline asked for once is compiled once, however

@@ -23,7 +23,11 @@ struct GpuAtlas {
 }
 
 pub(crate) struct UiLayer {
-    pipeline: wgpu::RenderPipeline,
+    tier: Tier,
+    format: wgpu::TextureFormat,
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipeline: std::cell::OnceCell<wgpu::RenderPipeline>,
     layout: wgpu::BindGroupLayout,
     globals: wgpu::Buffer,
     sampler: wgpu::Sampler,
@@ -38,7 +42,12 @@ const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
 ];
 
 impl UiLayer {
-    pub async fn new(device: &wgpu::Device, tier: Tier, format: wgpu::TextureFormat) -> UiLayer {
+    pub fn new(
+        device: &wgpu::Device,
+        tier: Tier,
+        format: wgpu::TextureFormat,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+    ) -> UiLayer {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ui"),
             entries: &[
@@ -75,11 +84,41 @@ impl UiLayer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let shader = crate::startup::step(|| tier::shader_module(device, tier, "ui", crate::Variant::FULL)).await;
-        let pipeline = crate::startup::step(|| {
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui globals"),
+            size: size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ui atlas"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let capacity = 256;
+        UiLayer {
+            tier,
+            format,
+            pipeline_cache,
+            pipeline_layout,
+            pipeline: std::cell::OnceCell::new(),
+            layout,
+            globals,
+            sampler,
+            atlas: None,
+            instances: allocate(device, capacity),
+            capacity,
+            uploaded: Vec::new(),
+        }
+    }
+
+    pub(crate) fn pipeline(&self, device: &wgpu::Device) -> &wgpu::RenderPipeline {
+        self.pipeline.get_or_init(|| {
+            let shader = tier::shader_module(device, self.tier, "ui", crate::Variant::FULL);
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("ui"),
-                layout: Some(&pipeline_layout),
+                layout: Some(&self.pipeline_layout),
                 vertex: wgpu::VertexState {
                     module: &shader,
                     entry_point: Some("vs_ui"),
@@ -98,39 +137,15 @@ impl UiLayer {
                     entry_point: Some("fs_ui"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format,
+                        format: self.format,
                         blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
                 multiview_mask: None,
-                cache: None,
+                cache: self.pipeline_cache.as_ref(),
             })
         })
-        .await;
-        let globals = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ui globals"),
-            size: size_of::<Globals>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("ui atlas"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
-        });
-        let capacity = 256;
-        UiLayer {
-            pipeline,
-            layout,
-            globals,
-            sampler,
-            atlas: None,
-            instances: allocate(device, capacity),
-            capacity,
-            uploaded: Vec::new(),
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -185,7 +200,7 @@ impl UiLayer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(self.pipeline(device));
         pass.set_bind_group(0, &atlas.bind_group, &[]);
         pass.set_vertex_buffer(0, self.instances.slice(..));
         pass.draw(0..6, 0..paint.quads.len() as u32);

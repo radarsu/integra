@@ -69,12 +69,12 @@ impl Target {
 }
 
 pub(crate) struct PipelineSpec<'a> {
-    pub(crate) label: &'a str,
+    pub(crate) label: &'static str,
     pub(crate) layout: &'a wgpu::PipelineLayout,
     pub(crate) module: &'a Shader,
-    pub(crate) vertex: &'a str,
-    pub(crate) fragment: Option<&'a str>,
-    pub(crate) buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    pub(crate) vertex: &'static str,
+    pub(crate) fragment: Option<&'static str>,
+    pub(crate) buffers: &'a [Option<wgpu::VertexBufferLayout<'static>>],
     pub(crate) cull: Option<wgpu::Face>,
     pub(crate) target: Target,
     pub(crate) depth_write: bool,
@@ -106,78 +106,139 @@ pub(super) fn depth_first(spec: PipelineSpec<'_>) -> PipelineSpec<'_> {
 pub(super) const COVER_OVER: wgpu::BlendState =
     wgpu::BlendState { color: wgpu::BlendComponent::REPLACE, alpha: wgpu::BlendComponent::OVER };
 
-pub(crate) async fn pipeline(
+/// Build one render pipeline synchronously from `spec`, sharing `cache` when the driver offers one.
+pub(crate) fn create_render_pipeline_sync(
     device: &wgpu::Device,
-    spec: PipelineSpec<'_>,
-    pass: Option<&startup::Pass<'_>>,
-    key: &PipelineKey,
+    spec: &PipelineSpec<'_>,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::RenderPipeline {
     let colors = spec.target.colors(spec.blend, spec.color_writes);
-    startup::pipeline_step(pass, key, || {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(spec.label),
-            layout: Some(spec.layout),
-            vertex: wgpu::VertexState {
-                module: &spec.module.module,
-                entry_point: Some(spec.vertex),
-                compilation_options: Default::default(),
-                buffers: spec.buffers,
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(spec.label),
+        layout: Some(spec.layout),
+        vertex: wgpu::VertexState {
+            module: &spec.module.module.0,
+            entry_point: Some(spec.vertex),
+            compilation_options: Default::default(),
+            buffers: spec.buffers,
+        },
+        primitive: wgpu::PrimitiveState {
+            cull_mode: spec.cull,
+            topology: if spec.strip {
+                wgpu::PrimitiveTopology::TriangleStrip
+            } else {
+                wgpu::PrimitiveTopology::TriangleList
             },
-            primitive: wgpu::PrimitiveState {
-                cull_mode: spec.cull,
-                topology: if spec.strip {
-                    wgpu::PrimitiveTopology::TriangleStrip
-                } else {
-                    wgpu::PrimitiveTopology::TriangleList
-                },
-                ..Default::default()
-            },
-            depth_stencil: spec.target.depth_state(spec.depth_write, spec.depth_test),
-            multisample: wgpu::MultisampleState {
-                count: spec.target.samples,
-                alpha_to_coverage_enabled: spec.alpha_to_coverage && spec.target.samples > 1,
-                ..Default::default()
-            },
-            fragment: spec.fragment.map(|entry| wgpu::FragmentState {
-                module: &spec.module.module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                targets: &colors,
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+            ..Default::default()
+        },
+        depth_stencil: spec.target.depth_state(spec.depth_write, spec.depth_test),
+        multisample: wgpu::MultisampleState {
+            count: spec.target.samples,
+            alpha_to_coverage_enabled: spec.alpha_to_coverage && spec.target.samples > 1,
+            ..Default::default()
+        },
+        fragment: spec.fragment.map(|entry| wgpu::FragmentState {
+            module: &spec.module.module.0,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &colors,
+        }),
+        multiview_mask: None,
+        cache,
     })
+}
+
+pub(crate) async fn pipeline(b: &Builder<'_>, spec: PipelineSpec<'_>, key: &PipelineKey) -> RenderPipeline {
+    let PipelineSpec {
+        label,
+        layout,
+        module,
+        vertex,
+        fragment,
+        buffers,
+        cull,
+        target,
+        depth_write,
+        depth_test,
+        blend,
+        color_writes,
+        alpha_to_coverage,
+        strip,
+    } = spec;
+    let (device, cache) = (b.device.clone(), b.pipeline_cache.cloned());
+    let (layout, module, buffers) = (layout.clone(), module.clone(), buffers.to_vec());
+    Deferred::new(Box::new(move || {
+        let spec = PipelineSpec {
+            label,
+            layout: &layout,
+            module: &module,
+            vertex,
+            fragment,
+            buffers: &buffers,
+            cull,
+            target,
+            depth_write,
+            depth_test,
+            blend,
+            color_writes,
+            alpha_to_coverage,
+            strip,
+        };
+        create_render_pipeline_sync(&device, &spec, cache.as_ref())
+    }))
+    .prepare(b, key)
     .await
 }
 
 pub(crate) fn fullscreen_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
-    module: &wgpu::ShaderModule,
-    fragment: &str,
+    module: &Shader,
+    fragment: &'static str,
     format: wgpu::TextureFormat,
-) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(fragment),
+    cache: Option<&wgpu::PipelineCache>,
+) -> RenderPipeline {
+    let (device, layout, module, cache) = (device.clone(), layout.clone(), module.clone(), cache.cloned());
+    Deferred::new(Box::new(move || {
+        create_render_pipeline_sync(
+            &device,
+            &PipelineSpec {
+                label: fragment,
+                layout: &layout,
+                module: &module,
+                vertex: "vs_full",
+                fragment: Some(fragment),
+                buffers: &[],
+                cull: None,
+                target: Target { color: Some(format), depth: None, samples: 1, shadow: false },
+                depth_write: false,
+                depth_test: DepthTest::Always,
+                blend: None,
+                color_writes: wgpu::ColorWrites::ALL,
+                alpha_to_coverage: false,
+                strip: false,
+            },
+            cache.as_ref(),
+        )
+    }))
+}
+
+/// Build one compute pipeline synchronously, sharing `cache` when the driver offers one.
+pub(crate) fn create_compute_pipeline_sync(
+    device: &wgpu::Device,
+    label: &str,
+    layout: &wgpu::PipelineLayout,
+    module: &Shader,
+    entry: &str,
+    cache: Option<&wgpu::PipelineCache>,
+) -> wgpu::ComputePipeline {
+    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some(label),
         layout: Some(layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vs_full"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: wgpu::PrimitiveState::default(),
-        depth_stencil: None,
-        multisample: wgpu::MultisampleState::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some(fragment),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })],
-        }),
-        multiview_mask: None,
-        cache: None,
+        module: &module.module.0,
+        entry_point: Some(entry),
+        compilation_options: Default::default(),
+        cache,
     })
 }
 
@@ -185,13 +246,12 @@ pub(crate) fn fullscreen_pipeline(
 /// ahead with the build's render pipelines (`startup::pipeline_step`), as `create_pipelines`
 /// builds every pipeline the world draws with.
 pub(crate) async fn compute_pipeline(
-    device: &wgpu::Device,
-    label: &str,
+    b: &Builder<'_>,
+    label: &'static str,
     layout: &wgpu::PipelineLayout,
     module: &Shader,
-    entry: &str,
-    pass: Option<&startup::Pass<'_>>,
-) -> wgpu::ComputePipeline {
+    entry: &'static str,
+) -> ComputePipeline {
     let key = PipelineKey {
         label: label.to_string(),
         vertex: entry.to_string(),
@@ -202,15 +262,11 @@ pub(crate) async fn compute_pipeline(
         source: module.source,
         module: module.variant,
     };
-    startup::pipeline_step(pass, &key, || {
-        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            module: &module.module,
-            entry_point: Some(entry),
-            compilation_options: Default::default(),
-            cache: None,
-        })
-    })
+    let (device, cache) = (b.device.clone(), b.pipeline_cache.cloned());
+    let (layout, module) = (layout.clone(), module.clone());
+    Deferred::new(Box::new(move || {
+        create_compute_pipeline_sync(&device, label, &layout, &module, entry, cache.as_ref())
+    }))
+    .prepare(b, &key)
     .await
 }

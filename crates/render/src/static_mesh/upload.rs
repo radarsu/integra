@@ -48,10 +48,15 @@ pub(super) fn with_blade_partners(vertices: &[MeshVertex], indices: &[u32]) -> O
 }
 
 impl StaticMeshes {
-    pub(crate) fn new(device: &wgpu::Device, tier: crate::Tier, packed: bool) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        tier: crate::Tier,
+        packed: bool,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+    ) -> Self {
         Self {
             packed_vertices: packed,
-            culling: (tier >= crate::Tier::High).then(|| Culling::new(device)),
+            culling: (tier >= crate::Tier::High).then(|| Culling::new(device, pipeline_cache)),
             groups: std::collections::HashMap::new(),
             maps: Vec::new(),
             revision: 0,

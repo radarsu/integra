@@ -70,7 +70,8 @@ try {
     const c0 = performance.now();
     const id = e.frame(t, k);
     const c1 = performance.now();
-    if (k === 0) firstFrameMs = c1;
+    // A skipped surface leaves Integra's submission counter at zero.
+    if (firstFrameMs === null && (engine !== 'integra' || id > 0)) firstFrameMs = c1;
     ts.push(now);
     cpu.push(c1 - c0);
     update.push(e.updateMs());
@@ -105,7 +106,9 @@ try {
     state.result = {
       engine, count, motion, config, warmup_ms: warmup, measure_ms: measure,
       ready_ms: round(ready, 1),
+      // Submission and queue completion are distinct. Neither measures scanout.
       first_frame_ms: round(firstFrameMs, 1),
+      first_done_ms: round(e.firstDoneMs(), 1),
       scene_ms: round(sceneMs, 1),
       t_ms: ts.map((v) => round(v - first, 3)),
       cpu_ms: cpu.map((v) => round(v)),

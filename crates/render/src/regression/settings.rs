@@ -68,7 +68,7 @@ fn features_switched_off_cost_nothing() {
     // the prepass (depth of field reads it), the accumulation and its copies, the upscale and the
     // sharpen (a still under a render scale is upscaled). Everything else is
     // as a real-time renderer has it, and frames (not stills) are drawn.
-    let mut renderer = pollster::block_on(Renderer::new(gpu, cheap));
+    let mut renderer = pollster::block_on(Renderer::new_prewarmed(gpu, cheap));
     let renderer = &mut renderer;
     renderer.capture_errors();
     let check_off = |renderer: &Renderer| {
@@ -276,6 +276,7 @@ fn preview_upgrades_to_world_without_rebuilding_character_pipelines() {
     renderer.capture_errors();
     let model = renderer.pipelines.model_main.clone();
     let hair = renderer.pipelines.hair_main.clone();
+    assert!(model.get().is_some() && hair.get().is_some(), "preview prewarms both character pipelines");
     assert!(!renderer.world_ready());
     assert!(renderer.pipelines.built_main.is_none());
     assert!(!renderer.pipelines.shaders.contains_key("weather"));
@@ -308,4 +309,66 @@ fn preview_upgrades_to_world_without_rebuilding_character_pipelines() {
     renderer.draw(&frame(&[])).expect("world frame after quality change");
     renderer.finish().unwrap();
     assert!(renderer.take_errors().is_empty());
+}
+
+/// A plain scene should only pay for its material and composite, including when
+/// the same scene is drawn again. A gradient then needs just the sky in addition.
+#[test]
+fn first_draw_compiles_only_bound_pipelines() {
+    let settings = all_off(Settings { image_samples: 1, lights: 0, ..Settings::default() });
+    let Ok(mut r) = pollster::block_on(Renderer::headless(64, 64, settings)) else { return };
+    r.capture_errors();
+    assert_eq!(r.footprint().pipelines, 0);
+    assert!(r.shader_bytes().is_empty());
+    let mesh = cube_mesh(&mut r, Shading::Plain);
+    let instances = [placed(0.0, 1.0, 0.0)];
+    let meshes = [MeshBatch::Transient { mesh, instances: &instances }];
+    let mut scene = Frame { meshes: &meshes, lighting: Lighting::studio(), ..frame(&[]) };
+    let sky = &mut scene.lighting.sky;
+    sky.zenith = [0.25, 0.5, 1.0];
+    sky.ground = sky.zenith;
+    sky.horizon = sky.zenith;
+    r.draw(&scene).unwrap();
+    let first = r.footprint();
+    assert_eq!((first.pipelines, first.shader_modules), (2, 2), "{:?}", r.shader_bytes());
+    assert!(r.pipelines.sky_clear.get().is_none());
+    assert!(r.pipelines.mesh_clear.get().is_some());
+    let original = r.read_image().unwrap();
+    let mesh = r.pipelines.mesh_clear.clone();
+    r.draw(&scene).unwrap();
+    assert_eq!(first, r.footprint());
+    assert_eq!(mesh, r.pipelines.mesh_clear);
+    scene.lighting.sky.zenith = [1.0, 0.0, 0.0];
+    r.draw(&scene).unwrap();
+    assert!(r.pipelines.sky_clear.get().is_some());
+    assert_eq!(r.footprint().pipelines, first.pipelines + 1);
+    assert_ne!(original, r.read_image().unwrap());
+    scene.lighting.sky.zenith = scene.lighting.sky.horizon;
+    r.draw(&scene).unwrap();
+    assert_eq!(original, r.read_image().unwrap());
+    // Rebuilding with local lighting available must not reuse the directional-only
+    // shader. With no lights in this frame, the result must still be identical.
+    assert!(r.shader_bytes().iter().any(|&(label, _)| label == "mesh directional"));
+    let composite = r.pipelines.composite[&r.format].still.clone();
+    pollster::block_on(r.set_settings(Settings { lights: 4, ..settings }));
+    assert_ne!(mesh, r.pipelines.mesh_clear);
+    assert!(r.pipelines.mesh_clear.get().is_none());
+    assert_eq!(composite, r.pipelines.composite[&r.format].still);
+    r.draw(&scene).unwrap();
+    assert!(r.shader_bytes().iter().any(|&(label, _)| label == "mesh plain"));
+    assert_eq!(original, r.read_image().unwrap());
+    // The empty-grid shortcut must clear a previously lit frame and allow the
+    // exact same light to return with no other changes to the scene.
+    let lights = [PointLight { position: [0.0, 1.0, 2.0], radius: 5.0, color: [1.0, 0.1, 0.0], intensity: 10.0 }];
+    scene.effects.lights = &lights;
+    r.draw(&scene).unwrap();
+    let lit = r.read_image().unwrap();
+    assert_ne!(original, lit);
+    scene.effects.lights = &[];
+    r.draw(&scene).unwrap();
+    assert_eq!(original, r.read_image().unwrap());
+    scene.effects.lights = &lights;
+    r.draw(&scene).unwrap();
+    assert_eq!(lit, r.read_image().unwrap());
+    assert!(r.take_errors().is_empty());
 }

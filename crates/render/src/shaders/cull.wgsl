@@ -314,7 +314,7 @@ fn unoccluded(s: vec4<f32>) -> bool {
 // Kept in `slot`, a depth view (picking as `depth` says) or the prepass's frustum (the camera's
 // pick).
 fn keep_frustum(slot: u32, index: u32, instance: Instance, sphere: vec4<f32>, depth: Pick) {
-    if (slot + 1u != group_set.slots) {
+    if (views.previous.w <= 0.0 || slot + 1u != group_set.slots) {
         keep(slot, instance, depth);
         return;
     }
@@ -360,7 +360,7 @@ fn cs_frustum(@builtin(global_invocation_id) id: vec3<u32>) {
         if (!loaded) {
             instance = input[index];
             s = world_sphere(instance);
-            if (group_set.levels > 0u && slot + 1u < group_set.slots) { depth = depth_pick(instance); }
+            if (group_set.levels > 0u && (views.previous.w <= 0.0 || slot + 1u < group_set.slots)) { depth = depth_pick(instance); }
             loaded = true;
         }
         if (state == 2u || in_view(slot, s)) { keep_frustum(slot, index, instance, s, depth); }

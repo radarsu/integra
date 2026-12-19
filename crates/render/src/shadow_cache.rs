@@ -148,13 +148,23 @@ pub(crate) fn union(a: Option<[u32; 4]>, b: Option<[u32; 4]>) -> Option<[u32; 4]
     }
 }
 
+/// The cache's restore and clear pipelines, compiled lazily on first actual cached tile use.
+struct CachePipelines {
+    restore: wgpu::RenderPipeline,
+    clear: wgpu::RenderPipeline,
+}
+
 /// The cache's atlas and what restores and clears a tile.
 pub(crate) struct ShadowCache {
+    device: wgpu::Device,
+    tier: Tier,
+    format: wgpu::TextureFormat,
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    layout: wgpu::BindGroupLayout,
     /// The static layers, laid out as the sun's atlas (a tile per cascade).
     pub(crate) atlas: Tex,
     group: wgpu::BindGroup,
-    restore: wgpu::RenderPipeline,
-    clear: wgpu::RenderPipeline,
+    pipelines: std::cell::OnceCell<CachePipelines>,
     pub(crate) tiles: Vec<Tile>,
     pub(crate) heroes: Vec<HeroTile>,
 }
@@ -166,7 +176,13 @@ pub(crate) const MODULE: &str = "shadow cache";
 
 impl ShadowCache {
     /// A cache for a sun's atlas of `tile`-texel tiles in `format`, at `tier`.
-    pub(crate) fn new(device: &wgpu::Device, tier: Tier, tile: u32, format: wgpu::TextureFormat) -> ShadowCache {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        tier: Tier,
+        tile: u32,
+        format: wgpu::TextureFormat,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+    ) -> ShadowCache {
         let atlas = Tex::new(device, "shadow cache", (tile * 2, tile * 2), format, 1);
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow cache"),
@@ -186,47 +202,74 @@ impl ShadowCache {
             layout: &layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&atlas.view) }],
         });
-        let module = tier::shader_module(device, tier, MODULE, Variant::FULL);
-        let depth = |compare| {
-            Some(wgpu::DepthStencilState {
-                format,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(compare),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            })
-        };
-        let pipeline = |label, layouts: &[Option<&wgpu::BindGroupLayout>], vertex, fragment: Option<&str>| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(label),
-                bind_group_layouts: layouts,
-                immediate_size: 0,
-            });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some(vertex),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: depth(wgpu::CompareFunction::Always),
-                multisample: wgpu::MultisampleState::default(),
-                fragment: fragment.map(|entry| wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[],
-                }),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let restore = pipeline("shadow restore", &[Some(&layout)], "vs_tile", Some("fs_restore"));
-        let clear = pipeline("shadow clear", &[], "vs_far", None);
-        ShadowCache { atlas, group, restore, clear, tiles: Vec::new(), heroes: Vec::new() }
+        ShadowCache {
+            device: device.clone(),
+            tier,
+            format,
+            pipeline_cache,
+            layout,
+            atlas,
+            group,
+            pipelines: std::cell::OnceCell::new(),
+            tiles: Vec::new(),
+            heroes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn prewarm(&self) {
+        self.pipelines();
+    }
+
+    fn pipelines(&self) -> &CachePipelines {
+        self.pipelines.get_or_init(|| {
+            let module = tier::shader_module(&self.device, self.tier, MODULE, Variant::FULL);
+            let depth = |compare| {
+                Some(wgpu::DepthStencilState {
+                    format: self.format,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(compare),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                })
+            };
+            let pipeline = |label, layouts: &[Option<&wgpu::BindGroupLayout>], vertex, fragment: Option<&str>| {
+                let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(label),
+                    bind_group_layouts: layouts,
+                    immediate_size: 0,
+                });
+                self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some(vertex),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: depth(wgpu::CompareFunction::Always),
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: fragment.map(|entry| wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some(entry),
+                        compilation_options: Default::default(),
+                        targets: &[],
+                    }),
+                    multiview_mask: None,
+                    cache: self.pipeline_cache.as_ref(),
+                })
+            };
+            CachePipelines {
+                restore: pipeline("shadow restore", &[Some(&self.layout)], "vs_tile", Some("fs_restore")),
+                clear: pipeline("shadow clear", &[], "vs_far", None),
+            }
+        })
+    }
+
+    /// Whether the cache's pipelines have been built yet.
+    pub(crate) fn built(&self) -> bool {
+        self.pipelines.get().is_some()
     }
 
     /// Forget what every tile holds (after its atlases were made anew or its pipelines changed).
@@ -242,14 +285,14 @@ impl ShadowCache {
 
     /// Clear the pass's scissor rectangle to the far plane (the caller sets it).
     pub(crate) fn clear(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_pipeline(&self.clear);
+        pass.set_pipeline(&self.pipelines().clear);
         pass.draw(0..3, 0..1);
     }
 
     /// Restore the pass's scissor rectangle from the cache (the caller sets it; the pass's group
     /// 0 is the cache's after this).
     pub(crate) fn restore(&self, pass: &mut wgpu::RenderPass<'_>) {
-        pass.set_pipeline(&self.restore);
+        pass.set_pipeline(&self.pipelines().restore);
         pass.set_bind_group(0, &self.group, &[]);
         pass.draw(0..3, 0..1);
     }

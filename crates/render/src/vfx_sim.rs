@@ -707,8 +707,8 @@ pub struct SimDepth<'a> {
 /// counters, the ground grids, the compute passes that step and draw them, and what they drew
 /// (soft particles, a slot each).
 pub struct GpuSim {
-    step: wgpu::ComputePipeline,
-    draw: wgpu::ComputePipeline,
+    step: crate::ComputePipeline,
+    draw: crate::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     look_layout: wgpu::BindGroupLayout,
     steps: wgpu::Buffer,

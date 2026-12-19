@@ -80,6 +80,9 @@ fn local_shadow(light: LocalLight, world: vec3<f32>, n: vec3<f32>) -> f32 {
 
 // Every local light's direct light on surface `s` at `world`, seen from direction `v`.
 fn point_lights(s: Surface, world: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    if (light_grid.size.w <= 0.0) {
+        return vec3<f32>(0.0);
+    }
     let word = light_cluster(world);
     let at = word >> 8u;
     let count = word & 0xffu;
@@ -97,6 +100,9 @@ fn point_lights(s: Surface, world: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
 // Diffuse irradiance / π from every local light at `world` on a surface facing `n` (wrapped a
 // little, for soft things: grass, smoke). Multiply by albedo. Unshadowed.
 fn point_diffuse(world: vec3<f32>, n: vec3<f32>, wrap: f32) -> vec3<f32> {
+    if (light_grid.size.w <= 0.0) {
+        return vec3<f32>(0.0);
+    }
     let word = light_cluster(world);
     let at = word >> 8u;
     let count = word & 0xffu;
@@ -112,6 +118,9 @@ fn point_diffuse(world: vec3<f32>, n: vec3<f32>, wrap: f32) -> vec3<f32> {
 // Every local light at `world` gathered as one (`Gathered`), unshadowed: once a vertex, for soft
 // things lit as a whole.
 fn point_gathered(world: vec3<f32>) -> Gathered {
+    if (light_grid.size.w <= 0.0) {
+        return Gathered(vec3<f32>(0.0), vec3<f32>(0.0));
+    }
     let word = light_cluster(world);
     let at = word >> 8u;
     let count = word & 0xffu;
@@ -126,6 +135,9 @@ fn point_gathered(world: vec3<f32>) -> Gathered {
 // The light every local light scatters at `p`, a point in the air, evenly every way
 // (irradiance / 4π), through its hero shadow: lanterns' halos and shafts in the mist.
 fn point_glow(p: vec3<f32>) -> vec3<f32> {
+    if (light_grid.size.w <= 0.0) {
+        return vec3<f32>(0.0);
+    }
     let word = light_cluster(p);
     let at = word >> 8u;
     let count = word & 0xffu;

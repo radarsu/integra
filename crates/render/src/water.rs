@@ -184,13 +184,15 @@ pub(crate) fn mesh_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
     })
 }
 
-/// The depth pyramid's passes and what every frame's water shares.
+/// The depth pyramid's passes (compiled lazily on first water reflection) and what every frame's water shares.
 pub(crate) struct WaterPasses {
+    device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     depth_layouts: [wgpu::BindGroupLayout; 2],
     hiz_layout: wgpu::BindGroupLayout,
     /// The scene's depth into the pyramid's finest level, single-sampled and multisampled.
-    depth_passes: [wgpu::ComputePipeline; 2],
-    hiz_pass: wgpu::ComputePipeline,
+    depth_passes: [std::cell::OnceCell<wgpu::ComputePipeline>; 2],
+    hiz_pass: std::cell::OnceCell<wgpu::ComputePipeline>,
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     /// What the trace reads in place of its own result while it writes it.
@@ -220,8 +222,7 @@ pub(crate) struct FrameWater {
 }
 
 impl WaterPasses {
-    /// `modules`: "water depth" and "water depth msaa" (tier.rs).
-    pub(crate) fn new(device: &wgpu::Device, modules: [&wgpu::ShaderModule; 2]) -> WaterPasses {
+    pub(crate) fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> WaterPasses {
         let compute = wgpu::ShaderStages::COMPUTE;
         let storage = |binding| wgpu::BindGroupLayoutEntry {
             binding,
@@ -280,26 +281,6 @@ impl WaterPasses {
                 storage(4),
             ],
         });
-        let pipeline = |module: &wgpu::ShaderModule, entry: &str, layout: &wgpu::BindGroupLayout| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(entry),
-                bind_group_layouts: &[Some(layout)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&layout),
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let depth_passes = [
-            pipeline(modules[0], "water_depth", &depth_layouts[0]),
-            pipeline(modules[1], "water_depth", &depth_layouts[1]),
-        ];
-        let hiz_pass = pipeline(modules[0], "water_hiz", &hiz_layout);
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("water"),
             size: size_of::<WaterUniform>() as u64,
@@ -324,7 +305,50 @@ impl WaterPasses {
                 view_formats: &[],
             })
             .create_view(&Default::default());
-        WaterPasses { depth_layouts, hiz_layout, depth_passes, hiz_pass, uniform, sampler, stand_in }
+        WaterPasses {
+            device: device.clone(),
+            pipeline_cache,
+            depth_layouts,
+            hiz_layout,
+            depth_passes: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+            hiz_pass: std::cell::OnceCell::new(),
+            uniform,
+            sampler,
+            stand_in,
+        }
+    }
+
+    pub(crate) fn depth_pipelines(&self, multisampled: bool) -> (&wgpu::ComputePipeline, &wgpu::ComputePipeline) {
+        let ms = usize::from(multisampled);
+        let depth = self.depth_passes[ms].get_or_init(|| {
+            let label = if multisampled { "water depth msaa" } else { "water depth" };
+            self.compute_pipeline(label, "water_depth", &self.depth_layouts[ms])
+        });
+        let hiz = self.hiz_pass.get_or_init(|| self.compute_pipeline("water depth", "water_hiz", &self.hiz_layout));
+        (depth, hiz)
+    }
+
+    fn compute_pipeline(
+        &self,
+        module_label: &str,
+        entry: &str,
+        layout: &wgpu::BindGroupLayout,
+    ) -> wgpu::ComputePipeline {
+        let module =
+            crate::tier::shader_module(&self.device, crate::Tier::High, module_label, crate::tier::Variant::FULL);
+        let pipeline_layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(entry),
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
+        });
+        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&pipeline_layout),
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: self.pipeline_cache.as_ref(),
+        })
     }
 
     /// The targets and groups for a scene of `size` whose light is in `format` and whose depth is
@@ -501,14 +525,15 @@ impl WaterPasses {
         frame: &FrameWater,
         stamp: Option<&crate::timing::Stamp>,
     ) {
+        let (depth_pipe, hiz_pipe) = self.depth_pipelines(frame.multisampled);
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("water depth"),
             timestamp_writes: stamp.map(crate::timing::Stamp::compute),
         });
-        pass.set_pipeline(&self.depth_passes[frame.multisampled as usize]);
+        pass.set_pipeline(depth_pipe);
         pass.set_bind_group(0, &frame.depth_group, &[]);
         pass.dispatch_workgroups(frame.size.0.div_ceil(GROUP), frame.size.1.div_ceil(GROUP), 1);
-        pass.set_pipeline(&self.hiz_pass);
+        pass.set_pipeline(hiz_pipe);
         for (group, size) in &frame.hiz_groups {
             pass.set_bind_group(0, group, &[]);
             pass.dispatch_workgroups(size.0.div_ceil(GROUP), size.1.div_ceil(GROUP), 1);

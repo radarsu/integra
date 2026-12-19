@@ -26,7 +26,7 @@ fn counts(
 fn cluster_culling_matches_individual_planes_and_local_lights() {
     let gpu = pollster::block_on(crate::Gpu::headless(1, 1)).expect("opens test adapter");
     let (device, queue) = (&gpu.device, &gpu.queue);
-    let mut culling = Culling::new(device);
+    let mut culling = Culling::new(device, None);
     let mut input = crate::InstanceBuffer::storage(device, "cluster test instances");
     let views = [
         MeshView::new([[0.0; 4]; 6]),
@@ -77,7 +77,7 @@ fn cluster_culling_matches_individual_planes_and_local_lights() {
                     );
                 }
             }
-            culling.begin(views.len(), camera);
+            culling.begin(views.len(), false, camera);
             culling.add(device, 0, &input.buffer, Some(&clusters), None, &set, CullLevels::whole(set.len(), 3)).unwrap();
             culling.finish(device, queue, &views, crate::SWAY_MARGIN);
             let actual = counts(&culling, device, queue, &profiler, false);
@@ -104,11 +104,11 @@ fn cluster_culling_matches_individual_planes_and_local_lights() {
 fn cluster_hiz_keeps_every_individually_visible_instance() {
     let gpu = pollster::block_on(crate::Gpu::headless(64, 64)).expect("opens test adapter");
     let (device, queue) = (&gpu.device, &gpu.queue);
-    let mut coarse = Culling::new(device);
-    let mut fine = Culling::new(device);
+    let mut coarse = Culling::new(device, None);
+    let mut fine = Culling::new(device, None);
     // The fine pipeline compiles out all cluster tests. Force it for the large-set reference
     // too, so a coarse rejection must preserve the individual tests' result.
-    fine.main[1] = fine.main[0].clone();
+    fine.main[1].set(fine.main_pipeline(0).clone()).unwrap();
     let data: Vec<_> = (0..8193)
         .map(|i| {
             let x = (i % 97) as f32 / 48.0 - 1.0;
@@ -185,7 +185,7 @@ fn cluster_hiz_keeps_every_individually_visible_instance() {
         let mut actual = Vec::new();
         for culling in [&mut coarse, &mut fine] {
             culling.ensure_hiz(device, &depth_view, (64, 64));
-            culling.begin(views.len(), camera);
+            culling.begin(views.len(), true, camera);
             culling.add(device, 0, &input.buffer, Some(&clusters), None, &set, CullLevels::whole(set.len(), 3)).unwrap();
             culling.finish(device, queue, &views, crate::SWAY_MARGIN);
             actual.push(counts(culling, device, queue, &profiler, true)[0]);
@@ -208,7 +208,7 @@ fn predicted_visibility_is_retested_with_current_depth() {
     let camera = CullCamera { view: crate::IDENTITY, scale: [1.0; 2], occlusion: true, temporal: true, eye: [0.0; 3], depth_eye: [0.0; 3] };
     let views = [MeshView::new([[0.0; 4]; 6]); 2];
     for count in [64, 8193] {
-        let mut culling = Culling::new(device);
+        let mut culling = Culling::new(device, None);
         let depth = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("temporal test depth"),
             size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
@@ -241,7 +241,7 @@ fn predicted_visibility_is_retested_with_current_depth() {
         input.upload(device, queue, &set.data);
         let clusters = Clusters::new(device, queue, &set);
         write_depth(5.0);
-        culling.begin(2, camera);
+        culling.begin(2, true, camera);
         culling.add(device, 0, &input.buffer, Some(&clusters), None, &set, CullLevels::whole(set.len(), 3)).unwrap();
         culling.finish(device, queue, &views, crate::SWAY_MARGIN);
         assert!(!culling.two_phase());
@@ -253,7 +253,7 @@ fn predicted_visibility_is_retested_with_current_depth() {
         // the fine and clustered specializations must execute the temporal path.
         culling.hidden_triangles = MIN_HIDDEN_TRIANGLES;
         write_depth(1000.0);
-        culling.begin(2, camera);
+        culling.begin(2, true, camera);
         culling.add(device, 0, &input.buffer, Some(&clusters), None, &set, CullLevels::whole(set.len(), 3)).unwrap();
         culling.finish(device, queue, &views, crate::SWAY_MARGIN);
         assert!(culling.two_phase());
@@ -269,7 +269,7 @@ fn predicted_visibility_is_retested_with_current_depth() {
             (count as u64, visible as u64, (count - visible) as u64)
         );
         culling.hidden_triangles = MIN_HIDDEN_TRIANGLES;
-        culling.begin(2, camera);
+        culling.begin(2, true, camera);
         culling.add(device, 0, &input.buffer, Some(&clusters), None, &set, CullLevels::whole(set.len(), 3)).unwrap();
         culling.finish(device, queue, &views, crate::SWAY_MARGIN);
         assert_eq!(
@@ -279,7 +279,7 @@ fn predicted_visibility_is_retested_with_current_depth() {
         );
         let mut cut = camera;
         cut.view[3][0] = -100.0;
-        culling.begin(2, cut);
+        culling.begin(2, true, cut);
         assert!(!culling.two_phase, "a camera cut skips prediction");
         culling.ensure_hiz(device, &depth.create_view(&Default::default()), (64, 64));
         assert!(culling.history.get().is_none(), "a replacement prepass invalidates history");
@@ -352,7 +352,7 @@ fn levels_picked_on_the_gpu_are_the_cpus() {
         input.upload(device, queue, &set.data);
         let clusters = Clusters::new(device, queue, &set);
         let mut lod = LodSet::new(device, &lods, &set, true);
-        let mut culling = Culling::new(device);
+        let mut culling = Culling::new(device, None);
         let distance = |a: [f32; 3], b: [f32; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt();
         let mut memory = vec![UNKNOWN; count];
         // Two frames: the second from an eye moved a little, so some keep their level by the
@@ -362,7 +362,11 @@ fn levels_picked_on_the_gpu_are_the_cpus() {
             // Skip the first cascade, then reuse one depth pick for two cascades. On the
             // middle frame only the prepass survives and must pick from the camera instead.
             let cascade = if frame == 1 { outside } else { open };
+            // The last frame has no prepass. Its last cascade must still use the
+            // depth eye, even though it occupies the last slot.
+            let has_prepass = frame != 2;
             let views = [open, outside, cascade, cascade, open];
+            let views = &views[..4 + usize::from(has_prepass)];
             let mut bounds = [0; MAX_LEVELS];
             lod.bounds(&set, &[eye, depth_eye], &mut bounds);
             if frame == 2 {
@@ -370,9 +374,9 @@ fn levels_picked_on_the_gpu_are_the_cpus() {
             }
             let (until, size, near) = lods.uniform();
             let levels = CullLevels { levels: 4, until, size, near, bounds, draws: draws.clone() };
-            culling.begin(views.len(), camera);
+            culling.begin(views.len(), has_prepass, camera);
             culling.add(device, 0, &input.buffer, Some(&clusters), lod.state.as_ref(), &set, levels).unwrap();
-            culling.finish(device, queue, &views, crate::SWAY_MARGIN);
+            culling.finish(device, queue, views, crate::SWAY_MARGIN);
             let (counts, out) = frame_of(&culling, device, queue, &profiler);
             // What the CPU picks: per level, the camera's (remembering) and the depth view's.
             let mut camera_levels = [0u32; MAX_LEVELS + 1];
@@ -404,7 +408,7 @@ fn levels_picked_on_the_gpu_are_the_cpus() {
                 let depth = if frame == 1 { 0 } else { want_depth };
                 assert_eq!(
                     &counts[d * stride..][..stride],
-                    &[want, 0, depth, depth, want],
+                    &[want, 0, depth, depth, want][..stride],
                     "count {count}, frame {frame}, draw {d}: camera, cascades and prepass"
                 );
             }

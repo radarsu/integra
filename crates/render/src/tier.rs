@@ -303,6 +303,9 @@ const VFX_SAMPLE: Source = wgsl!("vfx_sample.wgsl");
 /// shading, and each feature's side of it as the variant has it.
 macro_rules! scene {
     ($($own:expr),* $(,)?) => {
+        scene!(@sources [INDIRECT_HIGH, INDIRECT_FALLBACK, LIGHTS_HIGH, LIGHTS_FALLBACK], $($own),*)
+    };
+    (@sources [$($lighting:expr),*], $($own:expr),* $(,)?) => {
         &[
             wgsl!("common.wgsl"),
             // A storm's deck under the clouds, drawn with the sky on every tier.
@@ -326,10 +329,7 @@ macro_rules! scene {
             AIR,
             AIR_HIGH,
             AIR_FALLBACK,
-            INDIRECT_HIGH,
-            INDIRECT_FALLBACK,
-            LIGHTS_HIGH,
-            LIGHTS_FALLBACK,
+            $($lighting),*,
             $($own),*
         ]
     };
@@ -372,19 +372,45 @@ macro_rules! tagged {
 const EFFECTS_FULL: Source = wgsl!("effects_full.wgsl").when(When::Effects(EffectDetail::Full));
 const EFFECTS_LOW: Source = wgsl!("effects_low.wgsl").when(When::Effects(EffectDetail::Low));
 
+const POST: &[Source] = &[
+    wgsl!("hdr.wgsl"),
+    wgsl!("tone.wgsl"),
+    wgsl!("look.wgsl"),
+    wgsl!("post.wgsl"),
+    wgsl!("lens_fallback.wgsl").when(When::Lens(false)),
+    wgsl!("lens_high.wgsl", Tier::High).when(When::Lens(true)),
+];
+
 /// Every shader module the renderer makes, by label, with the tiers it is made for and the files
 /// it is assembled from in order (each file's own tier and variant permitting). The one list
 /// both the renderer and [`shaders`] read, so a dump is exactly what the GPU is given. A label
 /// may appear once per tier, with sources of its own for each.
 const MODULES: &[(&str, &[Tier], &[Source])] = &[
     ("mipmaps", BOTH, &[wgsl!("mipmaps.wgsl")]),
+    (
+        "mesh directional",
+        BOTH,
+        scene![@sources [wgsl!("indirect_fallback.wgsl"), wgsl!("lights_off.wgsl")],
+            wgsl!("static_mesh.wgsl"),
+            wgsl!("static_mesh/packed.wgsl").when(When::Packed(true)),
+            wgsl!("static_mesh/unpacked.wgsl").when(When::Packed(false)),
+        ],
+    ),
+    (
+        "mesh plain",
+        BOTH,
+        scene![
+            wgsl!("static_mesh.wgsl"),
+            wgsl!("static_mesh/packed.wgsl").when(When::Packed(true)),
+            wgsl!("static_mesh/unpacked.wgsl").when(When::Packed(false)),
+        ],
+    ),
     ("scene", BOTH, dressed![wgsl!("scene.wgsl")]),
     (
         "static mesh",
         BOTH,
         dressed![
             wgsl!("static_mesh.wgsl"),
-            // Its foliage's leaf cards, traced and as baked (leaf_cards.rs).
             wgsl!("leaf_cards.wgsl"),
             // Its waterfalls (`Shading::Fall`).
             wgsl!("static_mesh/falls.wgsl"),
@@ -465,18 +491,8 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
     ("water depth msaa", &[Tier::High], &[wgsl!("water_depth_msaa.wgsl"), wgsl!("water_hiz.wgsl")]),
     // The composite and the passes around it; the lens (post.rs) as the variant has it: the eye's
     // adaptation and the look table at `High`, their render-pass stand-ins elsewhere.
-    (
-        "post",
-        BOTH,
-        &[
-            wgsl!("hdr.wgsl"),
-            wgsl!("tone.wgsl"),
-            wgsl!("look.wgsl"),
-            wgsl!("post.wgsl"),
-            wgsl!("lens_fallback.wgsl").when(When::Lens(false)),
-            wgsl!("lens_high.wgsl", Tier::High).when(When::Lens(true)),
-        ],
-    ),
+    ("post", BOTH, POST),
+    ("post still", BOTH, POST),
     ("exposure", &[Tier::High], &[wgsl!("hdr.wgsl"), wgsl!("look.wgsl"), wgsl!("exposure.wgsl")]),
     ("ui", BOTH, &[wgsl!("ui.wgsl")]),
     // GPU-driven culling and its depth pyramid (cull.rs): compute, so `High` only.
@@ -515,7 +531,7 @@ pub fn shaders(tier: Tier, variant: Variant) -> Vec<(&'static str, String)> {
     MODULES
         .iter()
         .filter(|(_, tiers, _)| tiers.contains(&tier))
-        .map(|(label, _, sources)| (*label, assemble(tier, variant, sources).code))
+        .map(|(label, _, sources)| (*label, assemble(tier, variant, label, sources).code))
         .collect()
 }
 
@@ -537,7 +553,7 @@ pub(crate) fn sized_shader_module(
     label: &str,
     variant: Variant,
 ) -> (wgpu::ShaderModule, usize) {
-    let assembled = assemble(tier, variant, sources(tier, label));
+    let assembled = assemble(tier, variant, label, sources(tier, label));
     #[cfg(not(target_arch = "wasm32"))]
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -559,7 +575,7 @@ pub(crate) fn module_bytes(tier: Tier, label: &str, variant: Variant) -> usize {
 
 /// The WGSL of the module labelled `label` for `tier` and `variant`, as the GPU is given it.
 pub(crate) fn module_code(tier: Tier, label: &str, variant: Variant) -> String {
-    assemble(tier, variant, sources(tier, label)).code
+    assemble(tier, variant, label, sources(tier, label)).code
 }
 
 /// Natively, wgpu settles an error scope when it is popped, so its future is ready at once.
@@ -621,7 +637,7 @@ struct Assembled {
 /// The WGSL of a module for `tier` and `variant`: every used source's directives (once each, in
 /// order), the tier's constants, then the declarations of the used sources, in order, that its
 /// entry points reach (`reached`), without comments or blank lines.
-fn assemble(tier: Tier, variant: Variant, sources: &[Source]) -> Assembled {
+fn assemble(tier: Tier, variant: Variant, label: &str, sources: &[Source]) -> Assembled {
     // Only `High` has the lens's resources, and compute skinning.
     let variant = Variant { lens: variant.lens && tier >= Tier::High, skin: variant.skin && tier >= Tier::High, ..variant };
     let sources: Vec<&Source> = sources.iter().filter(|s| s.used(tier, variant)).collect();
@@ -651,7 +667,22 @@ fn assemble(tier: Tier, variant: Variant, sources: &[Source]) -> Assembled {
         origins.push(None);
     }
     let lines: Vec<&str> = body.iter().map(|(l, _)| *l).collect();
-    for (keep, (line, origin)) in reached(&lines).into_iter().zip(&body) {
+    // Narrow the roots for the common plain geometry and final composite. Keep the
+    // complete modules for prewarming and for the more elaborate materials and effects.
+    let entries: Option<&[&str]> = match label {
+        "mesh plain" | "mesh directional" => Some(&[
+            "vs_mesh",
+            "vs_merged_plain",
+            "vs_mesh_shadow",
+            "vs_merged_plain_shadow",
+            "fs_mesh",
+            "fs_mesh_clear",
+            "fs_mesh_prepass",
+        ]),
+        "post still" => Some(&["vs_full", "fs_composite_still"]),
+        _ => None,
+    };
+    for (keep, (line, origin)) in reached(&lines, entries).into_iter().zip(&body) {
         let line = code_of(line).trim_end();
         if keep && !line.trim().is_empty() {
             code.push_str(line);
@@ -673,7 +704,7 @@ fn code_of(line: &str) -> &str {
 /// what is kept is a superset of what is used (a field or local spelt like a function keeps
 /// that function), never less. WGSL declarations may come in any order, so dropping one moves
 /// nothing.
-fn reached(lines: &[&str]) -> Vec<bool> {
+fn reached(lines: &[&str], entries: Option<&[&str]>) -> Vec<bool> {
     struct Item {
         lines: std::ops::Range<usize>,
         name: Option<String>,
@@ -712,6 +743,7 @@ fn reached(lines: &[&str]) -> Vec<bool> {
                     };
                     after.get(skip).map(|w| w.to_string())
                 });
+            let entry = entry && entries.is_none_or(|roots| name.as_deref().is_some_and(|n| roots.contains(&n)));
             items.push(Item { lines: range, root: entry || words.first() == Some(&"const_assert"), name });
         }
     }
@@ -773,7 +805,7 @@ mod tests {
             "    return vec4<f32>(helper());",
             "}",
         ];
-        let keep = reached(&code);
+        let keep = reached(&code, None);
         let kept: Vec<&str> = code.iter().zip(keep).filter(|(_, k)| *k).map(|(l, _)| *l).collect();
         assert!(kept.contains(&"const A: f32 = 1.0; // trailing"));
         assert!(kept.contains(&"@group(0) @binding(0) var<uniform> u: S;"));
@@ -787,8 +819,28 @@ mod tests {
     /// settings names a function a variant left out.
     #[test]
     fn every_variant_parses() {
-        const VARIED: &[&str] =
-            &["scene", "static mesh", "model", "sky", "post", "blades", "guides", "particles", "effects", "vfx", "vfx distortion", "vfx distortion msaa", "vfx volumes", "vfx volumes msaa", "weather", "tags", "tags msaa"];
+        const VARIED: &[&str] = &[
+            "scene",
+            "static mesh",
+            "mesh plain",
+            "mesh directional",
+            "post still",
+            "model",
+            "sky",
+            "post",
+            "blades",
+            "guides",
+            "particles",
+            "effects",
+            "vfx",
+            "vfx distortion",
+            "vfx distortion msaa",
+            "vfx volumes",
+            "vfx volumes msaa",
+            "weather",
+            "tags",
+            "tags msaa",
+        ];
         for tier in [Tier::Fallback, Tier::High] {
             let mut seen = std::collections::HashSet::new();
             for variant in all_variants() {
@@ -797,7 +849,7 @@ mod tests {
                     if !seen.insert((*label, variant.of_sources(tier, sources))) {
                         continue;
                     }
-                    let code = assemble(tier, variant, sources).code;
+                    let code = assemble(tier, variant, label, sources).code;
                     let module = naga::front::wgsl::parse_str(&code)
                         .unwrap_or_else(|e| panic!("{label} at {tier:?}, {variant:?}: {}", e.emit_to_string(&code)));
                     let mut validator =

@@ -524,7 +524,7 @@ impl EffectBuffers {
         (self.patches.len, self.particles.len)
     }
 
-    pub(crate) fn draw_patches(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) {
+    pub(crate) fn draw_patches(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &crate::RenderPipeline) {
         if self.patches.len == 0 {
             return;
         }
@@ -537,7 +537,7 @@ impl EffectBuffers {
     pub(crate) fn draw_particles(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: &crate::RenderPipeline,
         start: u32,
         count: u32,
     ) {

@@ -13,14 +13,14 @@ use crate::{BuiltVertex, InstanceBuffer, MeshVertex, Shading, packed, uploads};
 
 /// What draws shattered meshes in a pass: per shading, or none where that pass draws none.
 pub(crate) struct ShatterPipelines<'a> {
-    pub(crate) plain: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) stone: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) ground: Option<&'a wgpu::RenderPipeline>,
-    pub(crate) built: Option<&'a wgpu::RenderPipeline>,
+    pub(crate) plain: Option<&'a crate::RenderPipeline>,
+    pub(crate) stone: Option<&'a crate::RenderPipeline>,
+    pub(crate) ground: Option<&'a crate::RenderPipeline>,
+    pub(crate) built: Option<&'a crate::RenderPipeline>,
 }
 
 impl ShatterPipelines<'_> {
-    fn of(&self, shading: Shading) -> Option<&wgpu::RenderPipeline> {
+    fn of(&self, shading: Shading) -> Option<&crate::RenderPipeline> {
         match shading {
             Shading::Plain => self.plain,
             Shading::Stone => self.stone,

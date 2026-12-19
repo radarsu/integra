@@ -106,7 +106,7 @@ impl StaticMeshes {
         group: &wgpu::BindGroup,
         color: wgpu::TextureFormat,
         samples: u32,
-        sky: Option<&wgpu::RenderPipeline>,
+        sky: Option<&crate::RenderPipeline>,
     ) {
         let kept = self.main_bundle.take();
         self.main_bundle = self.bundle(kept, device, pipelines, group, color, samples, sky);
@@ -128,7 +128,7 @@ impl StaticMeshes {
         group: &wgpu::BindGroup,
         color: wgpu::TextureFormat,
         samples: u32,
-        sky: Option<&wgpu::RenderPipeline>,
+        sky: Option<&crate::RenderPipeline>,
     ) -> Option<MeshBundle> {
         let draws = &self.draws[0];
         if draws.is_empty() || draws.iter().any(|d| matches!(d.source, Source::Transient)) {
@@ -152,9 +152,13 @@ impl StaticMeshes {
         if recorded == 0 {
             return None;
         }
-        (group, color, samples, sky).hash(&mut key);
+        (group, color, samples, sky.map(|pipeline| &**pipeline)).hash(&mut key);
         let key = key.finish();
-        if kept.as_ref().is_some_and(|b| b.key == key) {
+        if kept.as_ref().is_none_or(|b| b.key != key) {
+            // Record only after consecutive identical lists. Changing ranges draw directly.
+            return Some(MeshBundle { key, sky: sky.cloned(), bundle: None });
+        }
+        if kept.as_ref().is_some_and(|b| b.bundle.is_some()) {
             return kept;
         }
         let mut encoder = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
@@ -196,7 +200,7 @@ impl StaticMeshes {
             encoder.draw(0..3, 0..1);
         }
         let bundle = encoder.finish(&wgpu::RenderBundleDescriptor { label: Some("retained static meshes") });
-        Some(MeshBundle { key, sky: sky.cloned(), bundle })
+        Some(MeshBundle { key, sky: sky.cloned(), bundle: Some(bundle) })
     }
 
     /// The draws of `draws` a bundle records with `pipelines`: each one's pipeline, what it
@@ -209,19 +213,19 @@ impl StaticMeshes {
         draws.iter().filter_map(move |draw| {
             let (_, shading) = self.meshes[draw.mesh].as_ref()?;
             let pipeline = pipelines.of(*shading, self.merged(draw))?;
-            Some((pipeline, self.binding(draw)?, self.group(draw.mesh, *shading)))
+            Some((&**pipeline, self.binding(draw)?, self.group(draw.mesh, *shading)))
         })
     }
 
     pub(crate) fn bundled_sky(&self) -> bool {
-        self.main_bundle.as_ref().is_some_and(|b| b.sky.is_some())
+        self.main_bundle.as_ref().is_some_and(|b| b.bundle.is_some() && b.sky.is_some())
     }
 
     /// The camera's depth-first draws (`Pass::DepthFirst`, with `pipelines`): whether the pass
     /// state was reset by a bundle (the caller must rebind its globals).
     pub(crate) fn draw_first(&self, pass: &mut wgpu::RenderPass, pipelines: &PassPipelines) -> bool {
-        if let Some(bundle) = &self.first_bundle {
-            pass.execute_bundles([&bundle.bundle]);
+        if let Some(bundle) = self.first_bundle.as_ref().and_then(|b| b.bundle.as_ref()) {
+            pass.execute_bundles([bundle]);
             true
         } else {
             self.draw(pass, pipelines, 0, Layer::All);
@@ -231,8 +235,8 @@ impl StaticMeshes {
 
     /// Whether the pass state was reset by a bundle (the caller must rebind its globals).
     pub(crate) fn draw_main(&self, pass: &mut wgpu::RenderPass, pipelines: &PassPipelines) -> bool {
-        if let Some(bundle) = &self.main_bundle {
-            pass.execute_bundles([&bundle.bundle]);
+        if let Some(bundle) = self.main_bundle.as_ref().and_then(|b| b.bundle.as_ref()) {
+            pass.execute_bundles([bundle]);
             true
         } else {
             self.draw(pass, pipelines, 0, Layer::All);

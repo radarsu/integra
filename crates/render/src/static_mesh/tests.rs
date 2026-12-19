@@ -197,3 +197,27 @@ fn each_blade_vertex_knows_the_way_across_its_card() {
     let leaf = [MeshVertex { params: [0.5, 0.5, 0.0], ..vertices[0] }; 3];
     assert!(with_blade_partners(&leaf, &[0, 1, 2]).is_none());
 }
+
+#[test]
+fn packet_compaction_matches_scalar_culling_in_order() {
+    let views = [MeshView::new(wide()), MeshView::local(wide(), [95.0, 0.0, 0.0], 4.0)];
+    let make = |i: i32| {
+        let mut transform = crate::IDENTITY;
+        transform[3][0] = 100.0 + ((i * 13) % 17 - 8) as f32;
+        transform[0][0] = 0.5 + (i % 3) as f32;
+        MeshInstance { transform, color: [i as f32; 4] }
+    };
+    let instances: Vec<_> = (0..67).map(make).collect();
+    for centre in [[0.0; 3], [3.0, -0.5, 0.25]] {
+        for view in &views {
+            for end in 0..=instances.len() {
+                let bounds = (centre, 1.0);
+                let mut reference = vec![make(-1)];
+                let mut actual = reference.clone();
+                cull_instances(&instances[..end], bounds, |c, r| view.sees(c, r), &mut reference);
+                view.cull_instances(&instances[..end], bounds, &mut actual);
+                assert_eq!(actual, reference);
+            }
+        }
+    }
+}

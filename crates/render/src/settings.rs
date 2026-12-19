@@ -346,6 +346,7 @@ impl Settings {
             msaa: self.msaa,
             shadow: self.shadows || (world && self.weather > 0.0),
             sun_shadows: self.shadows,
+            directional_only: self.lights == 0 && !self.probes,
             // (Whether or not the world is drawn yet, so a preview's pipelines serve the world's.)
             shelter: self.weather > 0.0,
             prepass: self.ambient_occlusion || self.contact_shadows || self.occlusion_culling || (image && !self.flat),

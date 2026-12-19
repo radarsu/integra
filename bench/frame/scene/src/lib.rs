@@ -224,15 +224,26 @@ impl Scene {
     }
 }
 
+// The Windows GNU runtime's three trigonometric calls cost more than a millisecond
+// per 16k poses. Both native engines use the same reduced pair for ordinary angles.
+#[inline]
+fn pose_sin_cos(angle: f32) -> (f32, f32) {
+    #[cfg(all(target_os = "windows", target_env = "gnu"))]
+    if angle.abs() < 262_144.0 {
+        return integra_math::trig::sin_cos_reduced_f32(angle);
+    }
+    angle.sin_cos()
+}
+
 /// An object's translation and rotation (a unit quaternion, `[x, y, z, w]`) at `t` seconds:
 /// spun by `spin · t + phase` about its axis, raised by `BOB · sin(BOB_RATE · t + phase)`. With a
 /// motion whose objects stand, `t` is 0 for them.
 pub fn pose(o: &Object, motion: Motion, t: f32) -> ([f32; 3], [f32; 4]) {
     let t = if motion.objects_move() { t } else { 0.0 };
     let angle = o.spin * t + o.phase;
-    let (s, c) = (angle * 0.5).sin_cos();
+    let (s, c) = pose_sin_cos(angle * 0.5);
     let rotation = [o.axis[0] * s, o.axis[1] * s, o.axis[2] * s, c];
-    let lift = BOB * (BOB_RATE * t + o.phase).sin();
+    let lift = BOB * pose_sin_cos(BOB_RATE * t + o.phase).0;
     ([o.position[0], o.position[1] + lift, o.position[2]], rotation)
 }
 
@@ -397,6 +408,26 @@ mod tests {
         assert_eq!(a.to_json(), b.to_json());
         assert_eq!(a.objects.len(), 16_384);
         assert_eq!(a.side, 128.0 * SPACING);
+    }
+
+    #[test]
+    fn pose_angles_agree_with_double_precision() {
+        let check = |x: f32| {
+            let (s, c) = pose_sin_cos(x);
+            let (expected_s, expected_c) = f64::from(x).sin_cos();
+            assert!((s - expected_s as f32).abs() <= f32::EPSILON, "sin({x}) = {s}");
+            assert!((c - expected_c as f32).abs() <= f32::EPSILON, "cos({x}) = {c}");
+        };
+        for o in Scene::generate(1024).objects {
+            for t in [0.0, 3.7, 15.0, 3600.0, 150_000.0] {
+                check((o.spin * t + o.phase) * 0.5);
+                check(BOB_RATE * t + o.phase);
+            }
+        }
+        for x in [262_144.0_f32.next_down(), 262_144.0, 300_000.0] {
+            check(x);
+            check(-x);
+        }
     }
 
     #[test]

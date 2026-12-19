@@ -45,7 +45,7 @@ fn retained_culling_cost() {
     let mut profiler = crate::timing::Profiler::new(device, queue, Tier::High, true);
     assert!(profiler.timed(), "the benchmark requires GPU timestamps");
     println!("adapter: {}", gpu.adapter_name());
-    let mut culling = Culling::new(device);
+    let mut culling = Culling::new(device, None);
     // A synthetic, completely covering occluder five metres from the camera.
     let depth = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("culling benchmark depth"),
@@ -92,7 +92,7 @@ fn retained_culling_cost() {
                 let half = if case == "narrow" { (count as f32).sqrt() / 8.0 } else { 1000.0 };
                 let views = vec![view(half); slots];
                 let occlusion = case == "occluded";
-                culling.begin(slots, CullCamera { occlusion, ..camera });
+                culling.begin(slots, true, CullCamera { occlusion, ..camera });
                 culling.add(device, 0, &input.buffer, Some(&clusters), None, &set, CullLevels::whole(set.len(), 3)).unwrap();
                 culling.finish(device, queue, &views, crate::SWAY_MARGIN);
                 let mut samples = Vec::new();

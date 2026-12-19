@@ -125,6 +125,16 @@ impl MeshView {
         self.sees_carrying(c, r, SWAY_MARGIN)
     }
 
+    /// Append the visible instances of one mesh in input order. The bounds are
+    /// the mesh-space centre and radius. Local lights also test reach and size.
+    pub fn cull_instances(&self, instances: &[MeshInstance], bounds: ([f32; 3], f32), out: &mut Vec<MeshInstance>) {
+        if self.local_light() {
+            crate::cull_instances(instances, bounds, |c, r| self.sees(c, r), out);
+        } else {
+            crate::static_mesh::cull_instances_frustum(instances, bounds, &self.frustum, out);
+        }
+    }
+
     /// Whether a sphere whose radius `r` carries `margin` over its item's own (the sway a static
     /// mesh instance's has; none for a box's) is drawn into this view: inside every plane and, in
     /// a local light's, within its reach and not too small seen from it, by its own radius
@@ -291,21 +301,19 @@ impl ViewCull {
         // Each group's place, then every item seen written once into its group's.
         let base = out.len() as u32;
         let mut at = base;
-        for (k, group) in self.groups.iter_mut().enumerate() {
-            self.slot[group.1 as usize] = k as u32;
+        for group in &self.groups {
+            self.slot[group.1 as usize] = at - base;
             buckets.push((group.1, at..at + group.2));
-            let count = group.2;
-            group.2 = at;
-            at += count;
+            at += group.2;
         }
         let total = (at - base) as usize;
         out.reserve(total);
         let spare = &mut out.spare_capacity_mut()[..total];
         for (item, &m) in items.iter().zip(&self.masks) {
             if m != 0 {
-                let group = &mut self.groups[self.slot[m as usize] as usize];
-                spare[(group.2 - base) as usize].write(*item);
-                group.2 += 1;
+                let cursor = &mut self.slot[m as usize];
+                spare[*cursor as usize].write(*item);
+                *cursor += 1;
             }
         }
         // SAFETY: the groups tile `base..at`, and every group's cursor ran from its start to its
@@ -414,15 +422,21 @@ pub(crate) struct Cluster {
 
 /// A sphere round every sphere of `bounds` (round their box).
 pub(crate) fn enclosing(bounds: &[Sphere]) -> Sphere {
-    if bounds.is_empty() {
-        return ([0.0; 3], 0.0);
-    }
+    enclosing_iter(bounds.iter().copied())
+}
+
+fn enclosing_iter(bounds: impl Iterator<Item = Sphere>) -> Sphere {
     let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for &(c, r) in bounds {
+    let mut any = false;
+    for (c, r) in bounds {
+        any = true;
         for a in 0..3 {
             lo[a] = lo[a].min(c[a] - r);
             hi[a] = hi[a].max(c[a] + r);
         }
+    }
+    if !any {
+        return ([0.0; 3], 0.0);
     }
     let c = std::array::from_fn(|a| (lo[a] + hi[a]) * 0.5);
     let r = (0..3).map(|a| ((hi[a] - lo[a]) * 0.5).powi(2)).sum::<f32>().sqrt();
@@ -516,6 +530,25 @@ impl InstanceSet {
     /// Write `data` over the caller's instances from `first` on; `runs` is given the stored
     /// ranges that changed (sorted, adjacent ones joined).
     pub(crate) fn write(&mut self, first: usize, data: &[MeshInstance], runs: &mut Vec<Range<u32>>) {
+        // Full-set rewrite fast path (`write_mesh_instances(set, 0, all)`): avoids allocating and
+        // O(N log N) sorting a permutation vector just to rediscover `0..len`.
+        if first == 0 && data.len() == self.data.len() {
+            let local = self.local_bounds;
+            for (d, &at) in data.iter().zip(&self.slot) {
+                let at = at as usize;
+                self.data[at] = *d;
+                self.bounds[at] = instance_sphere(d, local);
+            }
+            runs.clear();
+            if !self.data.is_empty() {
+                runs.push(0..self.data.len() as u32);
+            }
+            for c in &mut self.clusters {
+                c.sphere = enclosing(&self.bounds[c.range.start as usize..c.range.end as usize]);
+            }
+            self.root = enclosing_iter(self.clusters.iter().map(|c| c.sphere));
+            return;
+        }
         let mut changed: Vec<u32> = (first..first + data.len()).map(|i| self.slot[i]).collect();
         for (i, d) in data.iter().enumerate() {
             let at = self.slot[first + i] as usize;
@@ -603,7 +636,7 @@ pub(crate) fn clusters(bounds: &[Sphere]) -> (Vec<Cluster>, Sphere) {
             sphere: enclosing(b),
         })
         .collect();
-    let root = enclosing(&clusters.iter().map(|c| c.sphere).collect::<Vec<_>>());
+    let root = enclosing_iter(clusters.iter().map(|c| c.sphere));
     (clusters, root)
 }
 
@@ -619,7 +652,7 @@ pub(crate) fn refit(clusters: &mut [Cluster], bounds: &[Sphere], changed: &[u32]
             last = cluster;
         }
     }
-    enclosing(&clusters.iter().map(|c| c.sphere).collect::<Vec<_>>())
+    enclosing_iter(clusters.iter().map(|c| c.sphere))
 }
 
 /// Append to `out` the stored ranges `view` draws of items clustered as `clusters` (their
@@ -980,6 +1013,31 @@ mod tests {
         set.ranges(&square([0.0, 0.0], 60.0), false, &mut ranges);
         let drawn: u32 = ranges.iter().map(|r| r.end - r.start).sum();
         assert!(ranges.len() * 4 < drawn as usize, "{} runs for {drawn}", ranges.len());
+    }
+
+    #[test]
+    fn full_rewrites_preserve_caller_order_and_refit_every_cluster() {
+        let mut list = scatter(513);
+        let mut set = InstanceSet::new(BOUNDS, &list);
+        list.reverse();
+        for item in &mut list {
+            item.transform[3][0] += 2000.0;
+        }
+        let mut runs = vec![3..5];
+        set.write(0, &list, &mut runs);
+        assert_eq!(runs, [0..513]);
+        assert_eq!(set.in_callers_order(), list);
+        let view = square([2000.0, 0.0], 95.0);
+        let mut ranges = Vec::new();
+        set.ranges(&view, false, &mut ranges);
+        let mut drawn: Vec<_> = ranges
+            .into_iter()
+            .flat_map(|r| &set.data[r.start as usize..r.end as usize])
+            .map(|i| [i.color[0].to_bits(), i.color[1].to_bits()])
+            .collect();
+        drawn.sort_unstable();
+        assert!(!drawn.is_empty());
+        assert_eq!(drawn, seen(&view, &list));
     }
 
     #[test]

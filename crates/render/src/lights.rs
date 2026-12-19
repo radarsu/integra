@@ -892,6 +892,8 @@ pub(crate) struct Local {
     /// What the frame shades with.
     pub(crate) shaded: Vec<GpuLight>,
     pub(crate) stats: ClusterStats,
+    /// With no local lights the shader skips cluster reads. Only signal the transition.
+    empty: bool,
 }
 
 /// What a frame's lights are decided from.
@@ -922,6 +924,7 @@ impl Local {
             heroes: Vec::new(),
             shaded: Vec::new(),
             stats: ClusterStats::default(),
+            empty: true,
         }
     }
 
@@ -948,6 +951,17 @@ impl Local {
         let heroes = if gpu.atlas_size > 1 { frame.heroes } else { 0 };
         self.heroes = choose_heroes(&mut self.gathered, &self.heroes, heroes, camera.eye);
         let listed = self.gathered.lights.len().min(MAX_CLUSTERED).min(frame.most);
+        if listed == 0 && self.heroes.is_empty() {
+            self.stats = ClusterStats::default();
+            self.shaded.clear();
+            if !self.empty {
+                let grid = grid_uniform(camera, 0, &self.heroes, gpu.atlas_size);
+                uploads::write_buffer(queue, &gpu.uniform, 0, bytemuck::bytes_of(&grid));
+                self.empty = true;
+            }
+            return 0;
+        }
+        self.empty = false;
         self.binned.bin(&self.gathered.lights[..listed], camera);
         self.stats = self.binned.stats;
         self.shaded.clear();

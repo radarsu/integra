@@ -219,10 +219,15 @@ impl UniformBuffer {
 
     pub(crate) fn write(&mut self, queue: &wgpu::Queue, offset: u64, bytes: &[u8]) {
         let cached = &mut self.bytes[offset as usize..offset as usize + bytes.len()];
-        let Some(first) = cached.iter().zip(bytes).position(|(a, b)| a != b) else { return };
-        let last = cached.iter().zip(bytes).rposition(|(a, b)| a != b).unwrap() + 1;
-        let start = first / 4 * 4;
-        let end = last.next_multiple_of(4);
+        if cached == bytes {
+            return;
+        }
+        // Queue writes must start and end on a whole word. Uniform blocks and
+        // their subranges are already padded, so scan directly in those units.
+        assert_eq!(bytes.len() % 4, 0);
+        let mut words = cached.as_chunks::<4>().0.iter().zip(bytes.as_chunks::<4>().0);
+        let start = words.clone().position(|(a, b)| a != b).unwrap() * 4;
+        let end = (words.rposition(|(a, b)| a != b).unwrap() + 1) * 4;
         let changed = &bytes[start..end];
         let offset = offset + start as u64;
         uploads::write_buffer(queue, &self.buffer, offset, changed);
@@ -563,6 +568,9 @@ pub struct Gpu {
     pub(crate) adapter: wgpu::Adapter,
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
+    /// Native driver pipeline cache (Vulkan `VkPipelineCache`) when supported by the adapter:
+    /// shares compiled shader stages across pipelines without stalling or writing to disk.
+    pub(crate) pipeline_cache: Option<wgpu::PipelineCache>,
     pub(crate) max_dimension: u32,
     pub(crate) format: wgpu::TextureFormat,
     /// The sRGB view a surface whose own format is not sRGB is configured with, where the
@@ -575,32 +583,89 @@ impl Gpu {
     /// Open the GPU to draw onto `target` (on the web, a `<canvas>`). In a browser this uses
     /// WebGPU when the browser offers an adapter, else WebGL2 (through integra-webgl).
     pub async fn surface(target: wgpu::SurfaceTarget<'static>, width: u32, height: u32) -> Result<Gpu, RenderError> {
-        // In a browser, WebGPU only if `navigator.gpu` gives an adapter, found out before the
-        // canvas is claimed by a context (a canvas can only ever have one kind); else WebGL2.
+        Gpu::surface_with_present_mode(target, width, height, wgpu::PresentMode::AutoVsync).await
+    }
+
+    /// [`Gpu::surface`] configured directly with `present_mode`, avoiding a second swapchain
+    /// creation when callers want `AutoNoVsync`.
+    pub async fn surface_with_present_mode(
+        target: wgpu::SurfaceTarget<'static>,
+        width: u32,
+        height: u32,
+        present_mode: wgpu::PresentMode,
+    ) -> Result<Gpu, RenderError> {
+        // In a browser, probe WebGPU with a single `requestAdapter(HighPerformance)` before
+        // claiming the canvas (a canvas can only ever have one context kind), falling back to
+        // integra-webgl when WebGPU offers no adapter.
         #[cfg(target_arch = "wasm32")]
-        let instance = if wgpu::util::is_browser_webgpu_supported().await {
-            wgpu::Instance::new(wgpu::InstanceDescriptor {
+        let (instance, surface, adapter) = {
+            let webgpu = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::BROWSER_WEBGPU,
                 ..wgpu::InstanceDescriptor::new_without_display_handle()
-            })
-        } else {
-            wgpu::Instance::from_custom(integra_webgl::Instance::default())
+            });
+            match webgpu
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: None,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(adapter) => {
+                    let surface = webgpu.create_surface(target).map_err(|e| RenderError::Surface(e.to_string()))?;
+                    (webgpu, surface, adapter)
+                }
+                Err(_) => {
+                    let webgl = wgpu::Instance::from_custom(integra_webgl::Instance::default());
+                    let surface = webgl.create_surface(target).map_err(|e| RenderError::Surface(e.to_string()))?;
+                    let adapter = webgl
+                        .request_adapter(&wgpu::RequestAdapterOptions {
+                            power_preference: wgpu::PowerPreference::HighPerformance,
+                            compatible_surface: Some(&surface),
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| RenderError::Adapter(e.to_string()))?;
+                    (webgl, surface, adapter)
+                }
+            }
         };
         #[cfg(not(target_arch = "wasm32"))]
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
-            ..wgpu::InstanceDescriptor::new_without_display_handle()
-        });
-        let surface = instance.create_surface(target).map_err(|e| RenderError::Surface(e.to_string()))?;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| RenderError::Adapter(e.to_string()))?;
-        let (device, queue, max_dimension) = open_device(&adapter).await?;
+        let (instance, surface, adapter) = {
+            let open = async |target, backends| {
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                    backends,
+                    ..wgpu::InstanceDescriptor::new_without_display_handle()
+                });
+                let surface = instance.create_surface(target).map_err(|e| RenderError::Surface(e.to_string()))?;
+                let adapter = instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: Some(&surface),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| RenderError::Adapter(e.to_string()))?;
+                Ok::<_, RenderError>((instance, surface, adapter))
+            };
+            let all = wgpu::Backends::PRIMARY | wgpu::Backends::GL;
+            // Windows can spend hundreds of milliseconds opening the other drivers.
+            // Keep the window alive for a full retry if Vulkan cannot present to it
+            // or only finds a lower-power adapter on a hybrid system.
+            #[cfg(target_os = "windows")]
+            if let wgpu::SurfaceTarget::DisplayAndWindow(window) = target {
+                let window = std::sync::Arc::new(window);
+                match open(window.clone().into(), wgpu::Backends::VULKAN).await {
+                    Ok(found) if found.2.get_info().device_type == wgpu::DeviceType::DiscreteGpu => found,
+                    _ => open(window.into(), all).await?,
+                }
+            } else {
+                open(target, all).await?
+            }
+            #[cfg(not(target_os = "windows"))]
+            open(target, all).await?
+        };
+        let (device, queue, pipeline_cache, max_dimension) = open_device(&adapter).await?;
         let (width, height) = (width.clamp(1, max_dimension), height.clamp(1, max_dimension));
         let mut config = surface
             .get_default_config(&adapter, width, height)
@@ -614,7 +679,7 @@ impl Gpu {
         if browser || capabilities.usages.contains(wgpu::TextureUsages::COPY_SRC) {
             config.usage |= wgpu::TextureUsages::COPY_SRC;
         }
-        config.present_mode = wgpu::PresentMode::AutoVsync;
+        config.present_mode = present_mode;
         // A surface with no sRGB format (a WebGPU canvas) is given its sRGB view as well, so the
         // Flat path's scene, encoded as it is drawn, writes it directly. (Unverified on a real
         // swap chain: none can be opened here.)
@@ -628,6 +693,7 @@ impl Gpu {
             adapter,
             device,
             queue,
+            pipeline_cache,
             max_dimension,
             format,
             srgb_view,
@@ -684,13 +750,14 @@ impl Gpu {
         let mut adapters = instance.enumerate_adapters(wgpu::Backends::all()).await;
         let infos: Vec<_> = adapters.iter().map(|a| a.get_info()).collect();
         let adapter = adapters.swap_remove(choose(&infos).map_err(RenderError::Adapter)?);
-        let (device, queue, max_dimension) = open_device(&adapter).await?;
+        let (device, queue, pipeline_cache, max_dimension) = open_device(&adapter).await?;
         let texture = create_image(&device, width.clamp(1, max_dimension), height.clamp(1, max_dimension));
         Ok(Gpu {
             instance,
             adapter,
             device,
             queue,
+            pipeline_cache,
             max_dimension,
             format: IMAGE_FORMAT,
             srgb_view: None,
@@ -778,18 +845,25 @@ pub(crate) mod software {
     }
 }
 
-pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue, u32), RenderError> {
+pub(crate) async fn open_device(
+    adapter: &wgpu::Adapter,
+) -> Result<(wgpu::Device, wgpu::Queue, Option<wgpu::PipelineCache>, u32), RenderError> {
     // The adapter's real limits: bigger shadow maps and targets where the GPU allows them.
     let limits = adapter.limits();
+    #[cfg(not(target_arch = "wasm32"))]
+    let cache_feature = wgpu::Features::PIPELINE_CACHE;
+    #[cfg(target_arch = "wasm32")]
+    let cache_feature = wgpu::Features::empty();
     let (device, queue) = adapter
         .request_device(&wgpu::DeviceDescriptor {
             label: Some("integra"),
             // Block-compressed textures wherever the adapter decodes them ([`Compressed`]), at
             // every tier. Timestamps for the passes' GPU time (`timing`), where the adapter has
             // them: never at `Fallback` (WebGL2 has no queries, whatever a borrowed native context
-            // reports).
+            // reports). Pipeline cache natively on Vulkan to share compiled stages across PSOs.
             required_features: adapter.features()
                 & (Compressed::FEATURES
+                    | cache_feature
                     | if Tier::of(adapter) >= Tier::High {
                         wgpu::Features::TIMESTAMP_QUERY
                     } else {
@@ -800,7 +874,20 @@ pub(crate) async fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device
         })
         .await
         .map_err(|e| RenderError::Device(e.to_string()))?;
-    Ok((device, queue, limits.max_texture_dimension_2d))
+    #[cfg(not(target_arch = "wasm32"))]
+    let pipeline_cache = device.features().contains(wgpu::Features::PIPELINE_CACHE).then(|| {
+        // SAFETY: `data` is `None`, so the driver initializes a fresh empty Vulkan pipeline cache.
+        unsafe {
+            device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor {
+                label: Some("integra"),
+                data: None,
+                fallback: true,
+            })
+        }
+    });
+    #[cfg(target_arch = "wasm32")]
+    let pipeline_cache = None;
+    Ok((device, queue, pipeline_cache, limits.max_texture_dimension_2d))
 }
 
 pub(crate) fn create_image(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {

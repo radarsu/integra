@@ -3,13 +3,13 @@
 //! the frame, and each set is drawn per view with one indirect draw of what survived.
 //!
 //! - **Views.** Slot 0 is the camera's own view; then each shadow cascade and the shelter map, in
-//!   the order the frame culls them on the CPU; last, a copy of the camera's frustum for the
+//!   the order the frame culls them on the CPU; when drawn, a copy of the camera's frustum for the
 //!   initial prepass (its depth is what the camera's view is tested against). A local
 //!   light's view (a hero shadow) draws only what its light reaches and what is large enough
 //!   seen from it ([`MeshView`](crate::visibility::MeshView)). A set is drawn in a view only
 //!   where one of its clusters of instances can be, so a view far from most of a town-wide set
 //!   issues no empty draws.
-//! - **Two dispatches per set** (cull.wgsl): before the shadow maps, `cs_frustum` fills every slot
+//! - **Up to two dispatches per set** (cull.wgsl): before the shadow maps, `cs_frustum` fills every slot
 //!   but the camera's; after the prepass, its depth is reduced into a pyramid of farthest depths
 //!   (hiz.wgsl, [`HiZ`]) and `cs_main` fills slot 0 with what is inside the camera's frustum and
 //!   not behind what the prepass drew. The prepass is drawn for it whenever
@@ -269,6 +269,7 @@ struct Readback {
     bytes: u64,
     layout: Vec<Laid>,
     slots: u32,
+    has_prepass: bool,
     temporal: bool,
     frame: u64,
     state: readback::Readback,
@@ -285,18 +286,22 @@ struct HiZ {
 
 pub(crate) struct Culling {
     device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     /// The readback this frame's arguments are copied into, if one was free.
     pending: Option<usize>,
-    frustum: [wgpu::ComputePipeline; 2],
-    main: [wgpu::ComputePipeline; 2],
-    hiz_first: wgpu::ComputePipeline,
-    hiz_down: wgpu::ComputePipeline,
+    cull_module: std::cell::OnceCell<wgpu::ShaderModule>,
+    hiz_module: std::cell::OnceCell<wgpu::ShaderModule>,
+    frustum: [std::cell::OnceCell<wgpu::ComputePipeline>; 2],
+    main: [std::cell::OnceCell<wgpu::ComputePipeline>; 2],
+    hiz_first: std::cell::OnceCell<wgpu::ComputePipeline>,
+    hiz_down: std::cell::OnceCell<wgpu::ComputePipeline>,
     shared_layout: wgpu::BindGroupLayout,
     input_layout: wgpu::BindGroupLayout,
     hiz_layout: wgpu::BindGroupLayout,
     views: wgpu::Buffer,
     params: wgpu::Buffer,
     params_capacity: usize,
+    last_params: Vec<u8>,
     args: wgpu::Buffer,
     args_capacity: usize,
     out: wgpu::Buffer,
@@ -308,11 +313,16 @@ pub(crate) struct Culling {
     camera: Option<CullCamera>,
     history: Cell<Option<CullCamera>>,
     encoded: Cell<Option<CullCamera>>,
+    has_prepass: bool,
     two_phase: bool,
     hidden_triangles: u64,
     /// The arguments as each frame starts (instance counts zero), copied over them before each
     /// encoding of it (a still averaged over several encodes the frame again).
     template: wgpu::Buffer,
+    last_template: Vec<u32>,
+    /// Reused CPU staging buffers for `params` and `template` comparisons.
+    params_scratch: Vec<u8>,
+    template_scratch: Vec<u32>,
     /// A pyramid of one texel standing in until the prepass's exists.
     empty: wgpu::TextureView,
     shared: Option<wgpu::BindGroup>,
@@ -405,7 +415,7 @@ impl Culling {
         self.encoded.set(None);
     }
 
-    pub(crate) fn new(device: &wgpu::Device) -> Culling {
+    pub(crate) fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> Culling {
         let layout = |label, entries: &[wgpu::BindGroupLayoutEntry]| {
             device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
         };
@@ -437,27 +447,6 @@ impl Culling {
                 },
             ],
         );
-        let compute = |module: &wgpu::ShaderModule,
-                       layouts: &[Option<&wgpu::BindGroupLayout>],
-                       entry: &str,
-                       constants: &[(&str, f64)]| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(entry),
-                bind_group_layouts: layouts,
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&layout),
-                module,
-                entry_point: Some(entry),
-                compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
-                cache: None,
-            })
-        };
-        let cull = crate::tier::shader_module(device, crate::Tier::High, "cull", crate::Variant::FULL);
-        let hiz = crate::tier::shader_module(device, crate::Tier::High, "hiz", crate::Variant::FULL);
-        let cull_layouts = [Some(&shared_layout), Some(&input_layout)];
         let empty = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("empty depth pyramid"),
@@ -472,14 +461,18 @@ impl Culling {
             .create_view(&wgpu::TextureViewDescriptor::default());
         Culling {
             device: device.clone(),
+            pipeline_cache,
             pending: None,
-            frustum: std::array::from_fn(|i| compute(&cull, &cull_layouts, "cs_frustum", &[("clustered", i as f64)])),
-            main: std::array::from_fn(|i| compute(&cull, &cull_layouts, "cs_main", &[("clustered", i as f64)])),
-            hiz_first: compute(&hiz, &[Some(&hiz_layout)], "cs_hiz_first", &[]),
-            hiz_down: compute(&hiz, &[Some(&hiz_layout)], "cs_hiz_down", &[]),
+            cull_module: std::cell::OnceCell::new(),
+            hiz_module: std::cell::OnceCell::new(),
+            frustum: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+            main: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
+            hiz_first: std::cell::OnceCell::new(),
+            hiz_down: std::cell::OnceCell::new(),
             views: buffer(device, "cull views", size_of::<ViewsUniform>() as u64, PARAMS_USAGE),
             params: buffer(device, "cull sets", SET_STRIDE, PARAMS_USAGE),
             params_capacity: 1,
+            last_params: Vec::new(),
             args: buffer(device, "cull draws", ARGS_BYTES, ARGS_USAGE),
             args_capacity: 1,
             out: buffer(device, "culled instances", size_of::<MeshInstance>() as u64, OUT_USAGE),
@@ -495,9 +488,13 @@ impl Culling {
             camera: None,
             history: Cell::new(None),
             encoded: Cell::new(None),
+            has_prepass: false,
             two_phase: false,
             hidden_triangles: 0,
             template: buffer(device, "cull draws as they start", ARGS_BYTES, TEMPLATE_USAGE),
+            last_template: Vec::new(),
+            params_scratch: Vec::new(),
+            template_scratch: Vec::new(),
             empty,
             shared: None,
             inputs: HashMap::new(),
@@ -517,11 +514,78 @@ impl Culling {
         }
     }
 
-    /// A frame's culling starts, over `slots` view slots (see the module docs).
-    pub(crate) fn begin(&mut self, slots: usize, camera: CullCamera) {
+    fn compute_pipeline(
+        &self,
+        module: &wgpu::ShaderModule,
+        layouts: &[Option<&wgpu::BindGroupLayout>],
+        entry: &str,
+        constants: &[(&str, f64)],
+    ) -> wgpu::ComputePipeline {
+        let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(entry),
+            bind_group_layouts: layouts,
+            immediate_size: 0,
+        });
+        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&layout),
+            module,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions { constants, ..Default::default() },
+            cache: self.pipeline_cache.as_ref(),
+        })
+    }
+
+    pub(crate) fn prewarm(&self) {
+        for clustered in 0..2 {
+            self.frustum_pipeline(clustered);
+            self.main_pipeline(clustered);
+        }
+        self.hiz_first_pipeline();
+        self.hiz_down_pipeline();
+    }
+
+    fn cull_shader(&self) -> &wgpu::ShaderModule {
+        self.cull_module
+            .get_or_init(|| crate::tier::shader_module(&self.device, crate::Tier::High, "cull", crate::Variant::FULL))
+    }
+
+    fn hiz_shader(&self) -> &wgpu::ShaderModule {
+        self.hiz_module
+            .get_or_init(|| crate::tier::shader_module(&self.device, crate::Tier::High, "hiz", crate::Variant::FULL))
+    }
+
+    fn frustum_pipeline(&self, clustered: usize) -> &wgpu::ComputePipeline {
+        self.frustum[clustered].get_or_init(|| {
+            let cull_layouts = [Some(&self.shared_layout), Some(&self.input_layout)];
+            self.compute_pipeline(self.cull_shader(), &cull_layouts, "cs_frustum", &[("clustered", clustered as f64)])
+        })
+    }
+
+    fn main_pipeline(&self, clustered: usize) -> &wgpu::ComputePipeline {
+        self.main[clustered].get_or_init(|| {
+            let cull_layouts = [Some(&self.shared_layout), Some(&self.input_layout)];
+            self.compute_pipeline(self.cull_shader(), &cull_layouts, "cs_main", &[("clustered", clustered as f64)])
+        })
+    }
+
+    fn hiz_first_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.hiz_first
+            .get_or_init(|| self.compute_pipeline(self.hiz_shader(), &[Some(&self.hiz_layout)], "cs_hiz_first", &[]))
+    }
+
+    fn hiz_down_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.hiz_down
+            .get_or_init(|| self.compute_pipeline(self.hiz_shader(), &[Some(&self.hiz_layout)], "cs_hiz_down", &[]))
+    }
+
+    /// A frame's culling starts, over `slots` view slots (see the module docs); `has_prepass` says
+    /// whether the last slot is the prepass's copy of the camera frustum.
+    pub(crate) fn begin(&mut self, slots: usize, has_prepass: bool, camera: CullCamera) {
         assert!(slots <= MAX_SLOTS, "more views than GPU culling has slots for");
         self.sets.clear();
         self.slots = slots as u32;
+        self.has_prepass = has_prepass;
         self.out_used = 0;
         self.args_used = 0;
         self.flags_used = 0;
@@ -531,7 +595,8 @@ impl Culling {
             .hiz
             .as_ref()
             .map_or(MIN_HIDDEN_TRIANGLES, |h| MIN_HIDDEN_TRIANGLES.max(2 * h.size.0 as u64 * h.size.1 as u64));
-        self.two_phase = camera.temporal
+        self.two_phase = has_prepass
+            && camera.temporal
             && camera.occlusion
             && self.hidden_triangles >= threshold
             && self.history.get().is_some_and(|previous| history_matches(previous, camera));
@@ -633,6 +698,7 @@ impl Culling {
         if self.sets.len() > self.params_capacity {
             self.params_capacity = self.sets.len().next_power_of_two();
             self.params = buffer(device, "cull sets", self.params_capacity as u64 * SET_STRIDE, PARAMS_USAGE);
+            self.last_params.clear();
             grown = true;
         }
         let slots = self.args_used as usize;
@@ -640,6 +706,7 @@ impl Culling {
             self.args_capacity = slots.next_power_of_two();
             self.args = buffer(device, "cull draws", self.args_capacity as u64 * ARGS_BYTES, ARGS_USAGE);
             self.template = buffer(device, "cull draws as they start", self.args_capacity as u64 * ARGS_BYTES, TEMPLATE_USAGE);
+            self.last_template.clear();
             grown = true;
         }
         if self.out_used > self.out_capacity {
@@ -662,8 +729,10 @@ impl Culling {
         if grown || self.shared.is_none() {
             self.rebind(device);
         }
-        let mut params = vec![0u8; self.sets.len() * SET_STRIDE as usize];
-        let mut template = Vec::with_capacity(slots * 5);
+        self.params_scratch.clear();
+        self.params_scratch.resize(self.sets.len() * SET_STRIDE as usize, 0);
+        self.template_scratch.clear();
+        self.template_scratch.reserve(slots * 5);
         for (i, set) in self.sets.iter().enumerate() {
             let uniform = SetUniform {
                 sphere: set.sphere,
@@ -681,15 +750,23 @@ impl Culling {
                 near: set.near,
             };
             let at = i * SET_STRIDE as usize;
-            params[at..at + size_of::<SetUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
+            self.params_scratch[at..at + size_of::<SetUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
             for &(_, index_count) in &set.draws {
                 for _ in 0..self.draw_slots() {
-                    template.extend_from_slice(&[index_count, 0, 0, 0, 0]);
+                    self.template_scratch.extend_from_slice(&[index_count, 0, 0, 0, 0]);
                 }
             }
         }
-        uploads::write_buffer(queue, &self.params, 0, &params);
-        uploads::write_buffer(queue, &self.template, 0, bytemuck::cast_slice(&template));
+        if self.last_params != self.params_scratch {
+            uploads::write_buffer(queue, &self.params, 0, &self.params_scratch);
+            self.last_params.clear();
+            self.last_params.extend_from_slice(&self.params_scratch);
+        }
+        if self.last_template != self.template_scratch {
+            uploads::write_buffer(queue, &self.template, 0, bytemuck::cast_slice(&self.template_scratch));
+            self.last_template.clear();
+            self.last_template.extend_from_slice(&self.template_scratch);
+        }
         let mut uniform = ViewsUniform::zeroed();
         for (slot, view) in views.iter().take(MAX_SLOTS).enumerate() {
             uniform.planes[slot * 6..slot * 6 + 6].copy_from_slice(&view.planes());
@@ -701,10 +778,11 @@ impl Culling {
         uniform.params = [camera.scale[0], camera.scale[1], margin, if camera.occlusion { 1.0 } else { 0.0 }];
         uniform.eye = [camera.eye[0], camera.eye[1], camera.eye[2], 0.0];
         uniform.depth_eye = [camera.depth_eye[0], camera.depth_eye[1], camera.depth_eye[2], 0.0];
+        uniform.previous[3] = if self.has_prepass { 1.0 } else { 0.0 };
         if self.two_phase {
             let previous = self.history.get().unwrap();
             uniform.previous_view = previous.view;
-            uniform.previous = [previous.scale[0], previous.scale[1], 1.0, 0.0];
+            uniform.previous = [previous.scale[0], previous.scale[1], 1.0, 1.0];
         }
         uploads::write_buffer(queue, &self.views, 0, bytemuck::bytes_of(&uniform));
         self.reserve();
@@ -806,14 +884,15 @@ impl Culling {
         self.hiz.as_ref().map_or(0, |h| h.bytes)
     }
 
-    fn dispatch(&self, pass: &mut wgpu::ComputePass, pipelines: &[wgpu::ComputePipeline; 2]) {
+    fn dispatch(&self, pass: &mut wgpu::ComputePass, main: bool) {
         let Some(shared) = &self.shared else { return };
         let mut previous = None;
         for (i, set) in self.sets.iter().enumerate() {
             let Some((_, _, _, input)) = self.inputs.get(&set.retained) else { continue };
             let clustered = usize::from(set.count as usize >= MIN_CLUSTERED_INSTANCES);
             if previous != Some(clustered) {
-                pass.set_pipeline(&pipelines[clustered]);
+                let pipeline = if main { self.main_pipeline(clustered) } else { self.frustum_pipeline(clustered) };
+                pass.set_pipeline(pipeline);
                 previous = Some(clustered);
             }
             pass.set_bind_group(0, shared, &[(i as u64 * SET_STRIDE) as u32]);
@@ -822,7 +901,8 @@ impl Culling {
         }
     }
 
-    /// Every slot but the camera's, before the shadow maps.
+    /// Every slot but the camera's, before the shadow maps. When only the camera slot exists
+    /// (`slots <= 1`, no shadows and no prepass), skips the compute pass completely.
     pub(crate) fn encode_frustum(&self, encoder: &mut wgpu::CommandEncoder, profiler: &crate::timing::Profiler) {
         if self.sets.is_empty() {
             return;
@@ -832,12 +912,15 @@ impl Culling {
         if self.two_phase {
             encoder.clear_buffer(&self.visibility, 0, Some((self.params_capacity as u64 + self.flags_used as u64) * 4));
         }
+        if self.slots <= 1 {
+            return;
+        }
         let stamp = profiler.pass("cull");
         let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("cull"),
             timestamp_writes: stamp.as_ref().map(crate::timing::Stamp::compute),
         });
-        self.dispatch(&mut pass, &self.frustum);
+        self.dispatch(&mut pass, false);
     }
 
     /// The camera's slot, after the prepass (whose depth `occlusion` says the pyramid is to be
@@ -863,7 +946,7 @@ impl Culling {
                     self.encoded.set(self.camera);
                 }
             }
-            self.dispatch(&mut pass, &self.main);
+            self.dispatch(&mut pass, true);
         }
         if let Some(readback) = self.pending.map(|i| &self.readbacks[i]) {
             let bytes = self.args_used as u64 * ARGS_BYTES;
@@ -878,7 +961,7 @@ impl Culling {
     fn build_hiz(&self, pass: &mut wgpu::ComputePass) {
         if let Some(hiz) = &self.hiz {
             for (l, (group, (w, h))) in hiz.groups.iter().enumerate() {
-                pass.set_pipeline(if l == 0 { &self.hiz_first } else { &self.hiz_down });
+                pass.set_pipeline(if l == 0 { self.hiz_first_pipeline() } else { self.hiz_down_pipeline() });
                 pass.set_bind_group(0, group, &[]);
                 pass.dispatch_workgroups(w.div_ceil(8), h.div_ceil(8), 1);
             }
@@ -915,6 +998,7 @@ impl Culling {
                     bytes: 0,
                     layout: Vec::new(),
                     slots: 0,
+                    has_prepass: false,
                     temporal: false,
                     frame: 0,
                     state: readback::Readback::new(),
@@ -944,6 +1028,7 @@ impl Culling {
             })
             .collect();
         readback.slots = self.slots;
+        readback.has_prepass = self.has_prepass;
         readback.temporal = self.two_phase;
         readback.frame = self.frame;
         readback.state.reserve();
@@ -971,8 +1056,14 @@ impl Culling {
                 continue;
             };
             if readback.frame > self.stats.frame && !words.is_empty() {
-                let (counts, stats, hidden) =
-                    tally(&words, &readback.layout, readback.slots, readback.frame, readback.temporal);
+                let (counts, stats, hidden) = tally(
+                    &words,
+                    &readback.layout,
+                    readback.slots,
+                    readback.has_prepass,
+                    readback.frame,
+                    readback.temporal,
+                );
                 self.counts = counts;
                 self.stats = stats;
                 self.hidden_triangles = hidden;
@@ -1022,6 +1113,7 @@ fn tally(
     words: &[u32],
     layout: &[Laid],
     slots: u32,
+    has_prepass: bool,
     frame: u64,
     temporal: bool,
 ) -> (HashMap<(usize, usize, u32), u32>, CullStats, u64) {
@@ -1041,8 +1133,10 @@ fn tally(
         };
         let frustum = if temporal {
             words.get(args_total * 5 + i).copied().unwrap_or(0).min(count)
-        } else {
+        } else if has_prepass {
             in_slot(slots - 1)
+        } else {
+            in_slot(0)
         };
         stats.in_frustum += frustum as u64;
         let indices = laid.draws.first().map_or(0, |d| d.0);
@@ -1057,7 +1151,7 @@ fn tally(
                 }
                 if slot == 0 {
                     stats.drawn += n as u64;
-                } else if slot + 1 == slots {
+                } else if has_prepass && slot + 1 == slots {
                     stats.prepassed += n as u64;
                 } else if slot == slots {
                     stats.retried += n as u64;
@@ -1085,7 +1179,7 @@ mod tests {
             30, 4, 0, 0, 0, 30, 9, 0, 0, 0, 30, 6, 0, 0, 0, //
             12, 0, 0, 0, 0, 12, 2, 0, 0, 0, 12, 99, 0, 0, 0,
         ];
-        let (counts, stats, hidden) = tally(&words, &[laid(7, 0, 10, 30), laid(9, 3, 5, 12)], 3, 4, false);
+        let (counts, stats, hidden) = tally(&words, &[laid(7, 0, 10, 30), laid(9, 3, 5, 12)], 3, true, 4, false);
         assert_eq!(hidden, 40);
         assert_eq!(counts[&(7, 0, 0)], 4);
         assert_eq!(counts[&(9, 0, 2)], 5, "never more than the set holds");
@@ -1108,7 +1202,7 @@ mod tests {
     fn temporal_counts_separate_frustum_initial_and_retry() {
         // Main, cascade, initial prepass, retry, followed by the full-frustum counter.
         let words = [30, 7, 0, 0, 0, 30, 9, 0, 0, 0, 30, 2, 0, 0, 0, 30, 5, 0, 0, 0, 10];
-        let (counts, stats, hidden) = tally(&words, &[laid(7, 0, 10, 30)], 3, 8, true);
+        let (counts, stats, hidden) = tally(&words, &[laid(7, 0, 10, 30)], 3, true, 8, true);
         assert_eq!((counts[&(7, 0, 2)], counts[&(7, 0, 3)]), (2, 5));
         assert_eq!((stats.in_frustum, stats.prepassed, stats.retried, stats.drawn, stats.casters), (10, 2, 5, 7, 9));
         assert_eq!(hidden, 30);
@@ -1124,7 +1218,7 @@ mod tests {
             6, 4, 0, 0, 0, 6, 2, 0, 0, 0,
         ];
         let set = Laid { retained: 5, args: 0, count: 10, draws: vec![(12, true), (30, true), (6, false)] };
-        let (counts, stats, _) = tally(&words, &[set], 2, 1, false);
+        let (counts, stats, _) = tally(&words, &[set], 2, true, 1, false);
         assert_eq!((counts[&(5, 1, 0)], counts[&(5, 2, 0)], counts[&(5, 0, 1)]), (4, 4, 1));
         assert_eq!((stats.drawn, stats.prepassed, stats.in_frustum), (7, 3, 3));
     }

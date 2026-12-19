@@ -63,6 +63,7 @@ export async function create({ canvas, width, height, scene, motion, config, loo
 
   // Where the start goes (its first frame's pipelines compile in that frame: the harness's first_frame_ms).
   const startup = { init_ms: initialized - begun, build_ms: performance.now() - initialized };
+  let firstDoneMs = null;
   let updateMs = 0;
   const pool = () => renderer.backend.timestampQueryPool.render;
   const timed = new Set();
@@ -81,6 +82,7 @@ export async function create({ canvas, width, height, scene, motion, config, loo
       view.position.set(c.eye[0], c.eye[1], c.eye[2]);
       view.lookAt(c.target[0], c.target[1], c.target[2]);
       renderer.render(world, view);
+      if (k === 0) renderer.backend.device.queue.onSubmittedWorkDone().then(() => { firstDoneMs = performance.now(); });
       return renderer.info.frame;
     },
     /** Every render pass's timestamps of the frames resolved since the last time, summed per frame. */
@@ -104,6 +106,7 @@ export async function create({ canvas, width, height, scene, motion, config, loo
     updateMs() {
       return updateMs;
     },
+    firstDoneMs() { return firstDoneMs; },
     stats() {
       return { draws: renderer.info.render.drawCalls, triangles: renderer.info.render.triangles, frame_calls: renderer.info.render.frameCalls };
     },

@@ -1087,7 +1087,7 @@ impl GuideBuffers {
     pub(crate) fn draw_tags(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: &crate::RenderPipeline,
         view: &wgpu::BindGroup,
         depth: &wgpu::BindGroup,
     ) -> bool {
@@ -1112,8 +1112,8 @@ impl GuideBuffers {
     pub(crate) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        hidden: &wgpu::RenderPipeline,
-        visible: &wgpu::RenderPipeline,
+        hidden: &crate::RenderPipeline,
+        visible: &crate::RenderPipeline,
     ) {
         if self.count == 0 {
             return;

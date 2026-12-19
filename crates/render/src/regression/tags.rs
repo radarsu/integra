@@ -225,7 +225,7 @@ fn tags_and_layers_add_only_their_own() {
         Err(error) => return eprintln!("skipped: {error}"),
     };
     let cheap = all_off(Settings { image_samples: 1, ..Settings::default() });
-    let mut renderer = pollster::block_on(Renderer::new(gpu, cheap));
+    let mut renderer = pollster::block_on(Renderer::new_prewarmed(gpu, cheap));
     let renderer = &mut renderer;
     renderer.capture_errors();
     let off = renderer.footprint();

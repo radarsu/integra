@@ -162,8 +162,19 @@ fn table(device: &wgpu::Device, label: &str, size: [u32; 3], dimension: wgpu::Te
     Table { view: texture.create_view(&wgpu::TextureViewDescriptor::default()) }
 }
 
+/// The tables' compute pipelines, compiled lazily on first actual atmosphere draw (`OnceCell`).
+struct AirPipelines {
+    transmittance: wgpu::ComputePipeline,
+    multiple: wgpu::ComputePipeline,
+    sky_view: wgpu::ComputePipeline,
+    aerial: wgpu::ComputePipeline,
+    volume: wgpu::ComputePipeline,
+}
+
 /// The tables, their passes and what they were last made for.
 pub(crate) struct AirTables {
+    device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     sampler: wgpu::Sampler,
     transmittance: Table,
     multiple: Table,
@@ -171,12 +182,10 @@ pub(crate) struct AirTables {
     pub(crate) panorama: Option<crate::panorama::Panorama>,
     aerial: Table,
     scene_layout: wgpu::BindGroupLayout,
+    first_layout: wgpu::BindGroupLayout,
+    plain_layout: wgpu::BindGroupLayout,
     volume_layout: wgpu::BindGroupLayout,
-    transmittance_pass: wgpu::ComputePipeline,
-    multiple_pass: wgpu::ComputePipeline,
-    sky_view_pass: wgpu::ComputePipeline,
-    aerial_pass: wgpu::ComputePipeline,
-    volume_pass: wgpu::ComputePipeline,
+    pipelines: std::cell::OnceCell<AirPipelines>,
     transmittance_group: wgpu::BindGroup,
     multiple_group: wgpu::BindGroup,
     sky_view_group: wgpu::BindGroup,
@@ -267,7 +276,7 @@ fn entry(binding: u32, view: &wgpu::TextureView) -> wgpu::BindGroupEntry<'_> {
 }
 
 impl AirTables {
-    pub(crate) fn new(device: &wgpu::Device, module: &wgpu::ShaderModule) -> AirTables {
+    pub(crate) fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> AirTables {
         let d2 = wgpu::TextureDimension::D2;
         let transmittance = table(device, "air transmittance", [TRANSMITTANCE.0, TRANSMITTANCE.1, 1], d2);
         let multiple = table(device, "air multiple scattering", [MULTIPLE.0, MULTIPLE.1, 1], d2);
@@ -333,26 +342,6 @@ impl AirTables {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let pipeline = |entry: &str, second: &wgpu::BindGroupLayout| {
-            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some(entry),
-                bind_group_layouts: &[Some(&scene_layout), Some(second)],
-                immediate_size: 0,
-            });
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&layout),
-                module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-        let transmittance_pass = pipeline("air_transmittance_lut", &first_layout);
-        let multiple_pass = pipeline("air_multiple_lut", &plain_layout);
-        let sky_view_pass = pipeline("air_sky_view_lut", &plain_layout);
-        let aerial_pass = pipeline("air_aerial_lut", &volume_layout);
-        let volume_pass = pipeline("air_volume", &volume_layout);
         let group = |layout: &wgpu::BindGroupLayout, entries: &[wgpu::BindGroupEntry]| {
             device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("air"), layout, entries })
         };
@@ -381,6 +370,8 @@ impl AirTables {
             ],
         );
         AirTables {
+            device: device.clone(),
+            pipeline_cache,
             sampler,
             transmittance,
             multiple,
@@ -388,12 +379,10 @@ impl AirTables {
             panorama: None,
             aerial,
             scene_layout,
+            first_layout,
+            plain_layout,
             volume_layout,
-            transmittance_pass,
-            multiple_pass,
-            sky_view_pass,
-            aerial_pass,
-            volume_pass,
+            pipelines: std::cell::OnceCell::new(),
             transmittance_group,
             multiple_group,
             sky_view_group,
@@ -404,6 +393,38 @@ impl AirTables {
             fog_kept: Box::new(bytemuck::Zeroable::zeroed()),
             fog_order: Vec::new(),
         }
+    }
+
+    pub(crate) fn prewarm(&self) {
+        self.pipelines();
+    }
+
+    fn pipelines(&self) -> &AirPipelines {
+        self.pipelines.get_or_init(|| {
+            let module = crate::tier::shader_module(&self.device, crate::Tier::High, "air", crate::tier::Variant::FULL);
+            let pipeline = |entry: &str, second: &wgpu::BindGroupLayout| {
+                let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some(entry),
+                    bind_group_layouts: &[Some(&self.scene_layout), Some(second)],
+                    immediate_size: 0,
+                });
+                self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache: self.pipeline_cache.as_ref(),
+                })
+            };
+            AirPipelines {
+                transmittance: pipeline("air_transmittance_lut", &self.first_layout),
+                multiple: pipeline("air_multiple_lut", &self.plain_layout),
+                sky_view: pipeline("air_sky_view_lut", &self.plain_layout),
+                aerial: pipeline("air_aerial_lut", &self.volume_layout),
+                volume: pipeline("air_volume", &self.volume_layout),
+            }
+        })
     }
 
     /// The fog the volume takes this frame: of `fog`, those within `reach` metres of `eye` that
@@ -514,6 +535,7 @@ impl AirTables {
         if !(plan.tables || plan.sky || plan.aerial || plan.volume) {
             return;
         }
+        let pipes = self.pipelines();
         let mut pass =
             encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("air"), timestamp_writes: None });
         pass.set_bind_group(0, &frame.scene_group, &[]);
@@ -523,17 +545,17 @@ impl AirTables {
             pass.dispatch_workgroups(size[0].div_ceil(GROUP), size[1].div_ceil(GROUP), 1);
         };
         if plan.tables {
-            run(&self.transmittance_pass, &self.transmittance_group, [TRANSMITTANCE.0, TRANSMITTANCE.1]);
-            run(&self.multiple_pass, &self.multiple_group, [MULTIPLE.0, MULTIPLE.1]);
+            run(&pipes.transmittance, &self.transmittance_group, [TRANSMITTANCE.0, TRANSMITTANCE.1]);
+            run(&pipes.multiple, &self.multiple_group, [MULTIPLE.0, MULTIPLE.1]);
         }
         if plan.sky {
-            run(&self.sky_view_pass, &self.sky_view_group, [SKY_VIEW.0, SKY_VIEW.1]);
+            run(&pipes.sky_view, &self.sky_view_group, [SKY_VIEW.0, SKY_VIEW.1]);
         }
         if plan.aerial {
-            run(&self.aerial_pass, &self.aerial_group, [AERIAL[0], AERIAL[1]]);
+            run(&pipes.aerial, &self.aerial_group, [AERIAL[0], AERIAL[1]]);
         }
         if let (true, Some((_, group, size))) = (plan.volume, &frame.volume) {
-            run(&self.volume_pass, group, [size[0], size[1]]);
+            run(&pipes.volume, group, [size[0], size[1]]);
         }
     }
 }

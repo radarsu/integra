@@ -138,18 +138,23 @@ struct Meter {
 }
 
 /// The lens at `High`: the meter, the adapted exposure and the look table, with the bind group
-/// the post module's group 1 (`lens_high.wgsl`) reads.
+/// the post module's group 1 (`lens_high.wgsl`) reads. Its compute pipelines compile lazily on
+/// first actual use (`OnceCell`).
 pub(crate) struct LensGpu {
     pub(crate) group: wgpu::BindGroup,
+    device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     adapted: Tex,
     look: wgpu::TextureView,
     look_texture: wgpu::Texture,
     histogram: wgpu::Buffer,
     meter: UniformBuffer,
     compute_layout: wgpu::BindGroupLayout,
-    histogram_pipeline: wgpu::ComputePipeline,
-    adapt_pipeline: wgpu::ComputePipeline,
-    look_pipeline: wgpu::ComputePipeline,
+    pipeline_layout: wgpu::PipelineLayout,
+    shader: std::cell::OnceCell<wgpu::ShaderModule>,
+    histogram_pipeline: std::cell::OnceCell<wgpu::ComputePipeline>,
+    adapt_pipeline: std::cell::OnceCell<wgpu::ComputePipeline>,
+    look_pipeline: std::cell::OnceCell<wgpu::ComputePipeline>,
     /// Over the scene's HDR image (made anew with the targets).
     compute_group: Option<wgpu::BindGroup>,
     /// The saturation the look table was baked for.
@@ -198,7 +203,12 @@ impl LensGpu {
         [&self.adapted.texture, &self.look_texture]
     }
 
-    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue, layout: &wgpu::BindGroupLayout) -> LensGpu {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+    ) -> LensGpu {
         let float = wgpu::TextureSampleType::Float { filterable: true };
         let storage = |binding, dimension| wgpu::BindGroupLayoutEntry {
             binding,
@@ -291,38 +301,51 @@ impl LensGpu {
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&look) },
             ],
         });
-        let module = crate::tier::shader_module(device, crate::Tier::High, "exposure", crate::Variant::FULL);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("meter"),
             bind_group_layouts: &[Some(&compute_layout)],
             immediate_size: 0,
         });
-        let pipeline = |entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&pipeline_layout),
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
         LensGpu {
-            histogram_pipeline: pipeline("cs_histogram"),
-            adapt_pipeline: pipeline("cs_adapt"),
-            look_pipeline: pipeline("cs_look"),
             group,
+            device: device.clone(),
+            pipeline_cache,
             adapted,
             look,
             look_texture,
             histogram,
             meter,
             compute_layout,
+            pipeline_layout,
+            shader: std::cell::OnceCell::new(),
+            histogram_pipeline: std::cell::OnceCell::new(),
+            adapt_pipeline: std::cell::OnceCell::new(),
+            look_pipeline: std::cell::OnceCell::new(),
             compute_group: None,
             baked: None,
             last_time: None,
             neutral: true,
         }
+    }
+
+    pub(crate) fn prewarm(&self) {
+        self.look_pipeline.get_or_init(|| self.compute_pipeline("cs_look"));
+        self.histogram_pipeline.get_or_init(|| self.compute_pipeline("cs_histogram"));
+        self.adapt_pipeline.get_or_init(|| self.compute_pipeline("cs_adapt"));
+    }
+
+    fn compute_pipeline(&self, entry: &str) -> wgpu::ComputePipeline {
+        let module = self.shader.get_or_init(|| {
+            crate::tier::shader_module(&self.device, crate::Tier::High, "exposure", crate::Variant::FULL)
+        });
+        self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&self.pipeline_layout),
+            module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: self.pipeline_cache.as_ref(),
+        })
     }
 
     /// Meter the scene's HDR image `hdr` from now on (it is made anew with the targets).
@@ -377,27 +400,30 @@ impl LensGpu {
     ) {
         let Some(group) = &self.compute_group else { return };
         if work.bake {
+            let look = self.look_pipeline.get_or_init(|| self.compute_pipeline("cs_look"));
             let stamp = profiler.pass("look table");
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("look table"),
                 timestamp_writes: stamp.as_ref().map(crate::timing::Stamp::compute),
             });
-            pass.set_pipeline(&self.look_pipeline);
+            pass.set_pipeline(look);
             pass.set_bind_group(0, group, &[]);
             let groups = LOOK_SIZE.div_ceil(4);
             pass.dispatch_workgroups(groups, groups, groups);
         }
         if work.meter {
+            let histogram = self.histogram_pipeline.get_or_init(|| self.compute_pipeline("cs_histogram"));
+            let adapt = self.adapt_pipeline.get_or_init(|| self.compute_pipeline("cs_adapt"));
             let stamp = profiler.pass("exposure");
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("exposure"),
                 timestamp_writes: stamp.as_ref().map(crate::timing::Stamp::compute),
             });
             pass.set_bind_group(0, group, &[]);
-            pass.set_pipeline(&self.histogram_pipeline);
+            pass.set_pipeline(histogram);
             let samples = (size.0.div_ceil(METER_STRIDE), size.1.div_ceil(METER_STRIDE));
             pass.dispatch_workgroups(samples.0.div_ceil(HISTOGRAM_GROUP), samples.1.div_ceil(HISTOGRAM_GROUP), 1);
-            pass.set_pipeline(&self.adapt_pipeline);
+            pass.set_pipeline(adapt);
             pass.dispatch_workgroups(1, 1, 1);
         }
     }

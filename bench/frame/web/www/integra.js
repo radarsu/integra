@@ -12,7 +12,7 @@ export async function create({ canvas, width, height, count, motion, config, loo
   const occlusion = (params.get('occlusion') ?? String(look.integra_occlusion_culling)) === 'true';
   const arena = await createArena(canvas, width, height, count, motion, config, path, occlusion, gpuTiming, look.sun, look.integra_exposure);
   // Where the start goes: the module's compile and instantiation, then the renderer's set-up (its
-  // pipelines compiled ahead, each timed by the renderer).
+  // ahead-of-time compiles, if any). First-use compiles are included in first_done_ms.
   const compiles = JSON.parse(arena.compiles());
   const startup = { wasm_ms: loaded - begun, create_ms: performance.now() - loaded, compiles };
   let request = null;
@@ -42,6 +42,7 @@ export async function create({ canvas, width, height, count, motion, config, loo
     updateMs() {
       return arena.update_ms();
     },
+    firstDoneMs() { return arena.first_done_ms(); },
     stats() {
       return JSON.parse(arena.stats());
     },

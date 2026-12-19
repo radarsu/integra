@@ -330,7 +330,7 @@ impl BoxSets {
     pub(crate) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: &crate::RenderPipeline,
         cube: &crate::Mesh,
         view: usize,
         draw: impl Fn(u64, u64),
@@ -343,7 +343,7 @@ impl BoxSets {
     pub(crate) fn draw_glass(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: &crate::RenderPipeline,
         cube: &crate::Mesh,
         draw: impl Fn(u64, u64),
     ) {
@@ -353,7 +353,7 @@ impl BoxSets {
     fn draw_part(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: &crate::RenderPipeline,
         cube: &crate::Mesh,
         part: usize,
         view: usize,

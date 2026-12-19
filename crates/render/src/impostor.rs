@@ -154,7 +154,7 @@ impl Impostors {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mipmaps: &crate::mipmaps::Mipmaps,
-        pipelines: &HashMap<Shading, [wgpu::RenderPipeline; 2]>,
+        pipelines: &HashMap<Shading, [crate::RenderPipeline; 2]>,
         group: &wgpu::BindGroup,
         parts: &[Part<'_>],
         sphere: ([f32; 3], f32),

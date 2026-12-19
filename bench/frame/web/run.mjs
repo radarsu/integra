@@ -28,7 +28,7 @@
 // From the sandbox, with nothing installed on the bench computer (it has Chrome and node):
 //
 // 1. Builds the integra page (`integra-frame-web`, wasm32, the shipping profile: thin LTO, one
-//    codegen unit, bound by scripts/web/bind-wasm.sh as the game's client is: no name section,
+//    codegen unit, bound like the game client with wasm-bindgen: no name section,
 //    wasm-opt -O3), the scene's JSON for each count (`frame-scene`), and stages them with the pages
 //    (www/), three.js's pinned build (bench/js's node_modules) and the file server.
 // 2. Carries the stage to the bench computer (`devices push`).
@@ -244,8 +244,14 @@ function build(counts) {
   sh('cargo', ['build', '-p', 'integra-frame-web', '--target', 'wasm32-unknown-unknown', '--release'], { cwd: BENCH });
   rmSync(STAGE, { recursive: true, force: true });
   mkdirSync(join(STAGE, 'three'), { recursive: true });
-  // The game client's own binding: no name section, wasm-opt -O3 (what ships).
-  sh('sh', ['scripts/web/bind-wasm.sh', 'release', join(BENCH, 'target/wasm32-unknown-unknown/release/integra_frame_web.wasm'), join(STAGE, 'pkg')]);
+  // Match the client's shipping flags without depending on a game checkout.
+  const target = resolve(BENCH, process.env.CARGO_TARGET_DIR ?? 'target');
+  const wasm = join(target, 'wasm32-unknown-unknown/release/integra_frame_web.wasm');
+  const pkg = join(STAGE, 'pkg');
+  sh('wasm-bindgen', ['--target', 'web', '--no-typescript', '--remove-name-section', '--out-dir', pkg, wasm]);
+  const bound = join(pkg, 'integra_frame_web_bg.wasm');
+  sh('wasm-opt', ['-O3', '--enable-bulk-memory', '--enable-nontrapping-float-to-int', '--enable-sign-ext',
+    '--enable-mutable-globals', '--enable-reference-types', '--enable-multivalue', '--strip-producers', bound, '-o', bound]);
   for (const count of counts) {
     const json = sh('cargo', ['run', '-q', '--release', '-p', 'integra-frame-scene', '--bin', 'frame-scene', String(count)], { cwd: BENCH, quietly: true });
     writeFileSync(join(STAGE, `scene-${count}.json`), json);
@@ -559,6 +565,7 @@ function measured(r) {
       over_16_7: share(16.7),
       over_33_3: share(33.3),
       first_frame_ms: r.first_frame_ms,
+      first_done_ms: r.first_done_ms,
       heap_growth_mb: r.heap_start != null && r.heap_end != null ? round((r.heap_end - r.heap_start) / 1048576, 2) : null,
       draws: r.stats.draws,
       triangles: r.stats.triangles,
@@ -576,7 +583,7 @@ const median = (xs) => {
 function aggregate(runs) {
   const pick = (path) => median(runs.map((r) => path.split('.').reduce((o, k) => o?.[k], r.stats)));
   const pooled = runs.flatMap((r) => r.frames);
-  const numbers = ['fps', 'over_16_7', 'over_33_3', 'first_frame_ms', 'heap_growth_mb', 'gpu_coverage', 'draws', 'triangles'];
+  const numbers = ['fps', 'over_16_7', 'over_33_3', 'first_frame_ms', 'first_done_ms', 'heap_growth_mb', 'gpu_coverage', 'draws', 'triangles'];
   const series = ['interval_ms', 'cpu_ms', 'update_ms', 'gpu_ms', 'gpu_span_ms'];
   const med = Object.fromEntries(numbers.map((k) => [k, round(pick(k))]));
   for (const s of series) med[s] = Object.fromEntries(['mean', 'p50', 'p95', 'p99', 'max'].map((q) => [q, round(pick(`${s}.${q}`))]));
@@ -595,14 +602,14 @@ function aggregate(runs) {
 
 function tables(report) {
   const out = [];
-  const head = '| engine | fps | interval mean / p50 / p95 / p99 ms | pooled p95 / p99 | cpu mean / p95 ms | gpu mean / p95 ms | >16.7 / >33.3 ms | first frame ms | heap +MB | draws / tris |';
+  const head = '| engine | fps | interval mean / p50 / p95 / p99 ms | pooled p95 / p99 | cpu mean / p95 ms | gpu mean / p95 ms | >16.7 / >33.3 ms | first submit / queue done ms | heap +MB | draws / tris |';
   const rule = '|---|---|---|---|---|---|---|---|---|---|';
   for (const c of report.conditions) {
     out.push(`\n### ${c.count} · ${c.motion} · ${c.config} · ${c.pacing}\n`, head, rule);
     for (const engine of Object.keys(c.engines)) {
       const { median: m, pooled: p } = c.engines[engine];
       const pct = (x) => (x == null ? '' : `${round(x * 100, 1)}%`);
-      out.push(`| ${engine} | ${m.fps} | ${m.interval_ms.mean} / ${m.interval_ms.p50} / ${m.interval_ms.p95} / ${m.interval_ms.p99} | ${p.interval_ms?.p95} / ${p.interval_ms?.p99} | ${m.cpu_ms.mean} / ${m.cpu_ms.p95} | ${m.gpu_ms.mean ?? '–'} / ${m.gpu_ms.p95 ?? '–'} | ${pct(m.over_16_7)} / ${pct(m.over_33_3)} | ${m.first_frame_ms} | ${m.heap_growth_mb} | ${m.draws} / ${m.triangles} |`);
+      out.push(`| ${engine} | ${m.fps} | ${m.interval_ms.mean} / ${m.interval_ms.p50} / ${m.interval_ms.p95} / ${m.interval_ms.p99} | ${p.interval_ms?.p95} / ${p.interval_ms?.p99} | ${m.cpu_ms.mean} / ${m.cpu_ms.p95} | ${m.gpu_ms.mean ?? '–'} / ${m.gpu_ms.p95 ?? '–'} | ${pct(m.over_16_7)} / ${pct(m.over_33_3)} | ${m.first_frame_ms} / ${m.first_done_ms ?? '–'} | ${m.heap_growth_mb} | ${m.draws} / ${m.triangles} |`);
     }
   }
   return out.join('\n');

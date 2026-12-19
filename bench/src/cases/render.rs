@@ -14,7 +14,7 @@ use std::f32::consts::TAU;
 
 use integra_render::{
     Buckets, Camera, Frustum, InstanceSet, LightGrid, MeshInstance, MeshView, Particle, PointLight, Sprite, ViewCull,
-    ViewPlan, back_to_front, cull_instances, frustum_planes, instance_sphere, shadowed_views, view_ranges,
+    ViewPlan, back_to_front, frustum_planes, instance_sphere, shadowed_views, view_ranges,
 };
 use serde_json::{Value, json};
 
@@ -29,7 +29,7 @@ pub fn cases() -> Vec<Case> {
         Case {
             id: "render.cull",
             title: "which of 20k scattered trees, rocks and bushes the camera sees (frustum against bounding volumes)",
-            mechanism: "integra-render frustum_planes + cull_instances (StaticMeshes::prepare, camera view)",
+            mechanism: "integra-render frustum_planes + MeshView::cull_instances (StaticMeshes::prepare, camera view)",
             params: json!({ "instances": INSTANCES }),
             // Bevy's own visibility check is a sphere and then an oriented box test against the
             // mesh's AABB, with no margin for wind sway, so it keeps a few percent fewer than the
@@ -382,11 +382,10 @@ impl Cull {
 
 impl Workload for Cull {
     fn run(&mut self) -> f64 {
-        let frustum = Frustum::new(frustum_planes(&self.view_proj));
+        let view = MeshView::new(frustum_planes(&self.view_proj));
         self.out.clear();
         for (bounds, instances) in MESHES.iter().zip(&self.batches) {
-            let visible = |c: [f32; 3], r: f32| frustum.intersects_sphere(c, r);
-            cull_instances(instances, (bounds.center, bounds.radius()), visible, &mut self.out);
+            view.cull_instances(instances, (bounds.center, bounds.radius()), &mut self.out);
         }
         self.out.len() as f64
     }

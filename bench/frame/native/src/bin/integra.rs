@@ -1,6 +1,6 @@
 //! The frame arena's integra side: the scene in a winit window, drawn by `integra-render` as the
-//! game draws (a `Gpu::surface` on the window, presenting `AutoNoVsync` when uncapped and
-//! `AutoVsync` with vsync (`Gpu::set_present_mode`), a `Renderer` built for its `Settings`, one
+//! game draws (a `Gpu::surface_with_present_mode` on the window, presenting `AutoNoVsync` when uncapped and
+//! `AutoVsync` with vsync, a `Renderer` built for its `Settings`, one
 //! `Renderer::render` a frame on the event loop's thread). Options: the crate's documentation
 //! (`src/lib.rs`), `--moving transient|retained` and `--drive poll|redraw` (what starts a frame:
 //! the event loop running dry, `ControlFlow::Poll`, by default; or the window's redraw, asked for after
@@ -22,7 +22,7 @@
 //! eye adapting, upscale and sharpen; shadows but in the `shadows` config, there 4 cascades of 2048
 //! texels over 150 m, as Bevy's defaults). What stays, being how integra draws: the scene into a
 //! float HDR target with 4× MSAA (Bevy's default camera draws 8-bit and tone maps in its material
-//! shader), a sky drawn behind the objects (a flat gradient of the background colour, which is also
+//! shader), a constant sky cleared to the background colour (also
 //! the ambient light: Bevy clears to the colour), specular anti-aliasing in the shading, and a
 //! composite pass (AgX tone mapping and the grade's contrast and saturation; Bevy's upscaling pass
 //! is its counterpart). A frame whose retained scene, view and light are unchanged (`static`) draws
@@ -154,18 +154,23 @@ impl ApplicationHandler for App {
             size.height,
             ms(self.clock.process_start.elapsed())
         );
+        let present_mode = match self.args.pacing {
+            Pacing::Uncapped => integra_render::wgpu::PresentMode::AutoNoVsync,
+            Pacing::Vsync => integra_render::wgpu::PresentMode::AutoVsync,
+        };
         let t0 = Instant::now();
-        let mut gpu = match pollster::block_on(Gpu::surface(window.clone().into(), size.width, size.height)) {
+        let gpu = match pollster::block_on(Gpu::surface_with_present_mode(
+            window.clone().into(),
+            size.width,
+            size.height,
+            present_mode,
+        )) {
             Ok(gpu) => gpu,
             Err(e) => {
                 self.exit = Some(format!("no GPU surface: {e}"));
                 return event_loop.exit();
             }
         };
-        gpu.set_present_mode(match self.args.pacing {
-            Pacing::Uncapped => integra_render::wgpu::PresentMode::AutoNoVsync,
-            Pacing::Vsync => integra_render::wgpu::PresentMode::AutoVsync,
-        });
         let surface_ms = ms(t0.elapsed());
         let t1 = Instant::now();
         let mut renderer = pollster::block_on(Renderer::new(gpu, settings(&self.args)));

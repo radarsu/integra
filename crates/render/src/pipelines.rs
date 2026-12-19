@@ -4,8 +4,10 @@
 use super::*;
 
 mod create;
+mod deferred;
 mod layouts;
 mod spec;
+pub(crate) use deferred::{ComputePipeline, Deferred, RenderPipeline};
 
 pub(crate) use create::create_pipelines;
 pub(crate) use layouts::{
@@ -79,13 +81,13 @@ pub(crate) struct VfxComputeLayouts {
 
 /// The VFX's compute passes (`High`, [`Settings::vfx_compute`]): the flipbook emitters expanded
 /// (vfx_emit.rs), the simulated particles stepped and drawn (vfx_sim.rs), with the layouts their
-/// groups are made for. Built with the world's other passes, so in a browser they are compiled
-/// ahead with them (`startup`) rather than in the frame that first hands an emitter over.
+/// groups are made for. Preview and prewarmed renderers compile them with the world's
+/// other passes. Direct construction defers them until first dispatch.
 #[derive(Clone)]
 pub(crate) struct VfxCompute {
-    pub(crate) emit: wgpu::ComputePipeline,
-    pub(crate) step: wgpu::ComputePipeline,
-    pub(crate) draw: wgpu::ComputePipeline,
+    pub(crate) emit: ComputePipeline,
+    pub(crate) step: ComputePipeline,
+    pub(crate) draw: ComputePipeline,
     pub(crate) layouts: VfxComputeLayouts,
 }
 
@@ -93,6 +95,7 @@ pub(crate) struct VfxCompute {
 pub(crate) struct Pipelines {
     /// What they were built for.
     pub(crate) want: Want,
+    pub(crate) prewarm: bool,
     /// Every pipeline below by what it is, for the next build to reuse.
     pub(crate) cache: PipelineCache,
     /// Every shader module by label, each as its variant has it.
@@ -100,128 +103,128 @@ pub(crate) struct Pipelines {
     /// The scene's group 0 as the variant binds it (`view_b_layout`): what the scene modules,
     /// the targets' `view_b` and an impostor bake's view are made for.
     pub(crate) view_b: wgpu::BindGroupLayout,
-    pub(crate) merged_main: wgpu::RenderPipeline,
-    pub(crate) merged_clear: wgpu::RenderPipeline,
-    pub(crate) merged_ground: Option<wgpu::RenderPipeline>,
+    pub(crate) merged_main: RenderPipeline,
+    pub(crate) merged_clear: RenderPipeline,
+    pub(crate) merged_ground: Option<RenderPipeline>,
     /// With [`Settings::depth_first`]: the ground's and the foliage's depth alone, drawn first in
     /// the scene pass (`Pass::DepthFirst`), so their shading (drawn over it at equal depth) and
     /// whatever they hide are shaded nowhere they are hidden.
-    pub(crate) merged_ground_depth: Option<wgpu::RenderPipeline>,
-    pub(crate) ground_depth: Option<wgpu::RenderPipeline>,
-    pub(crate) foliage_depth: Option<wgpu::RenderPipeline>,
-    pub(crate) merged_stone: Option<wgpu::RenderPipeline>,
-    pub(crate) merged_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) merged_shadow: Option<wgpu::RenderPipeline>,
-    pub(crate) merged_plain_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) merged_plain_shadow: Option<wgpu::RenderPipeline>,
-    pub(crate) box_main: wgpu::RenderPipeline,
+    pub(crate) merged_ground_depth: Option<RenderPipeline>,
+    pub(crate) ground_depth: Option<RenderPipeline>,
+    pub(crate) foliage_depth: Option<RenderPipeline>,
+    pub(crate) merged_stone: Option<RenderPipeline>,
+    pub(crate) merged_pre: Option<RenderPipeline>,
+    pub(crate) merged_shadow: Option<RenderPipeline>,
+    pub(crate) merged_plain_pre: Option<RenderPipeline>,
+    pub(crate) merged_plain_shadow: Option<RenderPipeline>,
+    pub(crate) box_main: RenderPipeline,
     /// Panes of glass (boxes of [`Pattern::Glass`](crate::Pattern::Glass)): blended over the
     /// scene after the water, leaving the depth as it is (`fs_glass`).
-    pub(crate) glass_main: wgpu::RenderPipeline,
-    pub(crate) sphere_main: wgpu::RenderPipeline,
-    pub(crate) mesh_main: wgpu::RenderPipeline,
-    pub(crate) mesh_clear: wgpu::RenderPipeline,
-    pub(crate) model_main: wgpu::RenderPipeline,
-    pub(crate) outline: wgpu::RenderPipeline,
+    pub(crate) glass_main: RenderPipeline,
+    pub(crate) sphere_main: RenderPipeline,
+    pub(crate) mesh_main: RenderPipeline,
+    pub(crate) mesh_clear: RenderPipeline,
+    pub(crate) model_main: RenderPipeline,
+    pub(crate) outline: RenderPipeline,
     /// The sky with its clouds, as [`Settings::clouds`] draws them (none without clouds).
-    pub(crate) sky: Option<wgpu::RenderPipeline>,
-    pub(crate) sky_clear: wgpu::RenderPipeline,
+    pub(crate) sky: Option<RenderPipeline>,
+    pub(crate) sky_clear: RenderPipeline,
     /// With [`Settings::cloud_reuse`] (clouds.rs): the clouds marched into their half-resolution
     /// target, and the sky drawn over what it holds.
-    pub(crate) cloud_march: Option<wgpu::RenderPipeline>,
-    pub(crate) sky_reused: Option<wgpu::RenderPipeline>,
-    pub(crate) box_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) sphere_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) mesh_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) model_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) box_shadow: Option<wgpu::RenderPipeline>,
-    pub(crate) sphere_shadow: Option<wgpu::RenderPipeline>,
-    pub(crate) mesh_shadow: Option<wgpu::RenderPipeline>,
-    pub(crate) model_shadow: Option<wgpu::RenderPipeline>,
-    pub(crate) ground_main: Option<wgpu::RenderPipeline>,
-    pub(crate) bark_main: Option<wgpu::RenderPipeline>,
-    pub(crate) stone_main: Option<wgpu::RenderPipeline>,
-    pub(crate) built_main: Option<wgpu::RenderPipeline>,
-    pub(crate) built_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) built_shadow: Option<wgpu::RenderPipeline>,
-    pub(crate) foliage_main: Option<wgpu::RenderPipeline>,
-    pub(crate) foliage_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) foliage_shadow: Option<wgpu::RenderPipeline>,
+    pub(crate) cloud_march: Option<RenderPipeline>,
+    pub(crate) sky_reused: Option<RenderPipeline>,
+    pub(crate) box_pre: Option<RenderPipeline>,
+    pub(crate) sphere_pre: Option<RenderPipeline>,
+    pub(crate) mesh_pre: Option<RenderPipeline>,
+    pub(crate) model_pre: Option<RenderPipeline>,
+    pub(crate) box_shadow: Option<RenderPipeline>,
+    pub(crate) sphere_shadow: Option<RenderPipeline>,
+    pub(crate) mesh_shadow: Option<RenderPipeline>,
+    pub(crate) model_shadow: Option<RenderPipeline>,
+    pub(crate) ground_main: Option<RenderPipeline>,
+    pub(crate) bark_main: Option<RenderPipeline>,
+    pub(crate) stone_main: Option<RenderPipeline>,
+    pub(crate) built_main: Option<RenderPipeline>,
+    pub(crate) built_pre: Option<RenderPipeline>,
+    pub(crate) built_shadow: Option<RenderPipeline>,
+    pub(crate) foliage_main: Option<RenderPipeline>,
+    pub(crate) foliage_pre: Option<RenderPipeline>,
+    pub(crate) foliage_shadow: Option<RenderPipeline>,
     /// Scanned surfaces with local position/UV decoding and their own maps (`scenery.rs`).
-    pub(crate) textured_main: Option<wgpu::RenderPipeline>,
-    pub(crate) textured_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) textured_shadow: Option<wgpu::RenderPipeline>,
+    pub(crate) textured_main: Option<RenderPipeline>,
+    pub(crate) textured_pre: Option<RenderPipeline>,
+    pub(crate) textured_shadow: Option<RenderPipeline>,
     /// Scans with an overlay (`Shading::Layered`, `scenery.rs`): only with [`Want::layered`].
-    pub(crate) layered_main: Option<wgpu::RenderPipeline>,
-    pub(crate) layered_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) layered_shadow: Option<wgpu::RenderPipeline>,
-    pub(crate) water_main: Option<wgpu::RenderPipeline>,
+    pub(crate) layered_main: Option<RenderPipeline>,
+    pub(crate) layered_pre: Option<RenderPipeline>,
+    pub(crate) layered_shadow: Option<RenderPipeline>,
+    pub(crate) water_main: Option<RenderPipeline>,
     /// Waterfalls (`fs_fall`): blended after the water, from both sides.
-    pub(crate) fall_main: Option<wgpu::RenderPipeline>,
+    pub(crate) fall_main: Option<RenderPipeline>,
     /// `High`, with reflections: the water's trace (at the reflections' size), its wet band and
     /// the water over the scene's copy (`water`).
-    pub(crate) water_trace: Option<wgpu::RenderPipeline>,
-    pub(crate) water_band: Option<wgpu::RenderPipeline>,
-    pub(crate) water_screen: Option<wgpu::RenderPipeline>,
+    pub(crate) water_trace: Option<RenderPipeline>,
+    pub(crate) water_band: Option<RenderPipeline>,
+    pub(crate) water_screen: Option<RenderPipeline>,
     /// Impostors (`High`): the scene, the prepass, the shadow maps.
-    pub(crate) impostor_main: Option<wgpu::RenderPipeline>,
-    pub(crate) impostor_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) impostor_shadow: Option<wgpu::RenderPipeline>,
+    pub(crate) impostor_main: Option<RenderPipeline>,
+    pub(crate) impostor_pre: Option<RenderPipeline>,
+    pub(crate) impostor_shadow: Option<RenderPipeline>,
     /// The world's: per shading an impostor bake draws, its albedo and its detail pipeline
     /// (impostor.rs). None without the world's passes.
-    pub(crate) impostor_bake: HashMap<Shading, [wgpu::RenderPipeline; 2]>,
+    pub(crate) impostor_bake: HashMap<Shading, [RenderPipeline; 2]>,
     /// Particles: soft sprites, blended, under the guides.
-    pub(crate) particle_main: Option<wgpu::RenderPipeline>,
+    pub(crate) particle_main: Option<RenderPipeline>,
     /// Guides: where they are in view, and (faint, hatched) where the scene hides those seen
     /// through.
-    pub(crate) guide_main: Option<wgpu::RenderPipeline>,
-    pub(crate) guide_hidden: Option<wgpu::RenderPipeline>,
+    pub(crate) guide_main: Option<RenderPipeline>,
+    pub(crate) guide_hidden: Option<RenderPipeline>,
     /// VFX (vfx.rs): flipbook sprites, ribbons, parametric meshes, blended with the particles.
-    pub(crate) vfx_sprite_main: Option<wgpu::RenderPipeline>,
-    pub(crate) vfx_ribbon_main: Option<wgpu::RenderPipeline>,
-    pub(crate) vfx_mesh_main: Option<wgpu::RenderPipeline>,
+    pub(crate) vfx_sprite_main: Option<RenderPipeline>,
+    pub(crate) vfx_ribbon_main: Option<RenderPipeline>,
+    pub(crate) vfx_mesh_main: Option<RenderPipeline>,
     /// With [`Settings::distortion`] (`High`, distortion.rs): distorting sprites, ribbons and
     /// meshes adding their pushes, then the pushes laid over the scene.
-    pub(crate) vfx_distort: Option<[wgpu::RenderPipeline; 4]>,
+    pub(crate) vfx_distort: Option<[RenderPipeline; 4]>,
     /// With [`Settings::vfx_resolution`] at half (soft_half.rs): the half-resolution depth, the
     /// flipbook sprites drawn into their half-resolution target, and laying it back.
-    pub(crate) soft_half: Option<[wgpu::RenderPipeline; 3]>,
+    pub(crate) soft_half: Option<[RenderPipeline; 3]>,
     /// With [`Settings::vfx_volumes`] (`High`, volume.rs): volumes marched into the scene, or
     /// into the half-resolution target while the heavy soft sprites are drawn there.
-    pub(crate) vfx_volume: Option<wgpu::RenderPipeline>,
+    pub(crate) vfx_volume: Option<RenderPipeline>,
     /// With [`Settings::tags`] (`High`, tags.rs): the tagged models, their hair cards and the
     /// tagged guides drawn into the tags image.
     pub(crate) tags: Option<crate::tags::TagPipelines>,
     /// With [`Settings::vfx_compute`] (`High`): the VFX's compute passes.
     pub(crate) vfx_compute: Option<VfxCompute>,
     /// Effects: surfaces on the ground, then particles, blended over the scene.
-    pub(crate) patch_main: Option<wgpu::RenderPipeline>,
-    pub(crate) effect_particle_main: Option<wgpu::RenderPipeline>,
+    pub(crate) patch_main: Option<RenderPipeline>,
+    pub(crate) effect_particle_main: Option<RenderPipeline>,
     /// The weather: rain streaks and snowflakes falling around the camera, blended.
-    pub(crate) rain_main: Option<wgpu::RenderPipeline>,
-    pub(crate) snow_main: Option<wgpu::RenderPipeline>,
-    pub(crate) blade_main: Option<wgpu::RenderPipeline>,
+    pub(crate) rain_main: Option<RenderPipeline>,
+    pub(crate) snow_main: Option<RenderPipeline>,
+    pub(crate) blade_main: Option<RenderPipeline>,
     /// Hair cards: both sides, alpha to coverage (or dithered without MSAA).
-    pub(crate) hair_main: wgpu::RenderPipeline,
-    pub(crate) hair_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) hair_shadow: Option<wgpu::RenderPipeline>,
+    pub(crate) hair_main: RenderPipeline,
+    pub(crate) hair_pre: Option<RenderPipeline>,
+    pub(crate) hair_shadow: Option<RenderPipeline>,
     /// Strand hair: ribbons facing the eye, alpha to coverage (or dithered without MSAA).
-    pub(crate) strand_main: Option<wgpu::RenderPipeline>,
-    pub(crate) strand_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) strand_shadow: Option<wgpu::RenderPipeline>,
-    pub(crate) ssao: Option<wgpu::RenderPipeline>,
-    pub(crate) ao_blur: Option<wgpu::RenderPipeline>,
-    pub(crate) bloom_first: Option<wgpu::RenderPipeline>,
-    pub(crate) bloom_down: Option<wgpu::RenderPipeline>,
-    pub(crate) bloom_up: Option<wgpu::RenderPipeline>,
-    pub(crate) accumulate: Option<wgpu::RenderPipeline>,
-    pub(crate) copy: Option<wgpu::RenderPipeline>,
+    pub(crate) strand_main: Option<RenderPipeline>,
+    pub(crate) strand_pre: Option<RenderPipeline>,
+    pub(crate) strand_shadow: Option<RenderPipeline>,
+    pub(crate) ssao: Option<RenderPipeline>,
+    pub(crate) ao_blur: Option<RenderPipeline>,
+    pub(crate) bloom_first: Option<RenderPipeline>,
+    pub(crate) bloom_down: Option<RenderPipeline>,
+    pub(crate) bloom_up: Option<RenderPipeline>,
+    pub(crate) accumulate: Option<RenderPipeline>,
+    pub(crate) copy: Option<RenderPipeline>,
     /// The copy of a still into the picture a render scale upscales.
-    pub(crate) copy_scaled: Option<wgpu::RenderPipeline>,
+    pub(crate) copy_scaled: Option<RenderPipeline>,
     /// Depth of field (stills), into the HDR format.
-    pub(crate) dof: Option<wgpu::RenderPipeline>,
+    pub(crate) dof: Option<RenderPipeline>,
     /// Upscale under a render scale, into [`SCALED_FORMAT`].
-    pub(crate) upscale: Option<wgpu::RenderPipeline>,
+    pub(crate) upscale: Option<RenderPipeline>,
     /// Final composite, per output format (the display's format is made during startup).
     pub(crate) composite: HashMap<wgpu::TextureFormat, CompositePipelines>,
     pub(crate) post_module: Shader,
@@ -234,27 +237,25 @@ pub(crate) struct Pipelines {
 /// maps' for meshes and for buildings (none where that pass is not drawn).
 #[derive(Clone)]
 pub(crate) struct ShatterSet {
-    pub(crate) plain: wgpu::RenderPipeline,
-    pub(crate) stone: wgpu::RenderPipeline,
-    pub(crate) ground: wgpu::RenderPipeline,
-    pub(crate) built: wgpu::RenderPipeline,
-    pub(crate) mesh_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) built_pre: Option<wgpu::RenderPipeline>,
-    pub(crate) mesh_shadow: Option<wgpu::RenderPipeline>,
-    pub(crate) built_shadow: Option<wgpu::RenderPipeline>,
+    pub(crate) plain: RenderPipeline,
+    pub(crate) stone: RenderPipeline,
+    pub(crate) ground: RenderPipeline,
+    pub(crate) built: RenderPipeline,
+    pub(crate) mesh_pre: Option<RenderPipeline>,
+    pub(crate) built_pre: Option<RenderPipeline>,
+    pub(crate) mesh_shadow: Option<RenderPipeline>,
+    pub(crate) built_shadow: Option<RenderPipeline>,
 }
 
 /// A shader module and the variant it was assembled for (`tier::module_variant`), which tells
 /// the pipelines made from it apart ([`PipelineKey`]).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Shader {
-    pub(crate) module: wgpu::ShaderModule,
+    pub(crate) module: Deferred<(wgpu::ShaderModule, usize)>,
     /// The module it is (its label: `tier.rs`'s list), which the variant alone does not say: a
     /// module and its counterpart for a multisampled depth share a variant.
     pub(crate) source: &'static str,
     pub(crate) variant: Variant,
-    /// Its bytes of WGSL as assembled.
-    pub(crate) bytes: usize,
 }
 
 /// Pipelines for one [`Want`], built by a [`PipelineBuild`] for
@@ -274,8 +275,8 @@ impl PipelineSet {
         &self.compiles
     }
 
-    /// Every shader module the pipelines are made from, by label, with its bytes of WGSL as
-    /// assembled, in label order.
+    /// The shader modules already compiled for these pipelines, with their assembled WGSL
+    /// sizes in label order. Does not force unused modules.
     pub fn shader_bytes(&self) -> Vec<(&'static str, usize)> {
         self.pipelines.shader_bytes()
     }
@@ -287,6 +288,7 @@ impl PipelineSet {
 pub struct PipelineBuild {
     pub(crate) renderer: u64,
     pub(crate) device: wgpu::Device,
+    pub(crate) pipeline_cache: Option<wgpu::PipelineCache>,
     /// What its pipelines are compiled ahead on (the renderer's).
     pub(crate) ahead: Option<startup::Shared>,
     pub(crate) layouts: Layouts,
@@ -299,10 +301,24 @@ pub struct PipelineBuild {
 
 impl PipelineBuild {
     pub async fn build(self) -> PipelineSet {
-        let (pipelines, compiles) = startup::compiled_ahead(self.ahead.as_deref(), async |pass| {
-            create_pipelines(&self.device, &self.layouts, self.caps, self.want, self.format, Some(&self.previous), pass)
+        let (pipelines, compiles) = startup::compiled_ahead(
+            self.ahead.as_deref().filter(|_| self.previous.prewarm),
+            async |pass| {
+                create_pipelines(
+                    &self.device,
+                    &self.layouts,
+                    self.caps,
+                    self.want,
+                    self.format,
+                    Some(&self.previous),
+                    pass,
+                    self.previous.prewarm,
+                    self.pipeline_cache.as_ref(),
+                )
                 .await
-        }, || ())
+            },
+            || (),
+        )
         .await;
         PipelineSet { renderer: self.renderer, pipelines, compiles }
     }
@@ -324,7 +340,7 @@ pub(crate) fn ask_ahead(
     wasm_bindgen_futures::spawn_local(async move {
         for want in wants {
             startup::ask_ahead(&ahead, async |pass| {
-                create_pipelines(&device, &layouts, caps, want, format, None, pass).await
+                create_pipelines(&device, &layouts, caps, want, format, None, pass, true, None).await
             })
             .await;
         }
@@ -335,10 +351,10 @@ pub(crate) fn ask_ahead(
 
 #[derive(Clone)]
 pub(crate) struct CompositePipelines {
-    pub(crate) effects: wgpu::RenderPipeline,
-    pub(crate) still: wgpu::RenderPipeline,
+    pub(crate) effects: RenderPipeline,
+    pub(crate) still: RenderPipeline,
     /// Sharpen the upscaled picture into this format (under a render scale).
-    pub(crate) sharpen: Option<wgpu::RenderPipeline>,
+    pub(crate) sharpen: Option<RenderPipeline>,
 }
 
 /// What a set of pipelines is built for: the multisampling, the world's passes, and each optional
@@ -352,6 +368,8 @@ pub(crate) struct Want {
     pub(crate) msaa: bool,
     /// Depth-only views of the scene: the sun's cascades, the hero shadows, the shelter map.
     pub(crate) shadow: bool,
+    /// Both local lights and the irradiance volume are switched off.
+    pub(crate) directional_only: bool,
     /// The half-resolution prepass (ambient occlusion, contact shadows, occlusion culling, depth
     /// of field).
     pub(crate) prepass: bool,
@@ -435,11 +453,13 @@ pub(crate) struct PipelineKey {
     pub(crate) module: Variant,
 }
 
-pub(crate) type PipelineCache = HashMap<PipelineKey, wgpu::RenderPipeline>;
+pub(crate) type PipelineCache = HashMap<PipelineKey, RenderPipeline>;
 
 /// Builds pipelines, taking those an earlier build made for the same key.
 pub(crate) struct Builder<'a> {
     pub(crate) device: &'a wgpu::Device,
+    pub(crate) pipeline_cache: Option<&'a wgpu::PipelineCache>,
+    pub(crate) prewarm: bool,
     pub(crate) old: &'a PipelineCache,
     pub(crate) new: RefCell<PipelineCache>,
     /// In a build's pass that only asks for its pipelines to be compiled (`startup::compiled_ahead`).
@@ -450,8 +470,8 @@ impl Builder<'_> {
     pub(crate) async fn reuse_or(
         &self,
         key: PipelineKey,
-        build: impl AsyncFnOnce(&PipelineKey) -> wgpu::RenderPipeline,
-    ) -> wgpu::RenderPipeline {
+        build: impl AsyncFnOnce(&PipelineKey) -> RenderPipeline,
+    ) -> RenderPipeline {
         debug_assert!(!self.new.borrow().contains_key(&key), "two pipelines named alike: {key:?}");
         let pipeline = match self.old.get(&key) {
             Some(pipeline) => pipeline.clone(),
@@ -461,7 +481,7 @@ impl Builder<'_> {
         pipeline
     }
 
-    pub(crate) async fn pipeline(&self, spec: PipelineSpec<'_>) -> wgpu::RenderPipeline {
+    pub(crate) async fn pipeline(&self, spec: PipelineSpec<'_>) -> RenderPipeline {
         let key = PipelineKey {
             label: spec.label.to_string(),
             vertex: spec.vertex.to_string(),
@@ -472,21 +492,19 @@ impl Builder<'_> {
             source: spec.module.source,
             module: spec.module.variant,
         };
-        self.reuse_or(key, async |key| pipeline(self.device, spec, self.pass, key).await).await
+        self.reuse_or(key, async |key| pipeline(self, spec, key).await).await
     }
 
     pub(crate) async fn full(
         &self,
         layout: &wgpu::PipelineLayout,
         module: &Shader,
-        fragment: &str,
+        fragment: &'static str,
         format: wgpu::TextureFormat,
-    ) -> wgpu::RenderPipeline {
+    ) -> RenderPipeline {
         self.reuse_or(full_key(fragment, format, module), async |key| {
-            startup::pipeline_step(self.pass, key, || {
-                fullscreen_pipeline(self.device, layout, &module.module, fragment, format)
-            })
-            .await
+            let pipeline = fullscreen_pipeline(self.device, layout, module, fragment, format, self.pipeline_cache);
+            pipeline.prepare(self, key).await
         })
         .await
     }
@@ -519,13 +537,14 @@ pub(crate) enum Pass {
 impl Pipelines {
     /// [`PipelineSet::shader_bytes`].
     pub(crate) fn shader_bytes(&self) -> Vec<(&'static str, usize)> {
-        let mut bytes: Vec<_> = self.shaders.iter().map(|(label, shader)| (*label, shader.bytes)).collect();
+        let mut bytes: Vec<_> =
+            self.shaders.iter().filter_map(|(label, shader)| Some((*label, shader.module.get()?.1))).collect();
         bytes.sort();
         bytes
     }
 
     /// The sky's pipeline: the clear sky's where no cloud is drawn.
-    pub(crate) fn sky_for(&self, clear: bool) -> &wgpu::RenderPipeline {
+    pub(crate) fn sky_for(&self, clear: bool) -> &RenderPipeline {
         match &self.sky {
             Some(sky) if !clear => sky,
             _ => &self.sky_clear,
@@ -655,9 +674,14 @@ pub(crate) const SHAPE_INSTANCE: [wgpu::VertexAttribute; 9] = wgpu::vertex_attr_
 mod tests {
     use super::*;
 
-    fn built(renderer: &Renderer) -> [bool; 3] {
+    fn configured(renderer: &Renderer) -> [bool; 3] {
         let p = &renderer.pipelines;
         [p.vfx_compute.is_some(), p.shaders.contains_key("vfx emit"), p.shaders.contains_key("vfx sim")]
+    }
+
+    fn compiled(renderer: &Renderer) -> [bool; 3] {
+        let compute = renderer.pipelines.vfx_compute.as_ref().unwrap();
+        [compute.emit.get().is_some(), compute.step.get().is_some(), compute.draw.get().is_some()]
     }
 
     fn draw(renderer: &mut Renderer) {
@@ -667,21 +691,20 @@ mod tests {
         renderer.render_image(&frame).expect("rendered");
     }
 
-    /// The VFX's compute passes are built with the world's rest where the tier runs them (`High`,
-    /// the setting on), their modules with them, and their buffers made with the first frame
-    /// drawn, before any emitter or simulated layer is handed over: the frame that first hands one
-    /// over makes nothing. A preview's renderer and the world's essential passes have none, and
-    /// switched off, nothing is held for them.
+    /// Direct construction leaves unused VFX passes uncompiled. A preview must compile
+    /// all three with the world's remaining passes, before an emitter enters play.
     #[test]
     fn the_vfx_compute_passes_are_built_with_the_world_s_rest_where_the_tier_runs_them() {
         let Some(mut renderer) = crate::vfx_render::renderer(32, |_| {}) else { return };
         if renderer.tier() < Tier::High {
-            assert_eq!(built(&renderer), [false; 3], "no compute at Fallback");
+            assert_eq!(configured(&renderer), [false; 3], "no compute at Fallback");
             return;
         }
-        assert_eq!(built(&renderer), [true; 3], "built with the world's passes");
+        assert_eq!(configured(&renderer), [true; 3]);
+        assert_eq!(compiled(&renderer), [false; 3]);
         assert_eq!(renderer.vfx.compute_made(), [false; 2], "nothing made before a frame is drawn");
         draw(&mut renderer);
+        assert_eq!(compiled(&renderer), [false; 3], "no dispatch on an empty frame");
         assert_eq!(renderer.vfx.compute_made(), [true; 2], "made with the first frame, which hands over no effect");
         assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 
@@ -689,24 +712,25 @@ mod tests {
         let mut settings = renderer.settings();
         settings.vfx_compute = false;
         pollster::block_on(renderer.set_settings(settings));
-        assert_eq!(built(&renderer), [false; 3], "switched off");
+        assert_eq!(configured(&renderer), [false; 3], "switched off");
         draw(&mut renderer);
         settings.vfx_compute = true;
         pollster::block_on(renderer.set_settings(settings));
-        assert_eq!(built(&renderer), [true; 3], "switched on again");
+        assert_eq!(configured(&renderer), [true; 3], "switched on again");
 
         drop(renderer);
         // A preview's renderer: none, nor with the world's essential passes; then with its rest.
         let gpu = pollster::block_on(Gpu::headless(32, 32)).expect("a second headless device");
         let mut preview = pollster::block_on(Renderer::new_preview(gpu, Settings::default()));
-        assert_eq!(built(&preview), [false; 3], "a preview draws no VFX");
+        assert_eq!(configured(&preview), [false; 3], "a preview draws no VFX");
         for whole in [false, true] {
             let build = preview.prepare_world().expect("the world's next passes");
             let set = pollster::block_on(build.build());
             preview.install_pipelines(set);
             assert_eq!(preview.world_whole(), whole);
-            assert_eq!(built(&preview), [whole; 3], "with the world's rest only (whole: {whole})");
+            assert_eq!(configured(&preview), [whole; 3], "with the world's rest only (whole: {whole})");
         }
+        assert_eq!(compiled(&preview), [true; 3], "world upgrade must prewarm compute");
         draw(&mut preview);
         assert_eq!(preview.vfx.compute_made(), [true; 2]);
     }

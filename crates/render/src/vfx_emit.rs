@@ -489,7 +489,7 @@ pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
 /// The compute pass's buffers (`High`), made with the first frame the GPU expands emitters on
 /// (its pipeline is the renderer's: `Pipelines::vfx_compute`).
 pub(crate) struct GpuEmitters {
-    pipeline: wgpu::ComputePipeline,
+    pipeline: crate::ComputePipeline,
     layout: wgpu::BindGroupLayout,
     params: wgpu::Buffer,
     emitters: crate::InstanceBuffer<VfxEmitter>,

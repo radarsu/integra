@@ -68,9 +68,9 @@ pub(crate) fn layouts(device: &wgpu::Device) -> TagLayouts {
 /// which draw guides) the guides.
 #[derive(Clone)]
 pub(crate) struct TagPipelines {
-    pub(crate) models: wgpu::RenderPipeline,
-    pub(crate) hair: wgpu::RenderPipeline,
-    pub(crate) guides: Option<wgpu::RenderPipeline>,
+    pub(crate) models: crate::RenderPipeline,
+    pub(crate) hair: crate::RenderPipeline,
+    pub(crate) guides: Option<crate::RenderPipeline>,
 }
 
 /// The tags image and the group its pass reads the scene's depth through, sized to the scene.

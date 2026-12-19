@@ -359,8 +359,19 @@ impl Renderer {
         if !self.pipelines.composite.contains_key(&format) {
             let p = &mut self.pipelines;
             let mut create = |entry| {
-                let pipeline = fullscreen_pipeline(&self.device, &p.post_layout, &p.post_module.module, entry, format);
-                p.cache.insert(full_key(entry, format, &p.post_module), pipeline.clone());
+                let shader = match entry {
+                    "fs_composite_still" => p.shaders.get("post still").unwrap_or(&p.post_module),
+                    _ => &p.post_module,
+                };
+                let pipeline = fullscreen_pipeline(
+                    &self.device,
+                    &p.post_layout,
+                    shader,
+                    entry,
+                    format,
+                    self.pipeline_cache.as_ref(),
+                );
+                p.cache.insert(full_key(entry, format, shader), pipeline.clone());
                 pipeline
             };
             let pipeline = CompositePipelines {
@@ -375,7 +386,7 @@ impl Renderer {
     pub(crate) fn draw_models(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: &crate::RenderPipeline,
         plan: &Plan,
         slots: &[u32],
         hair: bool,
@@ -439,7 +450,7 @@ impl Renderer {
     pub(crate) fn draw_strands(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: &crate::RenderPipeline,
         plan: &Plan,
         slots: &[u32],
         shadow: bool,
@@ -482,8 +493,8 @@ impl Renderer {
     pub(crate) fn draw_shapes(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
-        boxes: &wgpu::RenderPipeline,
-        spheres: &wgpu::RenderPipeline,
+        boxes: &crate::RenderPipeline,
+        spheres: &crate::RenderPipeline,
         view: usize,
     ) {
         for (pipeline, mesh, instances) in
@@ -796,7 +807,7 @@ impl Renderer {
                         load: wgpu::LoadOp::Clear(if plan.transparent {
                             wgpu::Color::TRANSPARENT
                         } else {
-                            wgpu::Color::BLACK
+                            plan.background.unwrap_or(wgpu::Color::BLACK)
                         }),
                         store,
                     },
@@ -843,7 +854,7 @@ impl Renderer {
                     self.profiler.draw(triangles, blades);
                 }
             }
-            if !self.meshes.bundled_sky() && !plan.transparent {
+            if plan.background.is_none() && !self.meshes.bundled_sky() && !plan.transparent {
                 match (&plan.clouds, &t.clouds, &p.sky_reused) {
                     (Some(work), Some(clouds), Some(sky)) => {
                         pass.set_pipeline(sky);
@@ -853,7 +864,9 @@ impl Renderer {
                 }
                 pass.draw(0..3, 0..1);
             }
-            self.profiler.draw(1, 1);
+            if plan.background.is_none() && !plan.transparent {
+                self.profiler.draw(1, 1);
+            }
             // Surfaces lying on the ground (puddles, embers), then water blended over everything
             // behind it (or, over the scene's copy, in the next pass), then what is drawn over
             // the water.
@@ -1360,7 +1373,7 @@ impl Renderer {
         encoder: &mut wgpu::CommandEncoder,
         label: &'static str,
         target: &wgpu::TextureView,
-        pipeline: &wgpu::RenderPipeline,
+        pipeline: &crate::RenderPipeline,
         group: &wgpu::BindGroup,
     ) {
         let stamp = self.profiler.pass(label);

@@ -46,7 +46,7 @@ enum Path {
 
 /// The settings for config `config` (`lit` or `shadows`): everything three.js does not do in it
 /// switched off. What stays on that three.js has no counterpart for is said in the README of the
-/// results (`run.mjs`'s report): the sky pass behind everything, the sky's prefiltered reflections,
+/// results (`run.mjs`'s report): the HDR scene, the sky's prefiltered reflections,
 /// specular anti-aliasing, the composite's AgX grade.
 fn settings(config: &str, side: f32, occlusion_culling: bool, gpu_timing: bool) -> Result<Settings, JsValue> {
     let shadows = match config {
@@ -167,6 +167,7 @@ pub struct Arena {
     passes: Vec<(&'static str, f64, u32)>,
     /// The renderer's frame whose GPU times were handed over last.
     timed: u64,
+    first_done: std::sync::Arc<std::sync::OnceLock<f64>>,
     /// The last frame's own work before the renderer is called (churn and placing every object), ms.
     update_ms: f64,
 }
@@ -218,6 +219,7 @@ pub async fn create(
         lists: [Vec::with_capacity(n), Vec::with_capacity(n)],
         passes: Vec::new(),
         timed: 0,
+        first_done: Default::default(),
         update_ms: 0.0,
         scene,
     };
@@ -285,8 +287,20 @@ impl Arena {
             clearing: Clearing::NONE,
             tags: Tags::NONE,
         };
+        let initial = self.renderer.submitted_frames() == 0;
         self.renderer.render(&frame).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if initial && self.renderer.submitted_frames() == 1 {
+            let time = self.first_done.clone();
+            self.renderer.on_submitted_work_done(move || {
+                let _ = time.set(now());
+            });
+        }
         Ok(self.renderer.submitted_frames() as f64)
+    }
+
+    /// Time on the page clock when the first submission's completion callback ran.
+    pub fn first_done_ms(&self) -> Option<f64> {
+        self.first_done.get().copied()
     }
 
     /// The GPU times of a frame not handed over before, if one has come back:

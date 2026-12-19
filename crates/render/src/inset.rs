@@ -153,7 +153,12 @@ impl Renderer {
             shadow_atlas: create_shadow_atlas(&self.device, shadow_atlas_tile(&settings)),
             shadow_cache: None,
             held_cascades: shadow::Held::default(),
-            meshes: StaticMeshes::new(&self.device, self.caps.tier, settings.packed_vertices),
+            meshes: StaticMeshes::new(
+                &self.device,
+                self.caps.tier,
+                settings.packed_vertices,
+                self.pipeline_cache.clone(),
+            ),
             box_sets: box_sets::BoxSets::default(),
             local: lights::Local::new(&self.device, high, false),
             indirect: indirect::Indirect::new(&self.device, high, false),
@@ -255,7 +260,7 @@ impl Renderer {
         let lens = self.pipelines.post_module.variant.lens;
         if lens != self.lens.is_some() {
             self.lens = self.layouts.lens.as_ref().filter(|_| lens).map(|layout| {
-                let mut gpu = post::LensGpu::new(&self.device, &self.queue, layout);
+                let mut gpu = post::LensGpu::new(&self.device, &self.queue, layout, self.pipeline_cache.clone());
                 gpu.bind(&self.device, &self.targets.hdr.view);
                 gpu
             });

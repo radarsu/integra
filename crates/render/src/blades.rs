@@ -330,7 +330,7 @@ impl BladeFields {
             .map(|(_, vertices, count)| (vertices.len().saturating_sub(2) as u64 * *count as u64, *count as u64))
     }
 
-    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass, pipeline: &wgpu::RenderPipeline) {
+    pub(crate) fn draw(&self, pass: &mut wgpu::RenderPass, pipeline: &crate::RenderPipeline) {
         if self.draws.is_empty() {
             return;
         }

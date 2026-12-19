@@ -533,7 +533,8 @@ static NEXT_RENDERER: AtomicU64 = AtomicU64::new(1);
 /// What a renderer holds for its settings ([`Renderer::footprint`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Footprint {
-    /// Render pipelines built.
+    /// Built render pipelines in the scene and post caches, including the shadow cache.
+    /// Excludes deferred recipes and separate helpers such as UI and compute.
     pub pipelines: usize,
     pub shader_modules: usize,
     /// The WGSL those modules are assembled from, bytes: what the browser parses and compiles.
@@ -600,6 +601,7 @@ pub struct Renderer {
     max_dimension: u32,
     layouts: Layouts,
     pipelines: Pipelines,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     view_buffer: UniformBuffer,
     scene_buffer: UniformBuffer,
     post_buffer: UniformBuffer,
@@ -708,17 +710,24 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    /// Prepare to draw with `gpu` at `settings` (clamped to what the adapter can do), the
-    /// world's passes included. Shader and pipeline creation yields between steps so input and
-    /// painting can run while graphics start.
+    /// Prepare a full world at the adapter's supported settings. Each pipeline
+    /// compiles once, when a draw first needs it. For interactive loading screens
+    /// see [Self::new_preview] or [Self::new_prewarmed].
     pub async fn new(gpu: Gpu, settings: Settings) -> Renderer {
-        Renderer::build(gpu, settings, true).await
+        Renderer::build(gpu, settings, true, false).await
+    }
+
+    /// Compile the world's render and VFX pipelines before handing the renderer
+    /// back. Use this when a first-use pause during play would be more expensive
+    /// than waiting at startup. Also warms the standard helper passes.
+    pub async fn new_prewarmed(gpu: Gpu, settings: Settings) -> Renderer {
+        Renderer::build(gpu, settings, true, true).await
     }
 
     /// A character-preview renderer. World shaders are prepared by `prepare_world` while
     /// the preview keeps drawing; the device and character pipelines are reused.
     pub async fn new_preview(gpu: Gpu, settings: Settings) -> Renderer {
-        Renderer::build(gpu, settings, false).await
+        Renderer::build(gpu, settings, false, true).await
     }
 
     /// An image renderer ([`Gpu::headless`]) at `settings`, the world's passes included. For tools
@@ -727,8 +736,18 @@ impl Renderer {
         Ok(Renderer::new(Gpu::headless(width, height).await?, settings).await)
     }
 
-    async fn build(gpu: Gpu, settings: Settings, world: bool) -> Renderer {
-        let Gpu { instance, adapter: owned_adapter, device, queue, max_dimension, format, srgb_view, output } = gpu;
+    async fn build(gpu: Gpu, settings: Settings, world: bool, prewarm: bool) -> Renderer {
+        let Gpu {
+            instance,
+            adapter: owned_adapter,
+            device,
+            queue,
+            pipeline_cache,
+            max_dimension,
+            format,
+            srgb_view,
+            output,
+        } = gpu;
         let adapter = &owned_adapter;
         let (width, height) = match &output {
             Output::Surface { config, .. } => (config.width, config.height),
@@ -760,19 +779,27 @@ impl Renderer {
         });
 
         let layouts = create_layouts(&device, tier);
-        let air =
-            (tier >= Tier::High).then(|| air::AirTables::new(&device, &tier::shader_module(&device, tier, "air", Variant::FULL)));
-        let water = (tier >= Tier::High && float).then(|| {
-            let single = tier::shader_module(&device, tier, "water depth", Variant::FULL);
-            let multisampled = tier::shader_module(&device, tier, "water depth msaa", Variant::FULL);
-            water::WaterPasses::new(&device, [&single, &multisampled])
-        });
+        let air = (tier >= Tier::High).then(|| air::AirTables::new(&device, pipeline_cache.clone()));
+        let water = (tier >= Tier::High && float).then(|| water::WaterPasses::new(&device, pipeline_cache.clone()));
         let image = matches!(output, Output::Image { .. });
         let output_format = if settings.flat { srgb_view.unwrap_or(format) } else { format };
-        let ahead = startup::Ahead::new(&device);
+        let ahead = prewarm.then(|| startup::Ahead::new(&device)).flatten();
         let (pipelines, compiles) = startup::compiled_ahead(
             ahead.as_deref(),
-            async |pass| create_pipelines(&device, &layouts, caps, settings.want(world, image), output_format, None, pass).await,
+            async |pass| {
+                create_pipelines(
+                    &device,
+                    &layouts,
+                    caps,
+                    settings.want(world, image),
+                    output_format,
+                    None,
+                    pass,
+                    prewarm,
+                    pipeline_cache.as_ref(),
+                )
+                .await
+            },
             // A preview's renderer asks for the world's passes next, the essential ones first
             // (`Renderer::prepare_world`): they compile while the preview draws.
             || {
@@ -875,17 +902,23 @@ impl Renderer {
             .lens
             .as_ref()
             .filter(|_| pipelines.post_module.variant.lens)
-            .map(|layout| post::LensGpu::new(&device, &queue, layout));
+            .map(|layout| post::LensGpu::new(&device, &queue, layout, pipeline_cache.clone()));
         if let Some(lens) = &mut lens {
             lens.bind(&device, &targets.hdr.view);
         }
         let profiler = timing::Profiler::new(&device, &queue, tier, settings.gpu_timing);
-        let skin = settings.compute_skinning.then(|| skinning::ComputeSkin::new(&device));
-        let shadow_cache = settings
-            .shadow_cache
-            .then(|| shadow_cache::ShadowCache::new(&device, tier, shadow_atlas_tile(&settings), SHADOW_FORMAT));
+        let skin = settings.compute_skinning.then(|| skinning::ComputeSkin::new(&device, pipeline_cache.clone()));
+        let shadow_cache = settings.shadow_cache.then(|| {
+            shadow_cache::ShadowCache::new(
+                &device,
+                tier,
+                shadow_atlas_tile(&settings),
+                SHADOW_FORMAT,
+                pipeline_cache.clone(),
+            )
+        });
 
-        Renderer {
+        let renderer = Renderer {
             compiles,
             ahead,
             whole: true,
@@ -894,7 +927,7 @@ impl Renderer {
             glancer: None,
             snapper: None,
             scene_key: None,
-            ui: ui::UiLayer::new(&device, tier, format).await,
+            ui: ui::UiLayer::new(&device, tier, format, pipeline_cache.clone()),
             cube: Mesh::upload(&device, &queue, "cube", &mesh::cube()),
             sphere: Mesh::upload(&device, &queue, "sphere", &mesh::sphere(16, 28)),
             box_instances: ShapeInstances::new(&device, "box instances", false),
@@ -913,10 +946,10 @@ impl Renderer {
             soft_order: soft_order::SoftOrder::default(),
             vfx: vfx::VfxBuffers::new(&device, &queue, layouts.vfx.clone()),
             volumes: volume::VolumeBuffers::default(),
-            meshes: StaticMeshes::new(&device, tier, settings.packed_vertices),
+            meshes: StaticMeshes::new(&device, tier, settings.packed_vertices, pipeline_cache.clone()),
             shatters: shatter::gpu::Shatters::new(&device, settings.packed_vertices),
             impostors: None,
-            mipmaps: mipmaps::Mipmaps::new(&device, tier),
+            mipmaps: mipmaps::Mipmaps::new(&device, tier, pipeline_cache.clone()),
             blades: blades::BladeFields::new(&device, &layouts.blades),
             adapter_name: format!("{} ({:?})", info.name, info.backend),
             backend: info.backend,
@@ -926,6 +959,7 @@ impl Renderer {
             output,
             device,
             queue,
+            pipeline_cache,
             submitted_frames: 0,
             lost,
             errors: Arc::new(Mutex::new(GpuErrors::default())),
@@ -980,7 +1014,32 @@ impl Renderer {
             rebake: Vec::new(),
             cloth: ClothBuffers::default(),
             strand_shares: Vec::new(),
+        };
+        // These helpers live outside the world pipeline cache. Preserve preview's
+        // existing loading work so its first use in play cannot stall on a compile.
+        if prewarm {
+            startup::step(|| renderer.ui.pipeline(&renderer.device)).await;
+            startup::step(|| renderer.mipmaps.surface_pipeline(&renderer.device)).await;
+            if let Some(skin) = &renderer.skin {
+                startup::step(|| skin.pipeline()).await;
+            }
+            if let Some(culling) = &renderer.meshes.culling {
+                startup::step(|| culling.prewarm()).await;
+            }
+            if let Some(air) = &renderer.air {
+                startup::step(|| air.prewarm()).await;
+            }
+            if let Some(lens) = &renderer.lens {
+                startup::step(|| lens.prewarm()).await;
+            }
+            if let Some(cache) = &renderer.shadow_cache {
+                startup::step(|| cache.prewarm()).await;
+            }
+            if let Some(water) = &renderer.water {
+                startup::step(|| water.depth_pipelines(settings.msaa && caps.msaa4)).await;
+            }
         }
+        renderer
     }
 
     /// Keep the GPU's uncaught errors (a shader the driver refuses, an invalid pipeline or
@@ -1124,11 +1183,13 @@ impl Renderer {
             .chain(self.lens.iter().flat_map(post::LensGpu::textures))
             .collect();
         let tier = self.caps.tier;
-        let cache = self.shadow_cache.is_some();
+        let cache = self.shadow_cache.as_ref().is_some_and(|c| c.built());
         Footprint {
-            pipelines: self.pipelines.cache.len() + if cache { shadow_cache::PIPELINES } else { 0 },
-            shader_modules: self.pipelines.shaders.len() + cache as usize,
-            shader_bytes: self.pipelines.shaders.values().map(|s| s.bytes).sum::<usize>()
+            pipelines: self.pipelines.cache.values().filter(|p| p.get().is_some()).count()
+                + if cache { shadow_cache::PIPELINES } else { 0 },
+            shader_modules: self.pipelines.shaders.values().filter(|s| s.module.get().is_some()).count()
+                + cache as usize,
+            shader_bytes: self.pipelines.shaders.values().filter_map(|s| Some(s.module.get()?.1)).sum::<usize>()
                 + if cache { shadow_cache::ShadowCache::shader_bytes(tier) } else { 0 },
             bindings: view_b_entries(tier, self.pipelines.want.variant(tier)).len()
                 + if self.lens.is_some() { post::LENS_BINDINGS } else { 0 },
@@ -1212,6 +1273,7 @@ impl Renderer {
         }
         self.building = Some(want);
         Some(PipelineBuild {
+            pipeline_cache: self.pipeline_cache.clone(),
             renderer: self.id,
             device: self.device.clone(),
             ahead: self.ahead.clone(),
@@ -1283,7 +1345,7 @@ impl Renderer {
         let lens = self.pipelines.post_module.variant.lens;
         if lens != self.lens.is_some() {
             self.lens = self.layouts.lens.as_ref().filter(|_| lens).map(|layout| {
-                let mut gpu = post::LensGpu::new(&self.device, &self.queue, layout);
+                let mut gpu = post::LensGpu::new(&self.device, &self.queue, layout, self.pipeline_cache.clone());
                 gpu.bind(&self.device, &self.targets.hdr.view);
                 gpu
             });
@@ -1317,9 +1379,15 @@ impl Renderer {
         // The shadow maps are made afresh: nothing they held, or were held at, is kept.
         self.held_cascades.clear();
         if settings.shadow_cache != self.shadow_cache.is_some() || shadow_atlas_tile(&old) != atlas {
-            self.shadow_cache = settings
-                .shadow_cache
-                .then(|| shadow_cache::ShadowCache::new(&self.device, self.caps.tier, atlas, SHADOW_FORMAT));
+            self.shadow_cache = settings.shadow_cache.then(|| {
+                shadow_cache::ShadowCache::new(
+                    &self.device,
+                    self.caps.tier,
+                    atlas,
+                    SHADOW_FORMAT,
+                    self.pipeline_cache.clone(),
+                )
+            });
         }
         if let Some(cache) = &mut self.shadow_cache {
             cache.forget();

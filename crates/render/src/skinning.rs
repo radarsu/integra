@@ -37,7 +37,9 @@ pub(crate) struct Job {
 }
 
 pub(crate) struct ComputeSkin {
-    pipeline: wgpu::ComputePipeline,
+    device: wgpu::Device,
+    pipeline_cache: Option<wgpu::PipelineCache>,
+    pipeline: std::cell::OnceCell<wgpu::ComputePipeline>,
     /// Group 0: the draw uniform and the skinned vertices, written; group 1: a model's vertices.
     draws_layout: wgpu::BindGroupLayout,
     model_layout: wgpu::BindGroupLayout,
@@ -54,7 +56,7 @@ pub(crate) struct ComputeSkin {
 }
 
 impl ComputeSkin {
-    pub(crate) fn new(device: &wgpu::Device) -> ComputeSkin {
+    pub(crate) fn new(device: &wgpu::Device, pipeline_cache: Option<wgpu::PipelineCache>) -> ComputeSkin {
         let storage = |binding, read_only| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -85,23 +87,11 @@ impl ComputeSkin {
             label: Some("skinned model"),
             entries: &[storage(0, true)],
         });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("skinning"),
-            bind_group_layouts: &[Some(&draws_layout), Some(&model_layout)],
-            immediate_size: 0,
-        });
-        let module = tier::shader_module(device, Tier::High, "skin", Variant::FULL);
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("skinning"),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("cs_skin"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
         let capacity = 1024;
         ComputeSkin {
-            pipeline,
+            device: device.clone(),
+            pipeline_cache,
+            pipeline: std::cell::OnceCell::new(),
             draws_layout,
             model_layout,
             buffer: skinned_buffer(device, capacity),
@@ -110,6 +100,25 @@ impl ComputeSkin {
             models: HashMap::new(),
             jobs: Vec::new(),
         }
+    }
+
+    pub(crate) fn pipeline(&self) -> &wgpu::ComputePipeline {
+        self.pipeline.get_or_init(|| {
+            let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("skinning"),
+                bind_group_layouts: &[Some(&self.draws_layout), Some(&self.model_layout)],
+                immediate_size: 0,
+            });
+            let module = tier::shader_module(&self.device, Tier::High, "skin", Variant::FULL);
+            self.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("skinning"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("cs_skin"),
+                compilation_options: Default::default(),
+                cache: self.pipeline_cache.as_ref(),
+            })
+        })
     }
 
     /// Room for `vertices` skinned vertices, and the groups made for `draws` (the draw uniform
@@ -188,7 +197,7 @@ impl ComputeSkin {
             label: Some("skinning"),
             timestamp_writes: stamp.as_ref().map(crate::timing::Stamp::compute),
         });
-        pass.set_pipeline(&self.pipeline);
+        pass.set_pipeline(self.pipeline());
         for job in &self.jobs {
             pass.set_bind_group(0, compute, &[(job.slot as u64 * crate::DRAW_STRIDE) as u32]);
             pass.set_bind_group(1, &self.models[&job.model], &[]);

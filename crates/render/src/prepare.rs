@@ -56,6 +56,8 @@ pub(crate) struct Plan {
     pub(crate) bloom: bool,
     pub(crate) outlines: bool,
     pub(crate) clear_sky: bool,
+    /// The HDR clear replaces a spatially constant sky.
+    pub(crate) background: Option<wgpu::Color>,
     pub(crate) clear_surface: bool,
     pub(crate) post_effects: bool,
     /// The shelter map is drawn (`weather`), from this list of the static meshes' views.
@@ -538,7 +540,7 @@ impl Renderer {
         self.indirect.prepare(&self.queue, lighting, &scene.sh, camera.eye, self.settings.probes);
         // (Decals are `High`'s: `Fallback` has no buffer for them.)
         if let Some(buffer) = &mut self.decal_buffer {
-            buffer.write(&self.queue, 0, self.decals.prepare(camera.eye, frame.vfx.decals));
+            self.decals.prepare_into(&self.queue, buffer, camera.eye, frame.vfx.decals);
         }
         self.guides.upload(&self.device, &self.queue, &frame.guides);
         // The tags pass (`tags`) while its pipelines and target are there: the guides' tags, and
@@ -597,9 +599,31 @@ impl Renderer {
         // threshold).
         self.meshes.windy = frame.wind[0].hypot(frame.wind[1]) >= 1e-3;
         self.profiler.mark("prepare meshes");
-        self.meshes.prepare(&self.device, &self.queue, frame.meshes, &mesh_views, cull_camera);
+        self.meshes.prepare(&self.device, &self.queue, frame.meshes, &mesh_views, prepass, cull_camera);
         // Shattered objects (`shatter`), culled for the same views by where their pieces can be.
         self.shatters.prepare(&self.device, &self.queue, frame.vfx.shattered, &mesh_views);
+        // fs_sky_clear is constant only for a featureless gradient. Flat applies its
+        // grade in the sky shader, and an inset needs the clear alpha left untouched.
+        let background = (!flat
+            && !self.transparent
+            && scene.air[0][0] == 0.0
+            && sky.air.is_none()
+            && !sky.sun_disc
+            && sky.haze == 0.0
+            && sky.zenith == sky.horizon
+            && sky.horizon == sky.ground
+            && scene.clouds[0] == 0.0
+            && !sky.clouds.storm.drawn()
+            && scene.weather2[0] == 0.0
+            && scene.deck[3] == 0.0
+            && scene.veil[3] == 0.0
+            && sky.zenith.iter().all(|c| c.is_finite() && *c >= 0.0))
+        .then(|| {
+            // common.wgsl encode_hdr, before multisampling and tone mapping.
+            let [r, g, b] = sky.zenith;
+            let scale = 1.0 + r.max(g).max(b);
+            wgpu::Color { r: (r / scale).into(), g: (g / scale).into(), b: (b / scale).into(), a: 1.0 }
+        });
         self.profiler.mark("prepare main bundle");
         self.meshes.prepare_main_bundle(
             &self.device,
@@ -617,7 +641,7 @@ impl Renderer {
             // (Not the sky drawn over the reused clouds: its group 1 changes every frame; nor in
             // an inset, which draws none.)
             .then_some(self.pipelines.sky_for(scene.clouds[0] <= 0.0))
-            .filter(|_| clouds.is_none() && !self.transparent),
+            .filter(|_| clouds.is_none() && !self.transparent && background.is_none()),
         );
         self.profiler.mark("prepare effects");
         self.blades.prepare(&self.queue, &frame.blades, camera.eye, &view_proj);
@@ -795,6 +819,7 @@ impl Renderer {
             bloom,
             outlines: frame.outlines,
             clear_sky: scene.clouds[0] <= 0.0,
+            background,
             clear_surface: scene.clear_surface(),
             post_effects: post.has_effects(),
             // Straight to the output: the Flat path with nothing for the composite to do (an
