@@ -140,8 +140,26 @@ pub(crate) fn create_layouts(device: &wgpu::Device, tier: Tier) -> Layouts {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some(label), entries })
     };
     Layouts {
-        // Depth-only passes (shadows, prepass) see the scene too: plants sway in them.
-        view_a: layout("view", &[uniform_entry(0, true), uniform_entry(1, false)]),
+        // Depth-only passes (shadows, prepass) see the scene too: plants sway in them. And the
+        // leaf cards' baked shapes (leaf_cards.rs), the outline foliage casts and fills in with.
+        view_a: layout(
+            "view",
+            &[
+                uniform_entry(0, true),
+                uniform_entry(1, false),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 17,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: float,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                sampler_entry(18, wgpu::SamplerBindingType::Filtering),
+            ],
+        ),
         draw: layout("model draw", &[uniform_entry(0, true)]),
         draw_skinned: (tier >= Tier::High).then(|| {
             layout(

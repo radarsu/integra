@@ -258,6 +258,12 @@ fn sky_with_clouds(d: vec3<f32>, disc: bool, steps: i32) -> vec3<f32> {
     return storm_over(deck, clouds.rgb + sky * (1.0 - clouds.a));
 }
 
+// The last `cloud_shadow` this invocation worked out: xyz where, w what. A surface asks twice
+// at its point (`sun_shadow` for the sun, `cloud_ambient` for the sky), and its octaves of
+// noise in a loop are more than a compiler merges between the two: about 0.07 ms a frame of a
+// city's scene pass at 1080p.
+var<private> cloud_shadow_last: vec4<f32> = vec4<f32>(3.0e38);
+
 // Sunlight left after the clouds above `world` (1: none in the way): the plan, coarsely, where
 // the sun's ray crosses the layer, softened at the clouds' edges.
 fn cloud_shadow(world: vec3<f32>) -> f32 {
@@ -265,12 +271,17 @@ fn cloud_shadow(world: vec3<f32>) -> f32 {
     if (strength <= 0.0 || scene.clouds.x <= 0.0) {
         return 1.0;
     }
+    if (all(world == cloud_shadow_last.xyz)) {
+        return cloud_shadow_last.w;
+    }
     let sun = scene.sun_dir.xyz;
     let thickness = CLOUD_THICKNESS / scene.clouds.z;
     let mid = scene.clouds.y + 0.25 * thickness;
     let p = cloud_point(world.xz + sun.xz * ((mid - world.y) / max(sun.y, 0.1)));
     let plan = cloud_amount(cloud_warp(p), cloud_cover(p), 2, 0.05);
-    return 1.0 - strength * smoothstep(-0.05, 0.4, plan.amount);
+    let left = 1.0 - strength * smoothstep(-0.05, 0.4, plan.amount);
+    cloud_shadow_last = vec4<f32>(world, left);
+    return left;
 }
 
 // The share of the sky's light left at `world` under the clouds' shadow: a cloud overhead hides

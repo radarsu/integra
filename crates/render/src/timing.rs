@@ -14,6 +14,12 @@
 //!   ([`crate::Renderer::frame_stats`]): per pass the draw calls, triangles and instances, and the
 //!   frame's local lights.
 //!
+//! - **CPU time** is the wall clock between marks the frame leaves as it goes (natively; never in
+//!   the browser, whose clock is coarsened): waiting for the surface's next image, each step of
+//!   the preparation (`prepare …`), the encoding of each pass (`encode …`, from the pass's start
+//!   to the next mark), the submission and the presentation ([`crate::Renderer::cpu_timings`]).
+//!   It is the frame just drawn's, at once.
+//!
 //! Passes are named as the frame encodes them (`shadows`, `scene`, `bloom down`, `composite`, …);
 //! a pass encoded several times in one frame (each bloom level) is one entry with the sum.
 
@@ -67,6 +73,30 @@ impl FrameStats {
     pub fn instances(&self) -> u64 {
         self.passes.iter().map(|p| p.instances).sum()
     }
+}
+
+/// One frame's CPU time, step by step ([`crate::Renderer::cpu_timings`]): what each mark of the
+/// frame took until the next (merged by name, in order of first appearance), and the whole span.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CpuTimings {
+    /// The frame they were measured on (its [`FrameStats::frame`]).
+    pub frame: u64,
+    pub phases: Vec<PassTime>,
+    pub total_ms: f32,
+}
+
+/// The CPU's clock where it can be read precisely (natively); nothing in the browser.
+#[cfg(not(target_arch = "wasm32"))]
+type Clock = std::time::Instant;
+#[cfg(not(target_arch = "wasm32"))]
+fn now() -> Option<Clock> {
+    Some(Clock::now())
+}
+#[cfg(target_arch = "wasm32")]
+type Clock = ();
+#[cfg(target_arch = "wasm32")]
+fn now() -> Option<Clock> {
+    None
 }
 
 /// One pass's GPU time.
@@ -138,6 +168,9 @@ pub(crate) struct Profiler {
     stats: FrameStats,
     latest: Option<GpuTimings>,
     first_valid_frame: u64,
+    /// The CPU marks of the frame being drawn (`mark`), and the last frame's times.
+    marks: RefCell<Vec<(&'static str, Clock)>>,
+    cpu: CpuTimings,
 }
 
 impl Profiler {
@@ -171,6 +204,8 @@ impl Profiler {
             stats: FrameStats::default(),
             latest: None,
             first_valid_frame: 0,
+            marks: RefCell::default(),
+            cpu: CpuTimings::default(),
         }
     }
 
@@ -186,8 +221,45 @@ impl Profiler {
         *self.recording.get_mut() = Recording { active: true, slot, ..Recording::default() };
     }
 
+    /// A frame starts on the CPU: its first step is `phase`.
+    pub(crate) fn cpu_begin(&mut self, phase: &'static str) {
+        let marks = self.marks.get_mut();
+        marks.clear();
+        marks.extend(now().map(|t| (phase, t)));
+    }
+
+    /// The frame's CPU moves on to `phase` (until the next mark).
+    pub(crate) fn mark(&self, phase: &'static str) {
+        let mut marks = self.marks.borrow_mut();
+        if !marks.is_empty() {
+            marks.extend(now().map(|t| (phase, t)));
+        }
+    }
+
+    /// The frame numbered `frame` is done on the CPU: its marks become [`Profiler::cpu`].
+    pub(crate) fn cpu_end(&mut self, frame: u64) {
+        let Some(end) = now() else { return };
+        let marks = std::mem::take(self.marks.get_mut());
+        let Some(&(_, first)) = marks.first() else { return };
+        let mut phases: Vec<PassTime> = Vec::new();
+        for (i, &(phase, at)) in marks.iter().enumerate() {
+            let next = marks.get(i + 1).map_or(end, |m| m.1);
+            let ms = cpu_ms(at, next);
+            match phases.iter_mut().find(|p| p.pass == phase) {
+                Some(p) => p.ms += ms,
+                None => phases.push(PassTime { pass: phase, ms }),
+            }
+        }
+        self.cpu = CpuTimings { frame, phases, total_ms: cpu_ms(first, end) };
+    }
+
+    pub(crate) fn cpu(&self) -> &CpuTimings {
+        &self.cpu
+    }
+
     /// A pass named `pass` starts: where it writes its timestamps, if it is timed.
     pub(crate) fn pass(&self, pass: &'static str) -> Option<Stamp> {
+        self.mark(pass);
         let mut recording = self.recording.borrow_mut();
         if !recording.active {
             return None;
@@ -278,6 +350,15 @@ impl Profiler {
         self.latest = None;
         self.first_valid_frame = first_valid_frame;
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cpu_ms(from: Clock, to: Clock) -> f32 {
+    (to - from).as_secs_f32() * 1.0e3
+}
+#[cfg(target_arch = "wasm32")]
+fn cpu_ms(_: Clock, _: Clock) -> f32 {
+    0.0
 }
 
 /// Per pass (merged by name, in order of first appearance), the time between its two

@@ -148,8 +148,9 @@ pub enum Shading {
     /// moss's colour): moss is fuzzier, rougher and flatter than the stone.
     Stone,
     /// Leaf cards, cut out procedurally and drawn from both sides: `params[0..2]` are the card's
-    /// coordinates, 0..1 across and along (with a whole-number offset per card, which picks its
-    /// leaves), `params[2]` the pattern: 0 broad leaves on a twig, 1 needles, 2 one tapering
+    /// coordinates, 0..1 across and along (with a whole-number offset per card, which picks one of
+    /// its pattern's 16 leaf arrangements, baked for the shadows: leaf_cards.rs), `params[2]` the
+    /// pattern: 0 broad leaves on a twig, 1 needles, 2 one tapering
     /// blade (reeds, grass). Normals should point out of the crown (not along the card), so a
     /// crown shades as one volume; light through the leaves is added where the sun is behind
     /// them. A blade card is two vertices across per row (the same `params[1]`, `params[0]` one
@@ -561,28 +562,11 @@ struct MeshGroup {
 /// Retained GPU commands survive camera/uniform changes, but never changed buffers, draw
 /// ranges, pipelines or attachments. Native WebGPU can replay them without draw validation.
 struct MeshBundle {
-    commands: Vec<BundleDraw>,
-    group: wgpu::BindGroup,
-    color: wgpu::TextureFormat,
-    samples: u32,
+    /// What it records, as a fingerprint (draw.rs `bundle_key`): every draw's pipeline, buffers,
+    /// ranges and group, the scene's group, the attachments' format and samples, the sky.
+    key: u64,
     sky: Option<wgpu::RenderPipeline>,
     bundle: wgpu::RenderBundle,
-}
-
-#[derive(PartialEq)]
-struct BundleDraw {
-    pipeline: wgpu::RenderPipeline,
-    vertices: wgpu::Buffer,
-    streams: Option<[u64; 4]>,
-    indices: wgpu::Buffer,
-    /// The instance buffer, and the byte range of it bound.
-    instances: Option<(wgpu::Buffer, u64, u64)>,
-    index_range: Range<u32>,
-    instance_range: Range<u32>,
-    /// Drawn indirectly from this buffer at this offset (GPU culling), not by the ranges.
-    indirect: Option<(wgpu::Buffer, u64)>,
-    /// An impostor's atlas (group 1).
-    group: Option<wgpu::BindGroup>,
 }
 
 /// How far wind may move a vertex beyond its mesh's bounds, metres: what culling adds to every

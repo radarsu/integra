@@ -366,6 +366,7 @@ impl Renderer {
             if sky.sun_disc { 1.0 } else { 0.0 },
         ];
         // The local lights (lights.rs): those whose light reaches into the camera's view.
+        self.profiler.mark("prepare lights");
         let light_frustum = Frustum::new(frustum_planes(&view_proj.0));
         let light_camera = lights::ClusterCamera::new(camera, aspect, self.settings.lamp_distance);
         let held = self.local.prepare(
@@ -425,6 +426,7 @@ impl Renderer {
         }
 
         // Post.
+        self.profiler.mark("prepare post");
         let grade = &lighting.grade;
         let bloom = self.settings.bloom && grade.bloom > 0.0;
         let balance = lighting::white_balance(grade.temperature, grade.tint);
@@ -532,6 +534,7 @@ impl Renderer {
             self.weathering_buffer.write(&self.queue, 0, self.weatherings.bytes());
             self.weatherings.dirty = false;
         }
+        self.profiler.mark("prepare probes");
         self.indirect.prepare(&self.queue, lighting, &scene.sh, camera.eye, self.settings.probes);
         // (Decals are `High`'s: `Fallback` has no buffer for them.)
         if let Some(buffer) = &mut self.decal_buffer {
@@ -554,6 +557,7 @@ impl Renderer {
         if let (true, Some(tables)) = (air_plan.volume, &mut self.air) {
             tables.upload_fog(&self.queue, frame.vfx.fog, camera.eye, reach, in_frustum);
         }
+        self.profiler.mark("prepare boxes");
         let light = &basis;
         let mut mesh_views = vec![MeshView::new(planes)];
         mesh_views.extend(cascades.iter().map(|c| MeshView::new(c.planes(light))));
@@ -592,9 +596,11 @@ impl Renderer {
         // What sways in this wind moves in the shadow maps (`shadow_cache.rs`; `wind_offset`'s
         // threshold).
         self.meshes.windy = frame.wind[0].hypot(frame.wind[1]) >= 1e-3;
+        self.profiler.mark("prepare meshes");
         self.meshes.prepare(&self.device, &self.queue, frame.meshes, &mesh_views, cull_camera);
         // Shattered objects (`shatter`), culled for the same views by where their pieces can be.
         self.shatters.prepare(&self.device, &self.queue, frame.vfx.shattered, &mesh_views);
+        self.profiler.mark("prepare main bundle");
         self.meshes.prepare_main_bundle(
             &self.device,
             &self.pipelines.mesh_passes(Pass::Opaque { clear: scene.clear_surface() }),
@@ -613,6 +619,7 @@ impl Renderer {
             .then_some(self.pipelines.sky_for(scene.clouds[0] <= 0.0))
             .filter(|_| clouds.is_none() && !self.transparent),
         );
+        self.profiler.mark("prepare effects");
         self.blades.prepare(&self.queue, &frame.blades, camera.eye, &view_proj);
         // The soft sprites, held to the frame's fill (`fill.rs`): the particles first, the effects'
         // with what they left (at least a share of it).
@@ -689,6 +696,7 @@ impl Renderer {
         let half = (self.pipelines.soft_half.is_some() && self.targets.half.is_some() && heavy)
             .then(|| soft_order::cut(&self.soft_order.runs, |kind| resolution.halves(kind)));
 
+        self.profiler.mark("prepare models");
         // Cull first: models visible to neither the camera nor a shadow cascade need no bone,
         // material or cloth upload. Camera and shadow visibility remain independent.
         let mut instances = Vec::new();
@@ -740,7 +748,9 @@ impl Renderer {
                 moving[c] = shadow_cache::union(moving[c], cascade.texels(center, radius, tile, shadow_cache::MOVING_MARGIN));
             }
         }
+        self.profiler.mark("prepare shadow plan");
         let shadow_work = self.plan_shadows(&cascades, &moving, &hero_lists, still);
+        self.profiler.mark("prepare draws");
         let (far, far_error) = self.upload_draws(&instances, &tags, camera.eye, tan_half, h);
         let water = match (&self.water, &self.targets.water, &self.pipelines.water_screen) {
             (Some(passes), Some(target), Some(_))

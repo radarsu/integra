@@ -384,6 +384,8 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
         BOTH,
         dressed![
             wgsl!("static_mesh.wgsl"),
+            // Its foliage's leaf cards, traced and as baked (leaf_cards.rs).
+            wgsl!("leaf_cards.wgsl"),
             // Its waterfalls (`Shading::Fall`).
             wgsl!("static_mesh/falls.wgsl"),
             // Shattered meshes (shatter.rs): their pieces' motion, and how they are drawn.
@@ -484,6 +486,9 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
     ("impostor mips", BOTH, &[wgsl!("impostor_mips.wgsl")]),
     // What the shadow cache restores and clears (shadow_cache.rs).
     ("shadow cache", BOTH, &[wgsl!("shadow_cache.wgsl")]),
+    // The leaf cards' shapes, baked once (leaf_cards.rs): common.wgsl for the hash they are drawn
+    // from (only what the bake reaches is kept).
+    ("leaf cards", BOTH, &[wgsl!("common.wgsl"), wgsl!("leaf_cards.wgsl"), wgsl!("leaf_bake.wgsl")]),
 ];
 
 const BOTH: &[Tier] = &[Tier::Fallback, Tier::High];

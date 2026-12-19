@@ -20,6 +20,7 @@ impl Renderer {
         if self.lost.load(Ordering::Relaxed) {
             return Err(RenderError::DeviceLost);
         }
+        self.profiler.cpu_begin("acquire");
         let (surface_texture, suboptimal) = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture) => (texture, false),
             // Still drawable: present this frame, then reconfigure for the next one.
@@ -44,6 +45,7 @@ impl Renderer {
                 .create_view(&wgpu::TextureViewDescriptor { format: Some(format), ..Default::default() })
         };
         self.ensure_composites(format);
+        self.profiler.mark("prepare");
         let plan = self.prepare(frame, [0.0, 0.0], !format.is_srgb(), 1.0, format.is_srgb(), false);
         // An unchanged retained scene is not drawn again: its HDR image is composited as it is.
         let key = self.scene_key(frame);
@@ -59,6 +61,7 @@ impl Renderer {
             self.clouds_drawn(&plan);
         }
         self.encode_ui(&mut encoder, &surface_view, self.format, frame.ui.as_ref());
+        self.profiler.mark("finish");
         self.finish_profile(&mut encoder, &plan);
         if let Some(glancer) = &mut self.glancer {
             glancer.copy(&self.device, &mut encoder, &surface_texture.texture, self.submitted_frames + 1);
@@ -66,7 +69,9 @@ impl Renderer {
         if let Some(snapper) = &mut self.snapper {
             snapper.copy(&self.device, &mut encoder, &surface_texture.texture);
         }
-        self.queue.submit([encoder.finish()]);
+        let commands = encoder.finish();
+        self.profiler.mark("submit");
+        self.queue.submit([commands]);
         self.profiler.submitted();
         if let Some(glancer) = &mut self.glancer {
             glancer.submitted();
@@ -75,8 +80,10 @@ impl Renderer {
             snapper.submitted();
         }
         self.meshes.submitted();
+        self.profiler.mark("present");
         self.queue.present(surface_texture);
         self.submitted_frames += 1;
+        self.profiler.cpu_end(self.submitted_frames);
         if suboptimal && let Output::Surface { surface, config } = &self.output {
             surface.configure(&self.device, config);
         }
@@ -92,6 +99,7 @@ impl Renderer {
         let texture = texture.clone();
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.ensure_composites(IMAGE_FORMAT);
+        self.profiler.cpu_begin("prepare");
         let plan = self.prepare(frame, [0.0, 0.0], false, 1.0, true, false);
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("draw") });
         self.profiler.begin();
@@ -103,6 +111,7 @@ impl Renderer {
             self.encode_ui(&mut encoder, &ui, IMAGE_FORMAT, frame.ui.as_ref());
         }
         self.encode_ui(&mut encoder, &view, IMAGE_FORMAT, frame.ui.as_ref());
+        self.profiler.mark("finish");
         self.finish_profile(&mut encoder, &plan);
         if let Some(glancer) = &mut self.glancer {
             glancer.copy(&self.device, &mut encoder, &texture, self.submitted_frames + 1);
@@ -110,7 +119,9 @@ impl Renderer {
         if let Some(snapper) = &mut self.snapper {
             snapper.copy(&self.device, &mut encoder, &texture);
         }
-        self.queue.submit([encoder.finish()]);
+        let commands = encoder.finish();
+        self.profiler.mark("submit");
+        self.queue.submit([commands]);
         self.profiler.submitted();
         if let Some(glancer) = &mut self.glancer {
             glancer.submitted();
@@ -120,6 +131,7 @@ impl Renderer {
         }
         self.meshes.submitted();
         self.submitted_frames += 1;
+        self.profiler.cpu_end(self.submitted_frames);
         Ok(())
     }
 
@@ -530,6 +542,7 @@ impl Renderer {
         let t = &self.targets;
         let direct = plan.direct && format == self.scene_format();
 
+        self.profiler.mark("encode");
         // Instances culled on the GPU (`High`): every view but the camera's, which waits for the
         // prepass's depth.
         self.meshes.encode_cull(encoder, &self.profiler);

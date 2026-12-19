@@ -274,6 +274,7 @@ mod math;
 mod memory;
 pub use crate::memory::{GpuMemory, GpuPart, GpuUse};
 mod mesh;
+mod leaf_cards;
 mod mipmaps;
 mod models;
 pub mod motion;
@@ -391,7 +392,7 @@ pub use crate::static_mesh::{
 pub use crate::scenery::scan_levels;
 pub use crate::tier::{Tier, Variant, shaders};
 pub use crate::glance::Glance;
-pub use crate::timing::{FrameStats, GpuTimings, PassStats, PassTime};
+pub use crate::timing::{CpuTimings, FrameStats, GpuTimings, PassStats, PassTime};
 pub use crate::view_cone::ViewCone;
 pub use crate::visibility::{
     Buckets, CLUSTER_SIZE, InstanceSet, MAX_DIRECT_RANGES, MAX_RUNS, MAX_VIEWS, MeshView, ViewCull, ViewPlan,
@@ -797,12 +798,15 @@ impl Renderer {
             (tier >= Tier::High).then(|| UniformBuffer::new(&device, "decals", decals::BLOCK_BYTES));
         let indirect = indirect::Indirect::new(&device, tier >= Tier::High, settings.probes);
         let local = lights::Local::new(&device, tier >= Tier::High, settings.hero_shadows > 0);
+        let leaf_cards = leaf_cards::LeafCards::new(&device, &queue, tier);
         let view_a = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("view"),
             layout: &layouts.view_a,
             entries: &[
                 view_entry(&view_buffer),
                 wgpu::BindGroupEntry { binding: 1, resource: scene_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(&leaf_cards.view) },
+                wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::Sampler(&leaf_cards.sampler) },
             ],
         });
         let linear = |address: wgpu::AddressMode, aniso: u16| wgpu::SamplerDescriptor {
@@ -1034,6 +1038,13 @@ impl Renderer {
     /// emulation only.
     pub fn gpu_timings(&mut self) -> Option<&GpuTimings> {
         self.profiler.collect(&self.device)
+    }
+
+    /// The CPU time, step by step, of the last real-time frame ([`Renderer::render`],
+    /// [`Renderer::draw`]): waiting for the surface, preparing, encoding each pass, submitting and
+    /// presenting (`timing`). Empty in the browser.
+    pub fn cpu_timings(&self) -> &CpuTimings {
+        self.profiler.cpu()
     }
 
     /// The newest GPU timing already collected by [`Renderer::gpu_timings`].

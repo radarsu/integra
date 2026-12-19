@@ -2,16 +2,45 @@
 //! of every pass and layer.
 
 use super::*;
+use std::hash::{Hash, Hasher};
+
+/// What a draw binds and issues (`StaticMeshes::binding`): mesh, instance buffer (and the bytes
+/// of it), index and instance ranges, indirect arguments, vertex streams.
+type Binding<'a> = (
+    &'a Mesh,
+    Option<(&'a wgpu::Buffer, u64, u64)>,
+    Range<u32>,
+    Range<u32>,
+    Option<(&'a wgpu::Buffer, u64)>,
+    Option<[u64; 4]>,
+);
+
+/// A bundle's fingerprint, a word at a time (FxHash's step): a frame hashes a few words per draw
+/// of the camera's, and the handles it hashes write one id each.
+#[derive(Default)]
+struct WordHash(u64);
+
+impl Hasher for WordHash {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
 
 impl StaticMeshes {
-    /// What a draw binds and issues: mesh, instance buffer (and the bytes of it), index and
-    /// instance ranges, indirect arguments, vertex streams.
-    #[allow(clippy::type_complexity)]
-    fn binding(
-        &self,
-        draw: &Draw,
-    ) -> Option<(&Mesh, Option<(&wgpu::Buffer, u64, u64)>, Range<u32>, Range<u32>, Option<(&wgpu::Buffer, u64)>, Option<[u64; 4]>)>
-    {
+    /// What a draw binds and issues ([`Binding`]).
+    fn binding(&self, draw: &Draw) -> Option<Binding<'_>> {
         let (gpu, _) = self.meshes[draw.mesh].as_ref()?;
         Some(match draw.source {
             Source::Transient => {
@@ -86,8 +115,10 @@ impl StaticMeshes {
     }
 
     /// The camera's draws with `pipelines`, then the sky's, recorded into a bundle: `kept` if it
-    /// records the same. None where the camera draws none, or draws transient batches (which
-    /// change every frame).
+    /// records the same (its fingerprint, `bundle_key`, is unchanged: a frame of a still scene
+    /// takes a word per draw to find so, where comparing what it records took every draw's
+    /// handles cloned and compared). None where the camera draws none, or draws transient batches
+    /// (which change every frame).
     #[allow(clippy::too_many_arguments)]
     fn bundle(
         &self,
@@ -103,35 +134,27 @@ impl StaticMeshes {
         if draws.is_empty() || draws.iter().any(|d| matches!(d.source, Source::Transient)) {
             return None;
         }
-        let commands: Vec<_> = draws
-            .iter()
-            .filter_map(|draw| {
-                let (_, shading) = self.meshes[draw.mesh].as_ref()?;
-                let pipeline = pipelines.of(*shading, self.merged(draw))?.clone();
-                let (mesh, instances, index_range, instance_range, indirect, streams) = self.binding(draw)?;
-                Some(BundleDraw {
-                    pipeline,
-                    vertices: mesh.vertices.clone(),
-                    streams,
-                    indices: mesh.indices.clone(),
-                    instances: instances.map(|(b, start, size)| (b.clone(), start, size)),
-                    index_range,
-                    instance_range,
-                    indirect: indirect.map(|(b, offset)| (b.clone(), offset)),
-                    group: self.group(draw.mesh, *shading).cloned(),
-                })
-            })
-            .collect();
-        if commands.is_empty() {
+        let mut key = WordHash::default();
+        let mut recorded = 0;
+        for (pipeline, draw, mesh_group) in self.bundled(draws, pipelines) {
+            let (mesh, instances, index_range, instance_range, indirect, streams) = draw;
+            pipeline.hash(&mut key);
+            mesh_group.hash(&mut key);
+            mesh.vertices.hash(&mut key);
+            streams.hash(&mut key);
+            mesh.indices.hash(&mut key);
+            instances.hash(&mut key);
+            index_range.hash(&mut key);
+            instance_range.hash(&mut key);
+            indirect.hash(&mut key);
+            recorded += 1;
+        }
+        if recorded == 0 {
             return None;
         }
-        if kept.as_ref().is_some_and(|b| {
-            b.commands == commands
-                && b.group == *group
-                && b.color == color
-                && b.samples == samples
-                && b.sky.as_ref() == sky
-        }) {
+        (group, color, samples, sky).hash(&mut key);
+        let key = key.finish();
+        if kept.as_ref().is_some_and(|b| b.key == key) {
             return kept;
         }
         let mut encoder = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
@@ -146,25 +169,26 @@ impl StaticMeshes {
             multiview: None,
         });
         encoder.set_bind_group(0, group, &[0]);
-        for command in &commands {
-            encoder.set_pipeline(&command.pipeline);
-            if let Some(streams) = command.streams {
+        for (pipeline, draw, group) in self.bundled(draws, pipelines) {
+            let (mesh, instances, index_range, instance_range, indirect, streams) = draw;
+            encoder.set_pipeline(pipeline);
+            if let Some(streams) = streams {
                 for (slot, offset) in streams.into_iter().enumerate() {
-                    encoder.set_vertex_buffer(slot as u32, command.vertices.slice(offset..));
+                    encoder.set_vertex_buffer(slot as u32, mesh.vertices.slice(offset..));
                 }
             } else {
-                encoder.set_vertex_buffer(0, command.vertices.slice(..));
+                encoder.set_vertex_buffer(0, mesh.vertices.slice(..));
             }
-            if let Some((buffer, start, size)) = &command.instances {
-                encoder.set_vertex_buffer(1, slice(buffer, *start, *size));
+            if let Some((buffer, start, size)) = instances {
+                encoder.set_vertex_buffer(1, slice(buffer, start, size));
             }
-            encoder.set_index_buffer(command.indices.slice(..), wgpu::IndexFormat::Uint32);
-            if let Some(group) = &command.group {
+            encoder.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            if let Some(group) = group {
                 encoder.set_bind_group(1, group, &[]);
             }
-            match &command.indirect {
-                Some((args, offset)) => encoder.draw_indexed_indirect(args, *offset),
-                None => encoder.draw_indexed(command.index_range.clone(), 0, command.instance_range.clone()),
+            match indirect {
+                Some((args, offset)) => encoder.draw_indexed_indirect(args, offset),
+                None => encoder.draw_indexed(index_range, 0, instance_range),
             }
         }
         if let Some(sky) = sky {
@@ -172,7 +196,21 @@ impl StaticMeshes {
             encoder.draw(0..3, 0..1);
         }
         let bundle = encoder.finish(&wgpu::RenderBundleDescriptor { label: Some("retained static meshes") });
-        Some(MeshBundle { commands, group: group.clone(), color, samples, sky: sky.cloned(), bundle })
+        Some(MeshBundle { key, sky: sky.cloned(), bundle })
+    }
+
+    /// The draws of `draws` a bundle records with `pipelines`: each one's pipeline, what it
+    /// binds and issues (`binding`) and its group 1 (`group`).
+    fn bundled<'a>(
+        &'a self,
+        draws: &'a [Draw],
+        pipelines: &'a PassPipelines,
+    ) -> impl Iterator<Item = (&'a wgpu::RenderPipeline, Binding<'a>, Option<&'a wgpu::BindGroup>)> + 'a {
+        draws.iter().filter_map(move |draw| {
+            let (_, shading) = self.meshes[draw.mesh].as_ref()?;
+            let pipeline = pipelines.of(*shading, self.merged(draw))?;
+            Some((pipeline, self.binding(draw)?, self.group(draw.mesh, *shading)))
+        })
     }
 
     pub(crate) fn bundled_sky(&self) -> bool {
