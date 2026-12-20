@@ -37,8 +37,10 @@ pub(crate) struct Plan {
     pub(crate) skin: bool,
     pub(crate) ambient_occlusion: bool,
     pub(crate) contact_shadows: bool,
-    /// The prepass is drawn (for ambient occlusion, contact shadows, or depth of field's depths).
+    /// The half-resolution normals and depth have a consumer this frame.
     pub(crate) prepass: bool,
+    /// Keep the depth attachment for the next particle simulation step.
+    pub(crate) collision_depth: bool,
     /// Depth of field (image renderers, a frame with a focus).
     pub(crate) dof: bool,
     /// What the lens does on the GPU this frame (`High`).
@@ -441,9 +443,12 @@ impl Renderer {
         let focus = frame.lens.focus.filter(|f| f.aperture > 0.0 && f.distance > 0.0 && f.distance.is_finite());
         let dof = focus.is_some() && self.targets.dof.is_some() && self.caps.float;
         // The prepass, for whatever reads it, once its targets and pipelines are there.
-        let prepass = self.targets.prepass.is_some()
-            && self.pipelines.box_pre.is_some()
-            && (ambient_occlusion || contact_shadows || dof || self.settings.occlusion_culling);
+        let depth_ready = self.targets.prepass.is_some() && self.pipelines.box_pre.is_some();
+        let collision_depth = depth_ready
+            && self.settings.vfx_compute
+            && self.pipelines.vfx_compute.is_some()
+            && frame.vfx.sim.layers.iter().any(|layer| layer.depth != 0);
+        let needs_depth = depth_ready && (ambient_occlusion || contact_shadows || dof || collision_depth);
         let exposure = 2f32.powf(grade.exposure);
         let flat = self.pipelines.want.flat;
         scene.display = [exposure, grade.contrast.max(0.1), grade.saturation.max(0.0), 0.0];
@@ -586,7 +591,7 @@ impl Renderer {
         let cull_camera = cull::CullCamera {
             view: view.0,
             scale: [projection.0[0][0], projection.0[1][1]],
-            occlusion: prepass && self.settings.occlusion_culling,
+            occlusion: depth_ready && self.settings.occlusion_culling,
             temporal: !still,
             eye: frame.camera.eye,
             depth_eye: self.meshes.lod_anchor(frame.camera.eye),
@@ -599,7 +604,7 @@ impl Renderer {
         // threshold).
         self.meshes.windy = frame.wind[0].hypot(frame.wind[1]) >= 1e-3;
         self.profiler.mark("prepare meshes");
-        self.meshes.prepare(&self.device, &self.queue, frame.meshes, &mesh_views, prepass, cull_camera);
+        let prepass = self.meshes.prepare(&self.device, &self.queue, frame.meshes, &mesh_views, needs_depth, cull_camera);
         // Shattered objects (`shatter`), culled for the same views by where their pieces can be.
         self.shatters.prepare(&self.device, &self.queue, frame.vfx.shattered, &mesh_views);
         // fs_sky_clear is constant only for a featureless gradient. Flat applies its
@@ -676,7 +681,8 @@ impl Renderer {
             self.pipelines.vfx_compute.as_ref().filter(|_| self.settings.vfx_compute),
             // The half-resolution prepass's depth (the previous frame's when the simulation steps, at
             // the frame's start), what simulated particles meet (`vfx_sim`).
-            self.targets.prepass.as_ref().map(|(_, depth)| (depth, [render_w.div_ceil(2).max(1), render_h.div_ceil(2).max(1)])),
+            self.targets.prepass.as_ref().filter(|_| collision_depth)
+                .map(|(_, depth)| (depth, [render_w.div_ceil(2).max(1), render_h.div_ceil(2).max(1)])),
             view_proj.0,
         ));
         // The volumes marched per pixel (`volume`), while their pipeline and their depth are there.
@@ -809,6 +815,7 @@ impl Renderer {
             ambient_occlusion,
             contact_shadows,
             prepass,
+            collision_depth,
             dof,
             lens,
             lights: self.local.shaded.len() as u32,

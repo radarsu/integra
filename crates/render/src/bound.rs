@@ -15,7 +15,7 @@ type Slice<'a> = (&'a wgpu::Buffer, u64, u64);
 pub(crate) struct Bound<'a> {
     pipeline: Option<&'a wgpu::RenderPipeline>,
     vertices: [Option<Slice<'a>>; 4],
-    indices: Option<(&'a wgpu::Buffer, wgpu::IndexFormat)>,
+    indices: Option<(&'a wgpu::Buffer, wgpu::IndexFormat, u64)>,
     /// Groups 1 and 2 (0 is the pass's own), with a dynamic offset where one is given.
     groups: [Option<(&'a wgpu::BindGroup, Option<u32>)>; 2],
 }
@@ -53,9 +53,19 @@ impl<'a> Bound<'a> {
         buffer: &'a wgpu::Buffer,
         format: wgpu::IndexFormat,
     ) {
-        if self.indices != Some((buffer, format)) {
-            pass.set_index_buffer(buffer.slice(..), format);
-            self.indices = Some((buffer, format));
+        self.indices_at(pass, buffer, format, 0);
+    }
+
+    pub(crate) fn indices_at(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        buffer: &'a wgpu::Buffer,
+        format: wgpu::IndexFormat,
+        offset: u64,
+    ) {
+        if self.indices != Some((buffer, format, offset)) {
+            pass.set_index_buffer(buffer.slice(offset..), format);
+            self.indices = Some((buffer, format, offset));
         }
     }
 

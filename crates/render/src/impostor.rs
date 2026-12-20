@@ -61,7 +61,7 @@ pub(crate) const DETAIL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8
 const BAKE_SLOTS: u64 = (IMPOSTOR_FRAMES * IMPOSTOR_FRAMES * 2) as u64;
 /// One part a bake draws: an uploaded mesh's vertices, indices, index count and shading, and
 /// what its pipeline binds as group 1 (a textured mesh's maps).
-pub(crate) type Part<'a> = (&'a wgpu::Buffer, &'a wgpu::Buffer, u32, Shading, Option<&'a wgpu::BindGroup>);
+pub(crate) type Part<'a> = (&'a crate::Mesh, Shading, Option<&'a wgpu::BindGroup>);
 
 /// The shadings a bake draws (each with its own fragment shader) with the scene's group alone;
 /// [`Shading::Textured`] is drawn too, with its maps (`pipelines.rs`). Parts of any other are
@@ -249,15 +249,15 @@ impl Impostors {
                 pass.set_viewport(x as f32, y as f32, side as f32, side as f32, 0.0, 1.0);
                 pass.set_scissor_rect(x, y, side, side);
                 pass.set_bind_group(0, group, &[((mode as u32 * frames + k) as u64 * crate::VIEW_STRIDE) as u32]);
-                for &(vertices, indices, count, shading, maps) in parts {
+                for &(mesh, shading, maps) in parts {
                     let Some(pipelines) = pipelines.get(&shading) else { continue };
                     pass.set_pipeline(&pipelines[mode]);
                     if let Some(maps) = maps {
                         pass.set_bind_group(1, maps, &[]);
                     }
-                    pass.set_vertex_buffer(0, vertices.slice(..));
-                    pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
-                    pass.draw_indexed(0..count, 0, 0..1);
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(mesh.first_index..mesh.first_index + mesh.index_count, 0, 0..1);
                 }
             }
         }

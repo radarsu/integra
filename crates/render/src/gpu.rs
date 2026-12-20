@@ -248,6 +248,9 @@ pub(crate) struct Mesh {
     pub(crate) vertices: wgpu::Buffer,
     pub(crate) indices: wgpu::Buffer,
     pub(crate) index_count: u32,
+    /// Chunks share buffers. Their indices are relative to the page's first vertex.
+    pub(crate) first_index: u32,
+    pub(crate) page: Option<std::sync::Arc<crate::static_mesh::Page>>,
 }
 
 impl Mesh {
@@ -278,6 +281,8 @@ impl Mesh {
                 },
             ),
             index_count: indices.len() as u32,
+            first_index: 0,
+            page: None,
         }
     }
 
@@ -287,6 +292,14 @@ impl Mesh {
 
     /// Free its buffers now (*What is let go is destroyed*).
     pub(crate) fn destroy(&self) {
+        if let Some(page) = &self.page {
+            if std::sync::Arc::strong_count(page) != 1 {
+                return;
+            }
+            if let Some(positions) = &page.positions {
+                positions.destroy();
+            }
+        }
         self.vertices.destroy();
         self.indices.destroy();
     }
@@ -865,7 +878,7 @@ pub(crate) async fn open_device(
                 & (Compressed::FEATURES
                     | cache_feature
                     | if Tier::of(adapter) >= Tier::High {
-                        wgpu::Features::TIMESTAMP_QUERY
+                        wgpu::Features::TIMESTAMP_QUERY | crate::static_mesh::multi_draw_features(adapter.features())
                     } else {
                         wgpu::Features::empty()
                     }),

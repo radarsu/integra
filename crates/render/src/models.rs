@@ -567,7 +567,7 @@ impl Renderer {
         let parts: Vec<MeshId> = parts.iter().copied().filter(|&p| self.meshes.drawn_in_bakes(p)).collect();
         let (drawn, sphere) = self.meshes.parts(&parts);
         // A layered part waits for its pipelines too (`Renderer::upload_layered_mesh`).
-        let unbuilt = drawn.iter().any(|part| !self.pipelines.impostor_bake.contains_key(&part.3));
+        let unbuilt = drawn.iter().any(|part| !self.pipelines.impostor_bake.contains_key(&part.1));
         if drawn.is_empty() || !self.world_ready() || unbuilt {
             return None;
         }

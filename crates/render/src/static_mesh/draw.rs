@@ -131,7 +131,12 @@ impl StaticMeshes {
         sky: Option<&crate::RenderPipeline>,
     ) -> Option<MeshBundle> {
         let draws = &self.draws[0];
-        if draws.is_empty() || draws.iter().any(|d| matches!(d.source, Source::Transient)) {
+        // Render bundles cannot record multi-draw. Their direct path also needs the
+        // per-chunk index offsets, so keep pages on the pass encoder.
+        if draws.is_empty()
+            || draws.iter().any(|d| matches!(d.source, Source::Transient)
+                || self.meshes[d.mesh].as_ref().is_some_and(|(m, _)| m.page.is_some()))
+        {
             return None;
         }
         let mut key = WordHash::default();
@@ -339,7 +344,16 @@ impl StaticMeshes {
             return;
         };
         let mut bound = Bound::default();
-        for draw in draws.iter().filter(|draw| self.in_layer(draw, view, layer)) {
+        let mut runs = self.multi.as_ref().and_then(|m| m.runs.get(view)).into_iter().flatten().peekable();
+        let mut i = 0;
+        while i < draws.len() {
+            let draw = &draws[i];
+            // A run has one page, shader, map set and shadow layer.
+            let run = runs.next_if(|r| r.first == i);
+            i += run.map_or(1, |r| r.count as usize);
+            if !self.in_layer(draw, view, layer) {
+                continue;
+            }
             let Some((_, shading)) = &self.meshes[draw.mesh] else {
                 continue;
             };
@@ -347,22 +361,29 @@ impl StaticMeshes {
                 continue;
             };
             let Some((mesh, buffer, indices, instances, indirect, streams)) = self.binding(draw) else { continue };
-            bound.pipeline(pass, pipeline);
+            let rigid = mesh.page.as_ref().and_then(|p| p.positions.as_ref()).zip(pipelines.rigid);
+            bound.pipeline(pass, rigid.map_or(pipeline, |(_, p)| p));
             if let Some(streams) = streams {
                 let read = if pipelines.merged_positions { 1 } else { streams.len() };
                 for (slot, offset) in streams.into_iter().enumerate().take(read) {
                     bound.vertices(pass, slot, &mesh.vertices, offset, 0);
                 }
             } else {
-                bound.vertices(pass, 0, &mesh.vertices, 0, 0);
+                bound.vertices(pass, 0, rigid.map_or(&mesh.vertices, |(xyz, _)| xyz), 0, 0);
+            }
+            if let Some(group) = self.group(draw.mesh, *shading) {
+                bound.group(pass, 1, group, None);
+            }
+            if let Some(run) = run {
+                bound.vertices(pass, 1, &self.instances.buffer, 0, 0);
+                bound.indices(pass, &mesh.indices, wgpu::IndexFormat::Uint32);
+                pass.multi_draw_indexed_indirect(&self.multi.as_ref().unwrap().args.buffer, run.offset, run.count);
+                continue;
             }
             if let Some((buffer, start, size)) = buffer {
                 bound.vertices(pass, 1, buffer, start, size);
             }
-            bound.indices(pass, &mesh.indices, wgpu::IndexFormat::Uint32);
-            if let Some(group) = self.group(draw.mesh, *shading) {
-                bound.group(pass, 1, group, None);
-            }
+            bound.indices_at(pass, &mesh.indices, wgpu::IndexFormat::Uint32, mesh.first_index as u64 * 4);
             match indirect {
                 Some((args, offset)) => pass.draw_indexed_indirect(args, offset),
                 None => pass.draw_indexed(indices, 0, instances),

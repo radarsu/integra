@@ -22,14 +22,17 @@ impl StaticMeshes {
         queue: &wgpu::Queue,
         batches: &[MeshBatch],
         views: &[MeshView],
-        has_prepass: bool,
+        needs_depth: bool,
         camera: CullCamera,
-    ) {
+    ) -> bool {
         let mut order = std::mem::take(&mut self.order_scratch);
         order.clear();
         self.depth_eye = camera.depth_eye;
         // Per batch, its index among the sets culled on the GPU this frame.
         let mut culled = vec![None; batches.len()];
+        // Reserve the slot before allocating GPU ranges. Whether any set actually uses
+        // it is known only after registration, including LOD and capacity fallbacks.
+        let has_prepass = needs_depth || camera.occlusion;
         let gpu_slots = views.len() + usize::from(has_prepass);
         if let Some(culling) = &mut self.culling {
             // What earlier frames counted, before this one takes a readback of its own.
@@ -155,6 +158,7 @@ impl StaticMeshes {
                 });
             }
         }
+        let has_prepass = needs_depth || self.culling.as_ref().is_some_and(Culling::needs_depth);
         if let Some(culling) = &mut self.culling {
             if has_prepass {
                 let mut slots = views.to_vec();
@@ -282,7 +286,6 @@ impl StaticMeshes {
                 }
             }
         }
-        self.instances.upload(device, queue, &self.packed);
         let retry = &mut retry[0];
         retry.clear();
         if two_phase {
@@ -295,6 +298,9 @@ impl StaticMeshes {
                 _ => None,
             }));
         }
+        self.prepare_chunks(device, queue);
+        self.instances.upload(device, queue, &self.packed);
+        has_prepass
     }
 
     /// The draw list the prepass draws ([`StaticMeshes::draw`]'s `view`).
@@ -361,6 +367,9 @@ impl StaticMeshes {
         for (mesh, _) in self.meshes.iter().flatten() {
             walk.buffer(Meshes, &mesh.vertices);
             walk.buffer(Meshes, &mesh.indices);
+            if let Some(positions) = mesh.page.as_ref().and_then(|p| p.positions.as_ref()) {
+                walk.buffer(Meshes, positions);
+            }
         }
         for r in self.retained.iter().flatten() {
             if let Some(merged) = &r.merged {
@@ -385,6 +394,9 @@ impl StaticMeshes {
             walk.buffer(Meshes, decode);
         }
         walk.buffer(crate::GpuUse::Frame, &self.instances.buffer);
+        if let Some(multi) = &self.multi {
+            walk.buffer(crate::GpuUse::Frame, &multi.args.buffer);
+        }
         if let Some(culling) = &self.culling {
             culling.walk(walk);
         }

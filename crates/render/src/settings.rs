@@ -67,7 +67,7 @@ pub struct Settings {
     /// Screen-space ambient occlusion (needs float render targets).
     pub ambient_occlusion: bool,
     /// The camera's view of static meshes culled behind what the prepass drew (`High` only: its
-    /// culling runs on the GPU). On, the prepass is drawn for it whatever else is off.
+    /// culling runs on the GPU). Requests a prepass only for sets actually culled on the GPU.
     pub occlusion_culling: bool,
     /// The irradiance probes' indirect light ([`Renderer::add_probes`], `High` only).
     pub probes: bool,

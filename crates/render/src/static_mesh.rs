@@ -19,6 +19,12 @@
 //! against all of them at once, each instance stored once and each view drawing a few runs of it
 //! (visibility.rs `ViewCull`). All paths share shadows, AO and lighting; water and falls blend last and never cast.
 //!
+//! [Mesh chunks](crate::Renderer::upload_mesh_chunks) and [textured chunks](crate::Renderer::upload_textured_chunks)
+//! keep separate visibility tests. Where the device supports native multi-draw with first-instance offsets,
+//! adjacent visible pieces of one page can share a command. Rigid untextured pages also keep a 12-byte
+//! position stream per vertex for the ground's depth-first draw and the shadow maps. Lighting and
+//! the normals prepass still use the full layout. Other devices upload separate meshes.
+//!
 //! # Levels of detail
 //!
 //! A retained set may know its levels of detail ([`Lods`], [`Renderer::upload_lod_instances`](crate::Renderer::upload_lod_instances)):
@@ -39,7 +45,7 @@
 //! | layout | unpacked | packed |
 //! |---|---|---|
 //! | mesh ([`MeshVertex`]) | 56 B, all f32 | 36 B: position f32x3, normal snorm16x2, colour unorm8x4, (occlusion, sway) float16x2, params f32x3 |
-//! | textured mesh | 56 B | 24 B: local position unorm16x4, normal snorm16x2, colour unorm8x4, (occlusion, sway) float16x2, UV unorm16x2; 48 B decode uniform per mesh |
+//! | textured mesh | 56 B | 24 B: local position unorm16x4, normal snorm16x2, colour unorm8x4, (occlusion, sway) float16x2, UV unorm16x2; 48 B decode uniform per mesh or shared page |
 //! | layered mesh | 56 B: the overlay's UV in (occlusion, sway), occlusion in `params[2]` | 24 B: a textured mesh's, occlusion in the position's fourth component, the overlay's UV float16x2 in (occlusion, sway) |
 //! | merged ground, stone | 56 B, all f32 | 32 B: position f32x3, normal snorm16x2, (colour, occlusion) float16x4, (params, gloss) float16x4 |
 //! | merged plain, 4 streams | 12 + 12 + 12 + 8 B | 12 + 4 + 8 + 4 B: position f32x3; normal snorm16x2; colour float16x4 (the fourth unused); (occlusion, gloss) float16x2 |
@@ -85,6 +91,7 @@ use crate::visibility::{
 };
 use crate::{InstanceBuffer, Mesh};
 
+mod chunks;
 mod culling;
 mod draw;
 mod layouts;
@@ -92,8 +99,8 @@ pub(crate) mod lods;
 mod retained;
 mod upload;
 
+pub(crate) use chunks::{Page, multi_draw_features};
 pub use lods::{LOD_BAND, Level, Lods, MAX_LEVELS};
-
 
 use layouts::{merged_bytes, merged_vertex_bytes, plain_offsets, plain_strides};
 use retained::write_merged;
@@ -418,6 +425,7 @@ pub(crate) enum Layer {
 
 /// The pipelines of one pass, by shading; `None` where a shading takes no part in that pass.
 pub(crate) struct PassPipelines<'a> {
+    pub(crate) rigid: Option<&'a crate::RenderPipeline>,
     pub(crate) merged_plain: Option<&'a crate::RenderPipeline>,
     /// Whether `merged_plain` reads the positions stream alone ([`VertexLayouts::merged_plain_positions`]).
     pub(crate) merged_positions: bool,
@@ -439,6 +447,7 @@ pub(crate) struct PassPipelines<'a> {
 impl<'a> PassPipelines<'a> {
     /// No shading drawn.
     pub(crate) const NONE: PassPipelines<'static> = PassPipelines {
+        rigid: None,
         merged_plain: None,
         merged_positions: false,
         merged_ground: None,
@@ -522,6 +531,7 @@ pub(crate) struct StaticMeshes {
     packed: Vec<MeshInstance>,
     /// Per view, then the prepass's (the camera's, without occlusion culling).
     draws: Vec<Vec<Draw>>,
+    multi: Option<chunks::MultiDraw>,
     main_bundle: Option<MeshBundle>,
     /// The camera's depth-first draws (`Pass::DepthFirst`), recorded as `main_bundle` is.
     first_bundle: Option<MeshBundle>,
@@ -529,7 +539,7 @@ pub(crate) struct StaticMeshes {
     pub(crate) culling: Option<Culling>,
     /// Per impostor, textured or layered mesh, what its pipelines bind as group 1: an impostor's
     /// atlas, a scan's surface maps (with their views, for [`StaticMeshes::walk`]).
-    groups: std::collections::HashMap<usize, MeshGroup>,
+    groups: std::collections::HashMap<usize, Arc<MeshGroup>>,
     /// Surface maps textured meshes are made with ([`SurfaceMapsId`]).
     maps: Vec<Option<SurfaceMaps>>,
 }

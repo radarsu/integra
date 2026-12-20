@@ -38,7 +38,7 @@ pub(crate) struct PackedTextured {
 /// The mesh-local position box and UV rectangle, as static_mesh/packed.wgsl reads them.
 /// UVs need not lie in 0..1; tiled coordinates retain their own range.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub(crate) struct TexturedDecode {
     position_min: [f32; 4],
     position_extent: [f32; 4],
@@ -68,8 +68,8 @@ impl PackedTextured {
     }
 }
 
-pub(crate) fn textured(vertices: &[MeshVertex]) -> (Vec<PackedTextured>, TexturedDecode) {
-    let Some(first) = vertices.first() else { return (Vec::new(), TexturedDecode::default()) };
+pub(crate) fn textured_decode(vertices: &[MeshVertex]) -> TexturedDecode {
+    let Some(first) = vertices.first() else { return TexturedDecode::default() };
     let mut lo = [first.position[0], first.position[1], first.position[2], first.params[0], first.params[1]];
     let mut hi = lo;
     for v in vertices {
@@ -79,9 +79,27 @@ pub(crate) fn textured(vertices: &[MeshVertex]) -> (Vec<PackedTextured>, Texture
         }
     }
     let extent: [f32; 5] = std::array::from_fn(|i| hi[i] - lo[i]);
+    TexturedDecode {
+        position_min: [lo[0], lo[1], lo[2], 0.0],
+        position_extent: [extent[0], extent[1], extent[2], 0.0],
+        uv: [lo[3], lo[4], extent[3], extent[4]],
+    }
+}
+
+pub(crate) fn textured(vertices: &[MeshVertex]) -> (Vec<PackedTextured>, TexturedDecode) {
+    let decode = textured_decode(vertices);
+    (pack_textured(vertices, decode), decode)
+}
+
+pub(crate) fn pack_textured(vertices: &[MeshVertex], decode: TexturedDecode) -> Vec<PackedTextured> {
+    let [x, y, z, _] = decode.position_min;
+    let [dx, dy, dz, _] = decode.position_extent;
+    let [u, v, du, dv] = decode.uv;
+    let lo = [x, y, z, u, v];
+    let extent = [dx, dy, dz, du, dv];
     let scale = extent.map(|e| if e > 0.0 { 65535.0 / e } else { 0.0 });
     let quantize = |x: f32, i: usize| ((x - lo[i]) * scale[i]).round().clamp(0.0, 65535.0) as u16;
-    let packed = vertices
+    vertices
         .iter()
         .map(|v| PackedTextured {
             position: [quantize(v.position[0], 0), quantize(v.position[1], 1), quantize(v.position[2], 2), 0],
@@ -90,15 +108,7 @@ pub(crate) fn textured(vertices: &[MeshVertex]) -> (Vec<PackedTextured>, Texture
             occlusion_sway: [half(v.occlusion), half(v.sway)],
             uv: [quantize(v.params[0], 3), quantize(v.params[1], 4)],
         })
-        .collect();
-    (
-        packed,
-        TexturedDecode {
-            position_min: [lo[0], lo[1], lo[2], 0.0],
-            position_extent: [extent[0], extent[1], extent[2], 0.0],
-            uv: [lo[3], lo[4], extent[3], extent[4]],
-        },
-    )
+        .collect()
 }
 
 /// A merged (pretransformed) [`MeshVertex`] of a ground or stone set, packed: world position

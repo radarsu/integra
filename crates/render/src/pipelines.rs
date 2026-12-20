@@ -111,6 +111,8 @@ pub(crate) struct Pipelines {
     /// whatever they hide are shaded nowhere they are hidden.
     pub(crate) merged_ground_depth: Option<RenderPipeline>,
     pub(crate) ground_depth: Option<RenderPipeline>,
+    pub(crate) rigid_depth: Option<RenderPipeline>,
+    pub(crate) rigid_shadow: Option<RenderPipeline>,
     pub(crate) foliage_depth: Option<RenderPipeline>,
     pub(crate) merged_stone: Option<RenderPipeline>,
     pub(crate) merged_pre: Option<RenderPipeline>,
@@ -637,6 +639,7 @@ impl Pipelines {
         use static_mesh::PassPipelines;
         match pass {
             Pass::Shadow => PassPipelines {
+                rigid: self.rigid_shadow.as_ref(),
                 merged_plain: self.merged_plain_shadow.as_ref(),
                 merged_positions: true,
                 merged_ground: self.merged_shadow.as_ref(),
@@ -654,6 +657,7 @@ impl Pipelines {
                 impostor: self.impostor_shadow.as_ref(),
             },
             Pass::Prepass => PassPipelines {
+                rigid: None,
                 merged_plain: self.merged_plain_pre.as_ref(),
                 merged_positions: false,
                 merged_ground: self.merged_pre.as_ref(),
@@ -671,12 +675,14 @@ impl Pipelines {
                 impostor: self.impostor_pre.as_ref(),
             },
             Pass::DepthFirst => PassPipelines {
+                rigid: self.rigid_depth.as_ref(),
                 merged_ground: self.merged_ground_depth.as_ref(),
                 ground: self.ground_depth.as_ref(),
                 foliage: self.foliage_depth.as_ref(),
                 ..PassPipelines::NONE
             },
             Pass::Opaque { clear } => PassPipelines {
+                rigid: None,
                 merged_plain: Some(if clear { &self.merged_clear } else { &self.merged_main }),
                 merged_positions: false,
                 merged_ground: self.merged_ground.as_ref(),
@@ -694,6 +700,7 @@ impl Pipelines {
                 impostor: self.impostor_main.as_ref(),
             },
             Pass::Blended => PassPipelines {
+                rigid: None,
                 merged_plain: None,
                 merged_positions: false,
                 merged_ground: None,

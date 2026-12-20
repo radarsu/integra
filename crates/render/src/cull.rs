@@ -12,9 +12,8 @@
 //! - **Up to two dispatches per set** (cull.wgsl): before the shadow maps, `cs_frustum` fills every slot
 //!   but the camera's; after the prepass, its depth is reduced into a pyramid of farthest depths
 //!   (hiz.wgsl, [`HiZ`]) and `cs_main` fills slot 0 with what is inside the camera's frustum and
-//!   not behind what the prepass drew. The prepass is drawn for it whenever
-//!   [`Settings::occlusion_culling`](crate::Settings::occlusion_culling) is on, whatever else is
-//!   off; with it off, slot 0 is the frustum alone.
+//!   not behind what the prepass drew. [`Settings::occlusion_culling`](crate::Settings::occlusion_culling)
+//!   requests the prepass only when at least one set was accepted. With it off, slot 0 is the frustum alone.
 //! - **Two-phase prepass.** When earlier counts show enough hidden triangles, compatible
 //!   previous-frame depth predicts which instances to draw in the initial prepass. `cs_main`
 //!   tests every instance against current depth and writes a separate retry slot for visible
@@ -408,6 +407,10 @@ impl Culling {
 
     pub(crate) fn two_phase(&self) -> bool {
         self.two_phase && !self.sets.is_empty()
+    }
+
+    pub(crate) fn needs_depth(&self) -> bool {
+        !self.sets.is_empty() && self.camera.is_some_and(|c| c.occlusion)
     }
 
     pub(crate) fn invalidate_history(&self) {
@@ -1037,9 +1040,8 @@ impl Culling {
 
     /// The frame was submitted: ask for its counts back.
     pub(crate) fn submitted(&self) {
-        if let Some(camera) = self.encoded.take() {
-            self.history.set(Some(camera));
-        }
+        // Never predict from an older pyramid across a gap in occlusion work.
+        self.history.set(self.encoded.take());
         for readback in &self.readbacks {
             readback.state.map(&readback.buffer, ..readback.bytes);
         }

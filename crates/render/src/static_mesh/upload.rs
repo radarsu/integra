@@ -79,6 +79,7 @@ impl StaticMeshes {
             runs: Vec::new(),
             packed: Vec::new(),
             draws: Vec::new(),
+            multi: None,
             depth_eye: [0.0; 3],
             lod_anchor: None,
             lod_moves: 0,
@@ -104,12 +105,8 @@ impl StaticMeshes {
         let vertices = blades.as_deref().unwrap_or(vertices);
         self.sways.push(vertices.iter().any(|v| v.sway > 0.0));
         self.bounds.push(bounding_sphere(vertices.iter().map(|v| v.position)));
-        // Bark varies by the original anchor; foliage/water animate. Keep their transforms intact.
-        let mergeable = matches!(shading, Shading::Plain | Shading::Ground | Shading::Stone)
-            && vertices.len() <= 1024
-            && indices.len() <= 4096
-            && vertices.iter().all(|v| v.sway == 0.0);
-        let (mesh, source) = if mergeable {
+        let merge = self.merge_source(vertices, indices, shading);
+        let (mesh, source) = if merge.is_some() {
             // Its merge source keeps its vertices: what it is made again from.
             (self.mesh(device, queue, "static mesh", vertices, indices), MeshSource::Merged)
         } else {
@@ -119,15 +116,29 @@ impl StaticMeshes {
         };
         self.meshes.push(Some((mesh, shading)));
         self.sources.push(Some(source));
-        self.merge_sources.push(mergeable.then(|| {
+        self.merge_sources.push(merge);
+        MeshId(self.meshes.len() - 1)
+    }
+
+    pub(super) fn merge_source(
+        &self,
+        vertices: &[MeshVertex],
+        indices: &[u32],
+        shading: Shading,
+    ) -> Option<Arc<MergeSource>> {
+        // Bark varies by the original anchor; foliage/water animate. Keep their transforms intact.
+        let mergeable = matches!(shading, Shading::Plain | Shading::Ground | Shading::Stone)
+            && vertices.len() <= 1024
+            && indices.len() <= 4096
+            && vertices.iter().all(|v| v.sway == 0.0);
+        mergeable.then(|| {
             Arc::new(MergeSource {
                 vertices: vertices.to_vec(),
                 indices: indices.to_vec(),
                 plain: shading == Shading::Plain,
                 packed: self.packed_vertices,
             })
-        }));
-        MeshId(self.meshes.len() - 1)
+        })
     }
     pub(crate) fn upload_built(
         &mut self,
@@ -255,6 +266,27 @@ impl StaticMeshes {
         sampler: &wgpu::Sampler,
         views: Vec<wgpu::TextureView>,
     ) -> MeshId {
+        let group = Self::scan_group(device, queue, layout, shading, decode, sampler, views);
+        let (center, radius) = bounding_sphere(vertices.iter().map(|v| v.position));
+        self.meshes.push(Some((mesh, shading)));
+        self.sways.push(false);
+        self.bounds.push((center, radius + error));
+        // Its maps are not kept, so neither is it: lost with the device (`keep.rs`).
+        self.sources.push(None);
+        self.merge_sources.push(None);
+        self.groups.insert(self.meshes.len() - 1, group);
+        MeshId(self.meshes.len() - 1)
+    }
+
+    pub(super) fn scan_group(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        layout: &wgpu::BindGroupLayout,
+        shading: Shading,
+        decode: packed::TexturedDecode,
+        sampler: &wgpu::Sampler,
+        views: Vec<wgpu::TextureView>,
+    ) -> Arc<MeshGroup> {
         let decode = uploads::buffer_init(
             device,
             queue,
@@ -265,7 +297,8 @@ impl StaticMeshes {
             },
         );
         // The maps at 3, 4 and 5, the sampler and the decode, then an overlay's maps at 8, 9, 10.
-        let map = |(binding, view)| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
+        let map =
+            |(binding, view)| wgpu::BindGroupEntry { binding, resource: wgpu::BindingResource::TextureView(view) };
         let entries: Vec<_> = [3, 4, 5]
             .into_iter()
             .zip(&views)
@@ -277,17 +310,9 @@ impl StaticMeshes {
             .chain([8, 9, 10].into_iter().zip(views.iter().skip(3)).map(map))
             .collect();
         let label = if shading == Shading::Layered { "layered mesh" } else { "textured mesh" };
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries });
-        let group = MeshGroup { group, views, decode: Some(decode), atlas: Vec::new() };
-        let (center, radius) = bounding_sphere(vertices.iter().map(|v| v.position));
-        self.meshes.push(Some((mesh, shading)));
-        self.sways.push(false);
-        self.bounds.push((center, radius + error));
-        // Its maps are not kept, so neither is it: lost with the device (`keep.rs`).
-        self.sources.push(None);
-        self.merge_sources.push(None);
-        self.groups.insert(self.meshes.len() - 1, group);
-        MeshId(self.meshes.len() - 1)
+        let group =
+            device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries });
+        Arc::new(MeshGroup { group, views, decode: Some(decode), atlas: Vec::new() })
     }
 
     /// `vertices` on the GPU in the format meshes are uploaded in.
@@ -303,7 +328,7 @@ impl StaticMeshes {
     }
 
     /// `vertices` as they go to the GPU: packed or as they are (*Vertex formats*).
-    fn gpu_vertices(&self, vertices: &[MeshVertex]) -> Vec<u8> {
+    pub(super) fn gpu_vertices(&self, vertices: &[MeshVertex]) -> Vec<u8> {
         match self.packed_vertices {
             true => bytes_of_each(vertices, packed::vertex),
             false => bytemuck::cast_slice(vertices).to_vec(),
@@ -349,7 +374,7 @@ impl StaticMeshes {
                 MeshId(self.meshes.len() - 1)
             }
         };
-        self.groups.insert(id.0, MeshGroup { group, views: Vec::new(), decode: None, atlas });
+        self.groups.insert(id.0, Arc::new(MeshGroup { group, views: Vec::new(), decode: None, atlas }));
         id
     }
 
@@ -364,7 +389,7 @@ impl StaticMeshes {
             let Some(Some((mesh, shading))) = self.meshes.get(id.0) else { continue };
             let scan = matches!(shading, Shading::Textured | Shading::Layered);
             let maps = self.groups.get(&id.0).filter(|_| scan).map(|g| &g.group);
-            out.push((&mesh.vertices, &mesh.indices, mesh.index_count, *shading, maps));
+            out.push((mesh, *shading, maps));
             spheres.push(self.bounds[id.0]);
         }
         let sphere = enclosing(&spheres);
@@ -378,7 +403,7 @@ impl StaticMeshes {
     }
 
     pub(crate) fn remove(&mut self, mesh: MeshId) {
-        if let Some(group) = self.groups.remove(&mesh.0) {
+        if let Some(group) = self.groups.remove(&mesh.0).and_then(Arc::into_inner) {
             if let Some(decode) = &group.decode {
                 decode.destroy();
             }

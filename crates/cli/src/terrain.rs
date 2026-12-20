@@ -549,11 +549,21 @@ pub(crate) fn upload_terrain(
         }
         None => mesh::ground(land, Some(props), 64),
     };
-    for (meshes, gloss, shading) in [(ground, 0.0, Shading::Ground), (mesh::water(land), 0.5, Shading::Water)] {
-        for m in meshes.iter().filter(|m| !m.indices.is_empty()) {
-            let id = renderer.upload_mesh(&convert(&m.vertices), &m.indices, shading);
-            batches.push((id, vec![MeshInstance { transform: place, color: [1.0, 1.0, 1.0, gloss] }]));
+    // Keep each patch's bounds. Limit the converted vertices held during upload.
+    for patches in ground.chunks(32) {
+        let cells: Vec<_> = patches
+            .iter()
+            .filter(|m| !m.indices.is_empty())
+            .map(|m| (convert(&m.vertices), m.indices.as_slice()))
+            .collect();
+        let chunks: Vec<_> = cells.iter().map(|(v, ix)| (v.as_slice(), *ix)).collect();
+        for id in renderer.upload_mesh_chunks(&chunks, Shading::Ground) {
+            batches.push((id, vec![MeshInstance { transform: place, color: [1.0, 1.0, 1.0, 0.0] }]));
         }
+    }
+    for m in mesh::water(land).iter().filter(|m| !m.indices.is_empty()) {
+        let id = renderer.upload_mesh(&convert(&m.vertices), &m.indices, Shading::Water);
+        batches.push((id, vec![MeshInstance { transform: place, color: [1.0, 1.0, 1.0, 0.5] }]));
     }
 
     let ground_colors = mesh::colors(land);

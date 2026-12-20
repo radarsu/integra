@@ -229,6 +229,27 @@ fn mesh_out(v: MeshVertex) -> MeshOut {
     return out;
 }
 
+struct RigidIn {
+    @location(0) position: vec3<f32>,
+    @location(5) m0: vec4<f32>,
+    @location(6) m1: vec4<f32>,
+    @location(7) m2: vec4<f32>,
+    @location(8) m3: vec4<f32>,
+};
+
+fn rigid_position(v: RigidIn) -> vec4<f32> {
+    let world = (mat4x4<f32>(v.m0, v.m1, v.m2, v.m3) * vec4<f32>(v.position, 1.0)).xyz;
+    return view.view_proj * vec4<f32>(world, 1.0);
+}
+
+// Match MeshOut for the ground's equal-depth test, and vs_mesh_shadow for shadow maps.
+@vertex fn vs_rigid_depth(v: RigidIn) -> @builtin(position) @invariant vec4<f32> {
+    return rigid_position(v);
+}
+@vertex fn vs_rigid_shadow(v: RigidIn) -> @builtin(position) vec4<f32> {
+    return rigid_position(v);
+}
+
 @vertex
 fn vs_mesh_shadow(raw: MeshIn) -> @builtin(position) vec4<f32> {
     return view.view_proj * vec4<f32>(mesh_world(mesh_in(raw)), 1.0);

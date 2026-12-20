@@ -590,3 +590,189 @@ fn a_layered_mesh_stands_still_in_the_wind_in_every_pass() {
         assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
     }
 }
+
+#[test]
+fn occlusion_only_draws_depth_for_registered_sets() {
+    let Some(mut r) = renderer(48) else { return };
+    if r.tier() < Tier::High {
+        return;
+    }
+    r.capture_errors();
+    pollster::block_on(r.set_settings(Settings {
+        occlusion_culling: true,
+        vfx_compute: true,
+        ..all_off(r.settings())
+    }));
+    let mesh = cube_mesh(&mut r, Shading::Bark);
+    let at = placed(0.0, 1.0, 0.0);
+    let set = r.upload_mesh_instances(mesh, &[at]);
+    let lods = Lods::new(vec![Level::new(vec![mesh], 50.0)]);
+    let lod = r.upload_lod_instances(&lods, &[at]);
+    for (id, threshold) in [(set, crate::cull::MIN_INSTANCES), (lod, crate::static_mesh::lods::LOD_GPU_MIN)] {
+        for count in [threshold - 1, threshold, 0, threshold, 1] {
+            r.set_mesh_instances(id, &vec![at; count]);
+            let batches = [MeshBatch::Retained(id)];
+            let f = Frame { meshes: &batches, ..frame(&[]) };
+            r.draw(&f).unwrap();
+            let pass = r.frame_stats().passes.iter().any(|p| p.pass == "prepass");
+            assert_eq!(pass, count >= threshold, "{count} instances (threshold {threshold})");
+            assert!(!r.meshes.two_phase_occlusion());
+            r.finish().unwrap();
+        }
+    }
+    // The simulation reads the previous frame's depth, even with no eligible cull set.
+    for (serial, depth) in [0, 1, 1, 0].into_iter().enumerate() {
+        let mut layer = crate::VfxSimLayer::new([0.0; 3], 0.0, 1.0);
+        layer.depth = depth;
+        layer.capacity = 64;
+        let mut f = frame(&[]);
+        let layers = [layer];
+        f.vfx.sim = crate::VfxSimFrame { layers: &layers, serial: serial as _, ..crate::VfxSimFrame::NONE };
+        r.draw(&f).unwrap();
+        assert_eq!(r.frame_stats().passes.iter().any(|p| p.pass == "prepass"), depth != 0);
+        r.finish().unwrap();
+    }
+    pollster::block_on(r.set_settings(Settings { ambient_occlusion: true, ..r.settings() }));
+    let f =
+        Frame { boxes: &boxes(), lighting: Lighting { ambient_occlusion: 1.0, ..Lighting::default() }, ..frame(&[]) };
+    r.draw(&f).unwrap();
+    assert!(r.frame_stats().passes.iter().any(|p| p.pass == "prepass"));
+    r.finish().unwrap();
+    let errors = r.take_errors();
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn shared_chunks_match_separate_draws_across_views_and_updates() {
+    for packed_vertices in [false, true] {
+        let settings = Settings {
+            packed_vertices,
+            shadow_resolution: 64,
+            image_samples: 1,
+            shadows: true,
+            depth_first: true,
+            ambient_occlusion: true,
+            ..all_off(Settings::default())
+        };
+        let Ok(mut r) = pollster::block_on(Renderer::headless(96, 96, settings)) else { return };
+        r.capture_errors();
+        let data = mesh::cube();
+        let cells = (0..5)
+            .map(|i| {
+                data.vertices
+                    .iter()
+                    .map(|v| {
+                        let mut p = v.position;
+                        p[0] *= 0.3 + i as f32 * 0.12;
+                        p[1] *= 0.9 + i as f32 * 0.16;
+                        MeshVertex::new(p, v.normal, [0.2, 0.3 + 0.1 * i as f32, 0.7])
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let ix: Vec<u32> = data.indices.iter().map(|&i| i as u32).collect();
+        let input: Vec<_> = cells.iter().map(|v| (v.as_slice(), ix.as_slice())).collect();
+        let chunks = r.upload_mesh_chunks(&input, Shading::Ground);
+        let singles: Vec<_> = cells.iter().map(|v| r.upload_mesh(v, &ix, Shading::Ground)).collect();
+        let mut place = |meshes: &[MeshId]| {
+            meshes
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| {
+                    let x = if i == 2 { 200.0 } else { i as f32 - 2.0 };
+                    r.upload_mesh_instances(id, &[placed(x, 1.0, -0.07 * i as f32)])
+                })
+                .collect::<Vec<_>>()
+        };
+        let a = place(&chunks);
+        let b = place(&singles);
+        let render = |r: &mut Renderer, ids: &[MeshInstancesId]| {
+            let batches = ids.iter().copied().map(MeshBatch::Retained).collect::<Vec<_>>();
+            let f = Frame {
+                meshes: &batches,
+                lighting: Lighting { ambient_occlusion: 1.0, ..Lighting::default() },
+                ..frame(&[])
+            };
+            r.draw(&f).unwrap();
+            let image = r.read_image().unwrap();
+            let errors = r.take_errors();
+            assert!(errors.is_empty(), "{errors:?}");
+            image
+        };
+        let compare = |r: &mut Renderer, stage: &str| {
+            let reference = render(r, &b);
+            let actual = render(r, &a);
+            assert_eq!(mean_difference(&actual, &reference), 0.0, "{stage}, packed={packed_vertices}");
+        };
+        compare(&mut r, "initial");
+        let multi = !crate::static_mesh::multi_draw_features(r.device.features()).is_empty();
+        if multi {
+            assert_eq!(r.meshes.chunk_draws(), 4, "the middle chunk is out of view");
+        }
+        // A GPU-culled LOD uses its own indirect arguments with first_index = 0.
+        // Its index binding must start at the chunk, even after a multi-draw on the same page.
+        let mut column = vec![placed(100.0, 1.0, 0.0); crate::static_mesh::lods::LOD_GPU_MIN];
+        column[0] = placed(0.0, 1.0, 0.0);
+        let [ordinary, shared] = [singles[4], chunks[4]].map(|mesh| {
+            r.upload_lod_instances(&Lods::new(vec![Level::new(vec![mesh], 50.0)]), &column)
+        });
+        let reference = render(&mut r, &[b[0], b[1], ordinary]);
+        assert!(reference != render(&mut r, &b[..2]), "LOD sample must be visible");
+        assert!(reference == render(&mut r, &[a[0], a[1], shared]));
+        if multi {
+            assert_eq!(r.meshes.chunk_draws(), 2);
+        }
+        let placements = [placed(-1.0, 1.0, 0.0), placed(1.0, 1.0, 0.0)];
+        let transient = |r: &mut Renderer, meshes: &[MeshId], retained: MeshInstancesId| {
+            let batches = [
+                MeshBatch::Transient { mesh: meshes[1], instances: &placements },
+                MeshBatch::Transient { mesh: meshes[3], instances: &placements[..1] },
+                MeshBatch::Retained(retained),
+            ];
+            r.draw(&Frame { meshes: &batches, ..frame(&[]) }).unwrap();
+            r.read_image().unwrap()
+        };
+        assert!(transient(&mut r, &singles, b[4]) == transient(&mut r, &chunks, a[4]));
+        if multi {
+            assert_eq!(r.meshes.chunk_draws(), 2, "a retained caster has its own shadow layer");
+        }
+        for ids in [&a, &b] {
+            r.write_mesh_instances(ids[2], 0, &[placed(0.0, 0.6, 0.335)]);
+            r.set_mesh_instances(ids[3], &[placed(1.0, 0.8, 0.0), placed(1.3, 1.6, 0.0)]);
+        }
+        compare(&mut r, "updated");
+        r.remove_mesh(chunks[0]);
+        r.remove_mesh(singles[0]);
+        compare(&mut r, "removed");
+        let maps = r.upload_surface_maps(&crate::scenery::tests::maps(32, [200, 80, 50])).unwrap();
+        let q = quad();
+        let triangles: &[u32] = &[0, 1, 2, 0, 2, 3];
+        let scans = r.upload_textured_chunks(&[(q.as_slice(), triangles); 2], maps).unwrap();
+        let single = r.upload_textured_mesh(&q, triangles, maps).unwrap();
+        let mut shifted = q;
+        for vertex in &mut shifted {
+            vertex.position[0] += 0.125;
+            vertex.params[0] *= 3.0;
+        }
+        let different = r.upload_textured_chunks(&[(&q, triangles), (&shifted, triangles)], maps).unwrap();
+        let other = r.upload_textured_mesh(&shifted, triangles, maps).unwrap();
+        r.remove_surface_maps(maps);
+        assert!(r.upload_textured_chunks(&[(&q, triangles)], maps).is_none());
+        let at = [placed(-1.0, 1.0, 0.0), placed(1.0, 1.0, 0.0)];
+        let ids = [0, 1].map(|i| r.upload_mesh_instances(scans[i], &at[i..=i]));
+        let reference = r.upload_mesh_instances(single, &at);
+        assert!(render(&mut r, &[reference]) == render(&mut r, &ids));
+        if multi {
+            assert_eq!(r.meshes.chunk_draws(), 2, "compatible texture decodes, packed={packed_vertices}");
+        }
+        let separate = [single, other];
+        let reference = [0, 1].map(|i| r.upload_mesh_instances(separate[i], &at[i..=i]));
+        let mixed = [0, 1].map(|i| r.upload_mesh_instances(different[i], &at[i..=i]));
+        assert!(render(&mut r, &reference) == render(&mut r, &mixed));
+        assert_eq!(r.meshes.chunk_draws(), if multi && !packed_vertices { 2 } else { 0 });
+        r.remove_mesh(scans[0]);
+        assert!(render(&mut r, &ids) == render(&mut r, &ids[1..]));
+        assert!(r.bake_impostor(&[scans[1]]).is_some());
+        assert!(r.take_errors().is_empty());
+    }
+}

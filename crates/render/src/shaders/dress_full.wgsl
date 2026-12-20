@@ -8,22 +8,28 @@ fn plaster(f: Face, wear: f32, footprint: f32) -> Dressing {
     let cloud = fbm(q * 0.45 + vec2<f32>(3.1, 7.7), 4);
     let blotch = fbm(q * 0.12 + vec2<f32>(9.4, 1.2), 3);
     // Trowel strokes: each patch of wall troweled its own way, in short sweeping arcs.
-    let sweep = cells(q * 0.9);
-    let angle = sweep.id * 6.283;
-    let dir = vec2<f32>(cos(angle), sin(angle));
-    let along = dot(q, dir);
-    let across = dot(q, vec2<f32>(-dir.y, dir.x)) + 0.25 * sin(along * 2.2 + sweep.id * 9.0);
     let stroke_fade = 1.0 - smoothstep(0.004, 0.02, footprint);
-    let stroke = noise(vec2<f32>(along * 1.3, across * 7.0) + sweep.id * 31.0) * stroke_fade;
+    var stroke = 0.0;
+    if (stroke_fade > 0.0) {
+        let sweep = cells(q * 0.9);
+        let angle = sweep.id * 6.283;
+        let dir = vec2<f32>(cos(angle), sin(angle));
+        let along = dot(q, dir);
+        let across = dot(q, vec2<f32>(-dir.y, dir.x)) + 0.25 * sin(along * 2.2 + sweep.id * 9.0);
+        stroke = noise(vec2<f32>(along * 1.3, across * 7.0) + sweep.id * 31.0) * stroke_fade;
+    }
     let grain = fbm_d(q * 38.0, 3, footprint * 38.0);
     // Hairline cracks, in short runs here and there: along where a fractal noise crosses zero
     // (warped finely, so jagged at every scale), the distance from there estimated from its
     // gradient.
-    let jag = vec2<f32>(noise(q * 9.0), noise(q * 9.0 + vec2<f32>(3.7, 9.1))) * 0.05;
-    let n = fbm_d(q * 0.7 + jag + vec2<f32>(7.3, 2.9), 5, footprint * 0.7);
-    let away = abs(n.x) / max(length(n.yz) * 0.7, 0.05);
     let open = smoothstep(0.5, 0.68, noise(q * 0.35 + vec2<f32>(4.4, 8.8))) * smoothstep(0.1, 0.45, noise(q * 1.3 + vec2<f32>(2.0, 6.0)));
-    let crack = line_coverage(away, 0.0012 + 0.0015 * open, footprint * 0.7) * open * wear * 2.0;
+    var crack = 0.0;
+    if (open > 0.0 && wear != 0.0) {
+        let jag = vec2<f32>(noise(q * 9.0), noise(q * 9.0 + vec2<f32>(3.7, 9.1))) * 0.05;
+        let n = fbm_d(q * 0.7 + jag + vec2<f32>(7.3, 2.9), 5, footprint * 0.7);
+        let away = abs(n.x) / max(length(n.yz) * 0.7, 0.05);
+        crack = line_coverage(away, 0.0012 + 0.0015 * open, footprint * 0.7) * open * wear * 2.0;
+    }
     d.tone = vec3<f32>((1.0 + 0.1 * cloud + 0.04 * stroke + 0.03 * grain.x) * (1.0 - 0.12 * smoothstep(0.0, 0.5, blotch) * (0.4 + wear)));
     // Old lime warms towards ochre where the cloud is darker.
     d.tone = d.tone * mix(vec3<f32>(1.0), vec3<f32>(1.02, 0.99, 0.94), smoothstep(-0.2, 0.4, -cloud));
@@ -86,8 +92,11 @@ fn tiles(f: Face, unit: f32, wear: f32, footprint: f32) -> Dressing {
     var color = vec3<f32>(tone);
     color = mix(color, color * vec3<f32>(0.62, 0.68, 0.5), grime * 0.8);
     // Glaze: a fine speckle.
-    let speck = noise(f.plane * 55.0) * (1.0 - smoothstep(0.002, 0.008, footprint));
-    color = color * (1.0 + 0.05 * speck);
+    let glaze = 1.0 - smoothstep(0.002, 0.008, footprint);
+    if (glaze > 0.0) {
+        let speck = noise(f.plane * 55.0) * glaze;
+        color = color * (1.0 + 0.05 * speck);
+    }
     d.tone = color;
     d.tilt = tilt;
     d.occlusion = mix(1.0, 0.4, under) * mix(1.0, 0.55, (1.0 - crease) * detail) * mix(1.0, 0.85, 1.0 - detail);

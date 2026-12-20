@@ -121,7 +121,7 @@
 //!
 //! **What a frame cost** (`timing`): per pass, GPU time from timestamp queries where the adapter
 //! has them ([`Renderer::gpu_timings`], read back a few frames later without stalling) and what
-//! it drew ([`Renderer::frame_stats`]: draw calls, triangles, instances, lights).
+//! it drew ([`Renderer::frame_stats`]: logical draws, triangles, instances, lights).
 //!
 //! **Feedback** for what happens to the player, laid over the finished picture by the final
 //! composite and animated by the game frame by frame: the impression of speed ([`Speed`]), a
@@ -1141,8 +1141,8 @@ impl Renderer {
         snapper.collect(&self.device, format)
     }
 
-    /// What the last real-time frame drew, pass by pass: draw calls, triangles, instances, and its
-    /// lights and sizes.
+    /// What the last real-time frame drew, pass by pass, with its lights and sizes.
+    /// Draws grouped in one multi-draw command still count individually.
     pub fn frame_stats(&self) -> &FrameStats {
         self.profiler.stats()
     }

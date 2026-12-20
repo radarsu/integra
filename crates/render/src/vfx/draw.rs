@@ -143,8 +143,9 @@ impl VfxBuffers {
             Some(compute) => {
                 let sim = self.sim.get_or_insert_with(|| crate::vfx_sim::GpuSim::new(device, compute));
                 if !vfx.sim.layers.is_empty() || sim.started() {
-                    let depth = depth.zip(self.sim_view);
-                    let seen = depth.map(|((view, size), view_proj)| crate::vfx_sim::SimDepth { view, view_proj, size });
+                    let seen = depth.zip(self.sim_view.as_ref()).and_then(|((view, size), (last, view_proj))| {
+                        (view == last).then_some(crate::vfx_sim::SimDepth { view, view_proj: *view_proj, size })
+                    });
                     sim.prepare(device, queue, &vfx.sim, seen, eye, forward, stats.kept);
                 }
             }
@@ -155,7 +156,7 @@ impl VfxBuffers {
                 }
             }
         }
-        self.sim_view = Some(view_proj);
+        self.sim_view = depth.map(|(view, _)| (view.clone(), view_proj));
 
         // Ribbons, farthest first by their middle point, each its vertices.
         self.keys.clear();

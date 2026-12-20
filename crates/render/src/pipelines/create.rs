@@ -263,6 +263,8 @@ pub(crate) async fn create_pipelines(
     // Static meshes in the format they are uploaded in.
     let static_mesh::VertexLayouts { meshes, built, textured, merged, merged_plain, merged_plain_positions } =
         static_mesh::vertex_layouts(want.packed);
+    let chunks = !static_mesh::multi_draw_features(device.features()).is_empty();
+    let rigid = [merged_plain_positions[0].clone(), meshes[1].clone()];
     // Shattered meshes': a static mesh's vertices, then their fragments' and their launches.
     let shatter_mesh = [meshes[0].clone(), Some(crate::shatter::gpu::FRAGMENT_BUFFER), Some(crate::shatter::gpu::LAUNCH_BUFFER)];
     let shatter_built = [built[0].clone(), Some(crate::shatter::gpu::FRAGMENT_BUFFER), Some(crate::shatter::gpu::LAUNCH_BUFFER)];
@@ -576,6 +578,13 @@ pub(crate) async fn create_pipelines(
                 )))
                 .await,
             )
+        } else {
+            None
+        },
+        rigid_depth: if chunks && world && want.depth_first {
+            Some(b.pipeline(depth_first(spec(
+                "rigid ground depth", &scene_main, &mesh_module, "vs_rigid_depth", Some("fs_depth_first"), &rigid, back, main,
+            ))).await)
         } else {
             None
         },
@@ -1471,6 +1480,13 @@ pub(crate) async fn create_pipelines(
                 ))
                 .await
             })
+        } else {
+            None
+        },
+        rigid_shadow: if chunks && world && want.shadow {
+            Some(b.pipeline(spec(
+                "rigid chunk shadow", &scene_depth, plain, "vs_rigid_shadow", None, &rigid, back, shadow,
+            )).await)
         } else {
             None
         },

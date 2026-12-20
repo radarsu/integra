@@ -33,6 +33,7 @@ impl Renderer {
             wgpu::CurrentSurfaceTexture::Lost => return Err(RenderError::SurfaceLost),
             wgpu::CurrentSurfaceTexture::Validation => return Err(RenderError::Validation),
         };
+        self.profiler.mark("surface view");
         let surface_view = surface_texture.texture.create_view(&wgpu::TextureViewDescriptor::default());
         // The Flat path draws through the surface's sRGB view where it has one; the UI always
         // through its own format (one pipeline for both).
@@ -69,6 +70,7 @@ impl Renderer {
         if let Some(snapper) = &mut self.snapper {
             snapper.copy(&self.device, &mut encoder, &surface_texture.texture);
         }
+        self.profiler.mark("encoder finish");
         let commands = encoder.finish();
         self.profiler.mark("submit");
         self.queue.submit([commands]);
@@ -119,6 +121,7 @@ impl Renderer {
         if let Some(snapper) = &mut self.snapper {
             snapper.copy(&self.device, &mut encoder, &texture);
         }
+        self.profiler.mark("encoder finish");
         let commands = encoder.finish();
         self.profiler.mark("submit");
         self.queue.submit([commands]);
@@ -702,6 +705,7 @@ impl Renderer {
         // blur.
         if let (true, Some((pre_color, pre_depth))) = (plan.prepass, &t.prepass) {
             let two_phase = self.meshes.two_phase_occlusion();
+            let depth_store = if plan.collision_depth { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard };
             {
                 let stamp = self.profiler.pass("prepass");
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -719,7 +723,7 @@ impl Renderer {
                         view: pre_depth,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(DEPTH_CLEAR),
-                            store: if two_phase { wgpu::StoreOp::Store } else { wgpu::StoreOp::Discard },
+                            store: if two_phase { wgpu::StoreOp::Store } else { depth_store },
                         }),
                         stencil_ops: None,
                     }),
@@ -756,7 +760,7 @@ impl Renderer {
                     })],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: pre_depth,
-                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Discard }),
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: depth_store }),
                         stencil_ops: None,
                     }),
                     timestamp_writes: stamp.as_ref().map(timing::Stamp::render),

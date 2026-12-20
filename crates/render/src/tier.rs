@@ -687,6 +687,7 @@ fn assemble(tier: Tier, variant: Variant, label: &str, sources: &[Source]) -> As
             "vs_mesh",
             "vs_merged_plain",
             "vs_mesh_shadow",
+            "vs_rigid_shadow",
             "vs_merged_plain_shadow",
             "fs_mesh",
             "fs_mesh_clear",

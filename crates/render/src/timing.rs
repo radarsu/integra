@@ -11,7 +11,7 @@
 //!   developer features are on), and a CPU rasteriser (lavapipe, llvmpipe) measures its own
 //!   emulation, which says nothing about a GPU's budget.
 //! - **Frame stats** are counted on the CPU as the frame is encoded, for every adapter
-//!   ([`crate::Renderer::frame_stats`]): per pass the draw calls, triangles and instances, and the
+//!   ([`crate::Renderer::frame_stats`]): per pass the logical draws, triangles and instances, and the
 //!   frame's local lights.
 //!
 //! - **CPU time** is the wall clock between marks the frame leaves as it goes (natively; never in
@@ -36,6 +36,7 @@ const RING: usize = 4;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassStats {
     pub pass: &'static str,
+    /// Each indexed draw in a multi-draw command counts separately.
     pub draws: u32,
     pub triangles: u64,
     pub instances: u64,

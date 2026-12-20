@@ -184,6 +184,8 @@ pub(super) fn merge(device: &wgpu::Device, queue: &wgpu::Queue, source: &MergeSo
         vertices: buffer("merged static placements", count * vertex_bytes, wgpu::BufferUsages::VERTEX),
         indices: buffer("merged static placements", source.indices.len() * data.len() * 4, wgpu::BufferUsages::INDEX),
         index_count: (source.indices.len() * data.len()) as u32,
+        first_index: 0,
+        page: None,
     };
     write_merged(queue, &mesh.vertices, streams, data.len(), source, data, 0);
     // The indices, a chunk of instances at a time, as the vertices are.

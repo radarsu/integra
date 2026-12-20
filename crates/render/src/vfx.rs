@@ -424,7 +424,7 @@ pub(crate) struct VfxBuffers {
     /// The simulated particles stepped and drawn on the GPU (`vfx_sim.rs`, made with the same
     /// frame), and the view the depth they meet was drawn from (the last frame's).
     sim: Option<crate::vfx_sim::GpuSim>,
-    sim_view: Option<[[f32; 4]; 4]>,
+    sim_view: Option<(wgpu::TextureView, [[f32; 4]; 4])>,
     emitted: Vec<VfxEmitter>,
     chunks: Vec<Chunk>,
     emitted_depths: Vec<f32>,
