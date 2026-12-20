@@ -3,6 +3,80 @@
 
 use super::*;
 
+/// One scratch entry per batch. Only a transient batch needs a span of buckets,
+/// or, with the camera alone, a packed range to reuse for the prepass.
+#[derive(Clone, Default)]
+pub(super) enum Plan {
+    #[default]
+    Direct,
+    Buckets(Range<usize>),
+    Camera(Range<u32>),
+    Gpu(usize),
+    Single(usize),
+}
+
+/// One placement per mesh is common for terrain and buildings. Keep their exact
+/// world spheres together so each view tests four at once, without walking a
+/// cluster tree or copying a frustum into every placement's cache.
+pub(super) struct Singles {
+    spheres: Vec<[f32; 4]>,
+    masks: Vec<u16>,
+    pub(super) buffer: InstanceBuffer<MeshInstance>,
+    pub(super) placements: Vec<MeshInstance>,
+    changed: Vec<Range<u32>>,
+}
+
+impl Singles {
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        Self {
+            spheres: Vec::new(),
+            masks: Vec::new(),
+            buffer: InstanceBuffer::new(device, "single mesh placements"),
+            placements: Vec::new(),
+            changed: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, sphere: [f32; 4], at: &MeshInstance) -> Plan {
+        let i = self.spheres.len();
+        self.spheres.push(sphere);
+        if i == self.placements.len() {
+            self.placements.push(*at);
+        } else if bytemuck::bytes_of(at) == bytemuck::bytes_of(&self.placements[i]) {
+            return Plan::Single(i);
+        } else {
+            self.placements[i] = *at;
+        }
+        self.changed.push(i as u32..i as u32 + 1);
+        Plan::Single(i)
+    }
+
+    fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, views: &[MeshView]) {
+        self.placements.truncate(self.spheres.len());
+        if self.placements.len() > self.buffer.capacity {
+            self.buffer.upload(device, queue, &self.placements);
+        } else {
+            let stride = size_of::<MeshInstance>();
+            uploads::coalesce(&mut self.changed, stride, 1);
+            for range in &self.changed {
+                uploads::write_buffer(
+                    queue,
+                    &self.buffer.buffer,
+                    range.start as u64 * stride as u64,
+                    bytemuck::cast_slice(&self.placements[range.start as usize..range.end as usize]),
+                );
+            }
+            self.buffer.len = self.placements.len() as u32;
+        }
+        self.changed.clear();
+        self.masks.clear();
+        self.masks.resize(self.spheres.len(), 0);
+        for (v, view) in views.iter().enumerate() {
+            view.mark(&self.spheres, &mut self.masks, 1 << v, SWAY_MARGIN);
+        }
+    }
+}
+
 impl StaticMeshes {
     /// The eye LOD sets pick from on the CPU and for the depth views (lods.rs), with the camera's
     /// at `eye`: where it was when it last moved `LOD_STEP` away, so every set picks again in
@@ -28,8 +102,6 @@ impl StaticMeshes {
         let mut order = std::mem::take(&mut self.order_scratch);
         order.clear();
         self.depth_eye = camera.depth_eye;
-        // Per batch, its index among the sets culled on the GPU this frame.
-        let mut culled = vec![None; batches.len()];
         // Reserve the slot before allocating GPU ranges. Whether any set actually uses
         // it is known only after registration, including LOD and capacity fallbacks.
         let has_prepass = needs_depth || camera.occlusion;
@@ -41,8 +113,9 @@ impl StaticMeshes {
         }
         self.packed.clear();
         self.buckets.clear();
-        self.spans.clear();
-        self.spans.resize(batches.len(), 0..0);
+        self.plans.clear();
+        self.plans.resize(batches.len(), Plan::Direct);
+        self.singles.spheres.clear();
         for (i, batch) in batches.iter().enumerate() {
             let mesh = match batch {
                 MeshBatch::Transient { mesh, instances } => {
@@ -66,7 +139,7 @@ impl StaticMeshes {
                             &mut self.packed,
                             &mut self.buckets,
                         );
-                        self.spans[i] = start..self.buckets.len();
+                        self.plans[i] = Plan::Buckets(start..self.buckets.len());
                     }
                     *mesh
                 }
@@ -88,7 +161,7 @@ impl StaticMeshes {
                             .culling
                             .as_mut()
                             .filter(|_| r.set.len() >= lods::LOD_GPU_MIN && views.len() < cull::MAX_SLOTS);
-                        culled[i] = gpu_culled.and_then(|culling| {
+                        let set = gpu_culled.and_then(|culling| {
                             let mut bounds = [0; MAX_LEVELS];
                             lod.bounds(&r.set, &[camera.eye, camera.depth_eye], &mut bounds);
                             let (until, size, near) = lod.lods.uniform();
@@ -100,9 +173,19 @@ impl StaticMeshes {
                                 bounds,
                                 draws: lod.draws.iter().map(|&(level, mesh)| (level, index_count(mesh))).collect(),
                             };
-                            culling.add(device, id.0, &r.buffer.buffer, r.clusters.as_ref(), lod.state.as_ref(), &r.set, levels)
+                            culling.add(
+                                device,
+                                id.0,
+                                &r.buffer.as_ref().unwrap().buffer,
+                                r.clusters.as_ref(),
+                                lod.state.as_ref(),
+                                &r.set,
+                                levels,
+                            )
                         });
-                        if culled[i].is_none() && lod.prepare(device, queue, &r.set, (camera.depth_eye, self.lod_moves), views) {
+                        if let Some(set) = set {
+                            self.plans[i] = Plan::Gpu(set);
+                        } else if lod.prepare(device, queue, &r.set, (camera.depth_eye, self.lod_moves), views) {
                             self.revision = self.revision.wrapping_add(1);
                         }
                         for (d, &(_, mesh)) in lod.draws.iter().enumerate() {
@@ -131,11 +214,22 @@ impl StaticMeshes {
                             && r.set.len() >= cull::MIN_INSTANCES
                             && views.len() < cull::MAX_SLOTS
                     });
-                    culled[i] = gpu_culled.and_then(|culling| {
+                    if let Some(sphere) = r.set.single() {
+                        self.plans[i] = self.singles.push(sphere, &r.set.data[0]);
+                    } else if let Some(set) = gpu_culled.and_then(|culling| {
                         let whole = cull::CullLevels::whole(r.set.len(), gpu.index_count);
-                        culling.add(device, id.0, &r.buffer.buffer, r.clusters.as_ref(), None, &r.set, whole)
-                    });
-                    if culled[i].is_none() {
+                        culling.add(
+                            device,
+                            id.0,
+                            &r.buffer.as_ref().unwrap().buffer,
+                            r.clusters.as_ref(),
+                            None,
+                            &r.set,
+                            whole,
+                        )
+                    }) {
+                        self.plans[i] = Plan::Gpu(set);
+                    } else {
                         r.prepare(device, queue, views, water);
                     }
                     r.mesh
@@ -158,6 +252,7 @@ impl StaticMeshes {
                 });
             }
         }
+        self.singles.prepare(device, queue, views);
         let has_prepass = needs_depth || self.culling.as_ref().is_some_and(Culling::needs_depth);
         if let Some(culling) = &mut self.culling {
             if has_prepass {
@@ -191,10 +286,10 @@ impl StaticMeshes {
             draws[prepass].clear();
         }
         let active_views = views.len() + usize::from(has_prepass);
-        let mut camera_ranges: Vec<Option<Range<u32>>> = vec![None; batches.len()];
         for (v, list) in draws[..active_views].iter_mut().enumerate() {
             list.clear();
-            let view = &views[if v == prepass { 0 } else { v }];
+            let seen = if v == prepass { 0 } else { v };
+            let view = &views[seen];
             let order = if v == 0 || v == prepass { &self.order } else { &self.by_mesh };
             for &BatchDraw { shading, batch: index, mesh, lod_draw: draw, .. } in order {
                 if v > 0 && shading.blended() || !view.draws(shading) {
@@ -202,17 +297,11 @@ impl StaticMeshes {
                 }
                 match batches[index] {
                     MeshBatch::Transient { instances, .. } => {
-                        if views.len() > 1 {
+                        if let Plan::Buckets(span) = &self.plans[index] {
                             // The runs of this batch's groups the view draws (the prepass: the
                             // camera's).
                             self.runs.clear();
-                            let seen = if v == prepass { 0 } else { v };
-                            view_ranges(
-                                &self.buckets[self.spans[index].clone()],
-                                seen,
-                                &mut self.packed,
-                                &mut self.runs,
-                            );
+                            view_ranges(&self.buckets[span.clone()], seen, &mut self.packed, &mut self.runs);
                             list.extend(self.runs.iter().map(|range| Draw {
                                 mesh,
                                 source: Source::Transient,
@@ -222,8 +311,8 @@ impl StaticMeshes {
                         }
                         if v == prepass {
                             // The camera's own, as packed for it.
-                            if let Some(range) = camera_ranges[index].clone() {
-                                list.push(Draw { mesh, source: Source::Transient, range });
+                            if let Plan::Camera(range) = &self.plans[index] {
+                                list.push(Draw { mesh, source: Source::Transient, range: range.clone() });
                             }
                             continue;
                         }
@@ -231,12 +320,19 @@ impl StaticMeshes {
                         view.cull_instances(instances, self.bounds[mesh], &mut self.packed);
                         let end = self.packed.len() as u32;
                         if end > start {
-                            camera_ranges[index] = Some(start..end);
+                            self.plans[index] = Plan::Camera(start..end);
                             list.push(Draw { mesh, source: Source::Transient, range: start..end });
                         }
                     }
                     MeshBatch::Retained(id) => {
-                        if let Some(set) = culled[index] {
+                        if let Plan::Single(slot) = self.plans[index] {
+                            if self.singles.masks[slot] & (1 << seen) != 0 {
+                                let start = slot as u32;
+                                list.push(Draw { mesh, source: Source::Single(id.0), range: start..start + 1 });
+                            }
+                            continue;
+                        }
+                        if let Plan::Gpu(set) = self.plans[index] {
                             // No draw where none of the set can be (with the margin the GPU
                             // adds for sway), nor of a level none of it can be at.
                             let r = self.retained[id.0].as_ref().unwrap();
@@ -264,7 +360,7 @@ impl StaticMeshes {
                         if let Some(lod) = &r.lods {
                             let level = lod.draws[draw].0;
                             let Some(sub) = lod.subs.get(level) else { continue };
-                            let plan = &sub.views[if v == prepass { 0 } else { v }];
+                            let plan = &sub.views[seen];
                             for range in &plan.ranges {
                                 list.push(Draw {
                                     mesh,
@@ -274,11 +370,10 @@ impl StaticMeshes {
                             }
                             continue;
                         }
-                        let plan = if v == prepass { 0 } else { v };
-                        for range in &r.views[plan].ranges {
+                        for range in &r.views[seen].ranges {
                             list.push(Draw {
                                 mesh,
-                                source: Source::Retained(id.0, r.views[plan].packed),
+                                source: Source::Retained(id.0, r.views[seen].packed),
                                 range: range.clone(),
                             });
                         }
@@ -376,11 +471,12 @@ impl StaticMeshes {
                 walk.buffer(Meshes, &merged.mesh.vertices);
                 walk.buffer(Meshes, &merged.mesh.indices);
             }
-            walk.buffer(Meshes, &r.buffer.buffer);
+            for buffer in r.buffer.iter().chain(&r.packed) {
+                walk.buffer(Meshes, &buffer.buffer);
+            }
             if let Some(clusters) = &r.clusters {
                 clusters.walk(walk);
             }
-            walk.buffer(Meshes, &r.packed.buffer);
             if let Some(lods) = &r.lods {
                 lods.walk(walk);
             }
@@ -393,6 +489,7 @@ impl StaticMeshes {
         for decode in self.groups.values().filter_map(|g| g.decode.as_ref()) {
             walk.buffer(Meshes, decode);
         }
+        walk.buffer(Meshes, &self.singles.buffer.buffer);
         walk.buffer(crate::GpuUse::Frame, &self.instances.buffer);
         if let Some(multi) = &self.multi {
             walk.buffer(crate::GpuUse::Frame, &multi.args.buffer);

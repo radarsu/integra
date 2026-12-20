@@ -81,12 +81,21 @@ pub(crate) async fn create_pipelines(
         .map(|clouds| pipeline_layout("clouds", &[Some(&view_b), Some(clouds)]));
     let impostor_depth_layout = pipeline_layout("impostor depth", &[Some(&layouts.view_a), Some(&layouts.impostor)]);
     let textured_layout = pipeline_layout("textured", &[Some(&view_b), Some(&layouts.textured)]);
-    let textured_depth = pipeline_layout("textured depth", &[Some(&layouts.view_a), Some(&layouts.textured)]);
+    // Neither depth pass samples surface maps. Only packed scans need group 1
+    // for the vertex shader's position/UV decode (see mesh_passes).
+    let scan_depth = |label, maps: &wgpu::BindGroupLayout| {
+        if want.packed {
+            pipeline_layout(label, &[Some(&layouts.view_a), Some(maps)])
+        } else {
+            scene_depth.clone()
+        }
+    };
+    let textured_depth = scan_depth("textured depth", &layouts.textured);
     // The layered scans' (`Shading::Layered`): only once there is one (`Want::layered`).
     let layered_layouts = (world && want.layered).then(|| {
         (
             pipeline_layout("layered", &[Some(&view_b), Some(&layouts.layered)]),
-            pipeline_layout("layered depth", &[Some(&layouts.view_a), Some(&layouts.layered)]),
+            scan_depth("layered depth", &layouts.layered),
         )
     });
 

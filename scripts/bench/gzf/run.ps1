@@ -1,5 +1,5 @@
 param([Parameter(Mandatory)][string]$Out, [switch]$Presentation, [switch]$Short, [switch]$Full,
-      [switch]$SyncCheck, [switch]$Pair)
+      [switch]$SyncCheck, [switch]$Pair, [switch]$SinceChunks)
 $ErrorActionPreference='Stop'
 if ($SyncCheck -and $Presentation) { throw 'Use -SyncCheck for offscreen image checks only.' }
 $o="$env:USERPROFILE\gzf-bench"
@@ -24,7 +24,7 @@ $env:GZF_PIXELS="$run\images"
 New-Item -ItemType Directory -Path $env:GZF_PIXELS | Out-Null
 $monitor=Start-Process nvidia-smi -ArgumentList '--query-gpu=timestamp,clocks.gr,clocks.mem,power.draw,temperature.gpu,utilization.gpu,pstate','--format=csv','-lms','500' -NoNewWindow -RedirectStandardOutput "$dest\gpu.csv" -PassThru
 try {
- $variants = if ($Full -or $Pair) { 'old','filtered' } else { 'old','gate','wide','pages','filtered' }
+ $variants = if ($Full -or $Pair -or $SinceChunks) { 'old','filtered' } else { 'old','gate','wide','pages','filtered' }
  if (!$Short) {
     $reverse = $variants.Clone()
     [array]::Reverse($reverse)
@@ -42,7 +42,7 @@ try {
     $env:GZF_WINDOW = if ($windowed) {'1'} else {$null}
     $env:GZF_DRAIN = if ($SyncCheck -or $v -like 'drain*') {'1'} else {$null}
     $env:GZF_PRESENT = if ($v -like 'mailbox*') {'mailbox'} else {$null}
-    $env:GZF_CHUNKS = if ($v -match '^(old|gate)') {$null} else {'1'}
+    $env:GZF_CHUNKS = if (!$SinceChunks -and $v -match '^(old|gate)') {$null} else {'1'}
     $env:GZF_WIDE_DEPTH = if ($v -like 'wide*') {'1'} else {$null}
     $env:GZF_SAVE_REFERENCE = if ($v -eq 'old') {'1'} else {$null}
     $exe = if ($v -like 'old*') {'baseline'} elseif ($v -like 'filtered*' -or $windowed) {'filtered'} else {'current'}

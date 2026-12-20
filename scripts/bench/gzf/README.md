@@ -12,6 +12,21 @@ bash scripts/bench/gzf/build.sh /path/to/audit/repro /tmp/gzf-replay
 
 The build uses disposable sources and prints their location. It copies the current renderer source, including local edits. The benchmark overrides the stock unpacked textured vertex shader to preserve GZF tags and applies the same timing instrumentation to both versions. The tagged port uses uncompressed textured vertices because its window coordinates exceed the packed colour range.
 
+### Compare against the first chunk renderer
+
+For a paired comparison against `4c21d953b9790288758e5614f82d121446e98350`, build in a separate directory. Both executables use chunk uploads, the filtered material and the same pass selection. This isolates the subsequent changes to visibility, placement storage, chunk submission and depth bindings.
+
+```sh
+bash scripts/bench/gzf/build.sh /path/to/audit/repro /tmp/gzf-chunks --since-chunks
+```
+
+Use the inputs described below and run these commands from the copied `gzf-chunks` folder. Each replays the baseline, the working renderer twice, then the baseline again. Use `--pair` for the lighter analysis and `--full` for the full analysis. The analyzer recognizes the chunk baseline by its midpoint probes and compares the lighter geometry and passes directly against it.
+
+```powershell
+pwsh -NoProfile -File .\run.ps1 -Out chunks-light -SinceChunks
+pwsh -NoProfile -File .\run.ps1 -Out chunks-full -SinceChunks -Full
+```
+
 ## Run on Windows
 
 Use the GZF Wrocław 0.6.0 distribution's `city` directory under `%USERPROFILE%\gzf-bench\GZF-Wroclaw-0.6.0`. Set `GZF_INPUTS` to the prepared folder containing these two directories.
@@ -34,7 +49,7 @@ The default offscreen order goes down the table and back up with a `2` suffix. `
 | Name | Executable | Change from previous row |
 |---|---|---|
 | old | baseline | Original renderer at 0e0d905 with benchmark instrumentation |
-| gate | current | Skip half-resolution depth when no registered GPU sets or other consumers need it |
+| gate | current | Use the current renderer without chunk uploads or material filtering, including the gate on unused half-resolution depth |
 | wide | current | Share buffers and issue compatible visible ranges via multi-draw indirect, keeping the full vertex stride |
 | pages | current | Add 12-byte position streams for eligible rigid depth and shadow draws |
 | filtered | filtered | Skip zero-weight procedural detail, including the adapter's window glass |
@@ -58,10 +73,10 @@ node scripts/bench/gzf/analyze.mjs /path/to/full-01/stats --full > full.json
 node scripts/bench/gzf/analyze.mjs /path/to/audit --audit > pacing.json
 ```
 
-The analyzer checks the settings, midpoint resolution, pose sequence, all offscreen GPU samples, per-frame geometry against the corresponding baseline, and rounded per-pass counts per shot. It checks that only the prepass disappears between old and gate. It also checks for actual multi-draw runs and compares RGBA8 hashes at the quarter, half and three-quarter poses of each shot's unmeasured pass. It requires a `DIFF` line at each of those poses. The four values are the number of changed RGB pixels, pixels with a channel error above two, maximum absolute channel error and total absolute error. Pixel mismatches yield a nonzero exit even when the JSON summary was written. A matching sample set establishes agreement at those poses only. Windowed runs omit readback.
+The analyzer checks the settings, midpoint resolution, pose sequence, all offscreen GPU samples, per-frame geometry against the corresponding baseline, and rounded per-pass counts per shot. It checks that only the prepass disappears between old and gate. It also checks for grouped draws and compares RGBA8 hashes at the quarter, half and three-quarter poses of each shot's unmeasured pass. It requires a `DIFF` line at each of those poses. The four values are the number of changed RGB pixels, pixels with a channel error above two, maximum absolute channel error and total absolute error. Pixel mismatches yield a nonzero exit even when the JSON summary was written. A matching sample set establishes agreement at those poses only. Windowed runs omit readback.
 
 In `--full` mode the analyzer requires identical logical draw counts per frame and the same shot and pass names. It reports how many frames have different triangle counts. The grove uses asynchronous GPU culling, so those counts can reflect different earlier frames. Review `geometryChanges` alongside the images. Full mode still requires every GPU sample and matching image hashes.
 
-Each interval runs from the preceding render end to this render end, including any explicit wait. CPU work excludes acquisition, presentation and explicit waits. GPU time sums timestamped passes and excludes gaps. The three times overlap. Draw counts describe logical draws, including the individual commands inside a multi-draw. `CHUNKS` shows run and grouped draw counts across prepared views at a shot's midpoint. Use `gpu.csv` and `times.txt` to check changing clock and power conditions. The analyzer keeps every interval in wall time and reports the subset below 100 ms separately for diagnosis. Stall spacing excludes shot transitions.
+Each interval runs from the preceding render end to this render end, including any explicit wait. CPU work includes mesh preparation (`prepareMs`) and excludes acquisition, presentation and explicit waits. GPU time sums timestamped passes and excludes gaps. The three times overlap. Draw counts describe logical draws before adjacent index ranges are joined. `CHUNKS` shows the number of runs and the logical draws they contain across prepared views at a shot's midpoint. A run can become one direct draw or a multi-draw with several indirect commands. Use `gpu.csv` and `times.txt` to check changing clock and power conditions. The analyzer keeps every interval in wall time and reports the subset below 100 ms separately for diagnosis. Stall spacing excludes shot transitions.
 
 The audit mode reads the earlier instrumented windowed Integra and Godot controls. Those runs use other workloads and timing scopes. Do not divide a new Integra offscreen mean by a historical Godot windowed mean.

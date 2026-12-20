@@ -6,9 +6,11 @@
 //! metal. Every vertex carries a baked occlusion and how far it sways in the wind
 //! ([`Frame::wind`](crate::Frame::wind)); what its `params` mean depends on the shading.
 //!
-//! Retained placement sets keep GPU transforms and world bounds until explicitly changed, stored
-//! in Morton order and cut into clusters (visibility.rs `InstanceSet`; the caller still addresses
-//! them in its own order). View plans are cached by their exact convex volume; clusters reject or
+//! A mesh with one retained placement and no LOD shares its transform buffer with other such
+//! meshes across views. Each view tests their world spheres four at a time. Only changed slots
+//! need uploading. Larger sets keep their own transforms and bounds in Morton order, cut into
+//! clusters (visibility.rs `InstanceSet`). The caller still addresses them in its own order.
+//! View plans are cached by their exact convex volume. Clusters reject or
 //! accept groups, with fine culling only at the boundary. Fragmented visibility compacts once per
 //! view change, bounding submission to sixteen ranges per set/view. Rigid meshes of up to 1,024 vertices with equal
 //! gloss may instead be pretransformed and merged (at most `MAX_MERGED_BYTES`, made and uploaded
@@ -21,7 +23,8 @@
 //!
 //! [Mesh chunks](crate::Renderer::upload_mesh_chunks) and [textured chunks](crate::Renderer::upload_textured_chunks)
 //! keep separate visibility tests. Where the device supports native multi-draw with first-instance offsets,
-//! adjacent visible pieces of one page can share a command. Rigid untextured pages also keep a 12-byte
+//! consecutive visible pieces of one page can share a command. Contiguous index ranges with one
+//! identical placement collapse into one draw. Rigid untextured pages also keep a 12-byte
 //! position stream per vertex for the ground's depth-first draw and the shadow maps. Lighting and
 //! the normals prepass still use the full layout. Other devices upload separate meshes.
 //!
@@ -425,6 +428,8 @@ pub(crate) enum Layer {
 
 /// The pipelines of one pass, by shading; `None` where a shading takes no part in that pass.
 pub(crate) struct PassPipelines<'a> {
+    /// Textured and layered meshes need group 1 for lighting or packed vertex decode.
+    pub(crate) scan_group: bool,
     pub(crate) rigid: Option<&'a crate::RenderPipeline>,
     pub(crate) merged_plain: Option<&'a crate::RenderPipeline>,
     /// Whether `merged_plain` reads the positions stream alone ([`VertexLayouts::merged_plain_positions`]).
@@ -447,6 +452,7 @@ pub(crate) struct PassPipelines<'a> {
 impl<'a> PassPipelines<'a> {
     /// No shading drawn.
     pub(crate) const NONE: PassPipelines<'static> = PassPipelines {
+        scan_group: false,
         rigid: None,
         merged_plain: None,
         merged_positions: false,
@@ -510,11 +516,12 @@ pub(crate) struct StaticMeshes {
     sources: Vec<Option<MeshSource>>,
     retained: Vec<Option<Retained>>,
     instances: InstanceBuffer<MeshInstance>,
-    /// Transient batches culled for every view at once (visibility.rs): the scratch, the groups
-    /// of `packed` by the views that see them, each batch's run of groups, and a view's ranges.
+    /// Transient batches culled for every view at once and grouped by visibility.
     view_cull: ViewCull,
     buckets: Buckets,
-    spans: Vec<Range<usize>>,
+    /// Per-batch dispatch for all views, including the camera's depth prepass.
+    plans: Vec<culling::Plan>,
+    singles: culling::Singles,
     /// The batches' draw descriptors before sorting, and scratch for the next frame.
     batch_draws: Vec<BatchDraw>,
     order_scratch: Vec<BatchDraw>,
@@ -599,6 +606,8 @@ struct BatchDraw {
 #[derive(Clone, Copy)]
 enum Source {
     Transient,
+    /// Single retained placement, indexed in the shared buffer by the draw's range.
+    Single(usize),
     Retained(usize, bool),
     /// Culled on the GPU: the retained set, its index among the frame's culled sets, the slot,
     /// and which of its draws (an LOD set's level and mesh, lods.rs; 0 for any other set).
@@ -657,10 +666,13 @@ struct Retained {
     /// Its instances as culling keeps them, in Morton order (visibility.rs); the GPU's copy and a
     /// merged set are in that order too.
     set: InstanceSet,
-    buffer: InstanceBuffer<MeshInstance>,
+    /// GPU culling is available, even if this set currently needs no storage buffer.
+    storage: bool,
+    buffer: Option<InstanceBuffer<MeshInstance>>,
     clusters: Option<cull::Clusters>,
     merged: Option<Merged>,
-    packed: InstanceBuffer<MeshInstance>,
+    /// Allocated on the first view that needs compaction.
+    packed: Option<InstanceBuffer<MeshInstance>>,
     scratch: Vec<MeshInstance>,
     keys: Vec<MeshView>,
     views: Vec<ViewPlan>,

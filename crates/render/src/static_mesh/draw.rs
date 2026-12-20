@@ -43,6 +43,9 @@ impl StaticMeshes {
     fn binding(&self, draw: &Draw) -> Option<Binding<'_>> {
         let (gpu, _) = self.meshes[draw.mesh].as_ref()?;
         Some(match draw.source {
+            Source::Single(_) => {
+                (gpu, Some((&self.singles.buffer.buffer, 0, 0)), 0..gpu.index_count, draw.range.clone(), None, None)
+            }
             Source::Transient => {
                 (gpu, Some((&self.instances.buffer, 0, 0)), 0..gpu.index_count, draw.range.clone(), None, None)
             }
@@ -59,7 +62,7 @@ impl StaticMeshes {
                     ),
                     None => (
                         gpu,
-                        Some((if packed { &r.packed.buffer } else { &r.buffer.buffer }, 0, 0)),
+                        Some((&(if packed { &r.packed } else { &r.buffer }).as_ref().unwrap().buffer, 0, 0)),
                         0..gpu.index_count,
                         draw.range.clone(),
                         None,
@@ -81,10 +84,14 @@ impl StaticMeshes {
     }
 
     /// What a draw of `mesh` binds as group 1 with `pipelines`: an impostor's atlas always, a
-    /// textured or layered mesh's maps and position/UV decode in every pass.
-    fn group(&self, mesh: usize, shading: Shading) -> Option<&wgpu::BindGroup> {
-        let bound = matches!(shading, Shading::Impostor | Shading::Textured | Shading::Layered);
-        self.groups.get(&mesh).filter(|_| bound).map(|g| &g.group)
+    /// textured or layered mesh's maps and position/UV decode only where read.
+    fn group(&self, mesh: usize, shading: Shading, pipelines: &PassPipelines) -> Option<&wgpu::BindGroup> {
+        match shading {
+            Shading::Impostor => {}
+            Shading::Textured | Shading::Layered if pipelines.scan_group => {}
+            _ => return None,
+        }
+        self.groups.get(&mesh).map(|g| &g.group)
     }
 
     fn merged(&self, draw: &Draw) -> bool {
@@ -218,7 +225,7 @@ impl StaticMeshes {
         draws.iter().filter_map(move |draw| {
             let (_, shading) = self.meshes[draw.mesh].as_ref()?;
             let pipeline = pipelines.of(*shading, self.merged(draw))?;
-            Some((&**pipeline, self.binding(draw)?, self.group(draw.mesh, *shading)))
+            Some((&**pipeline, self.binding(draw)?, self.group(draw.mesh, *shading, pipelines)))
         })
     }
 
@@ -319,6 +326,7 @@ impl StaticMeshes {
             }
             let (tag, a, b) = match draw.source {
                 Source::Transient => unreachable!("a transient draw is in the moving layer"),
+                Source::Single(id) => (1, id as u32, 0),
                 Source::Retained(id, packed) => (1, id as u32, packed as u32),
                 Source::Culled { retained, slot, draw: d, .. } => {
                     // An LOD set's levels are picked for the depth views from the snapped eye
@@ -330,7 +338,9 @@ impl StaticMeshes {
                 }
                 Source::Lod { retained, level, packed } => (3, retained as u32, (level as u32) << 1 | packed as u32),
             };
-            for word in [draw.mesh as u32, tag, a, b, draw.range.start, draw.range.end] {
+            // The slot of a single placement can shift when unrelated batches change.
+            let range = if matches!(draw.source, Source::Single(_)) { 0..1 } else { draw.range.clone() };
+            for word in [draw.mesh as u32, tag, a, b, range.start, range.end] {
                 key.write(&word.to_le_bytes());
             }
         }
@@ -371,13 +381,20 @@ impl StaticMeshes {
             } else {
                 bound.vertices(pass, 0, rigid.map_or(&mesh.vertices, |(xyz, _)| xyz), 0, 0);
             }
-            if let Some(group) = self.group(draw.mesh, *shading) {
+            if let Some(group) = self.group(draw.mesh, *shading, pipelines) {
                 bound.group(pass, 1, group, None);
             }
             if let Some(run) = run {
-                bound.vertices(pass, 1, &self.instances.buffer, 0, 0);
+                bound.vertices(pass, 1, buffer.unwrap().0, 0, 0);
                 bound.indices(pass, &mesh.indices, wgpu::IndexFormat::Uint32);
-                pass.multi_draw_indexed_indirect(&self.multi.as_ref().unwrap().args.buffer, run.offset, run.count);
+                match run.command {
+                    chunks::Command::Direct { indices } => {
+                        pass.draw_indexed(mesh.first_index..mesh.first_index + indices, 0, instances);
+                    }
+                    chunks::Command::Multi { offset, draws } => {
+                        pass.multi_draw_indexed_indirect(&self.multi.as_ref().unwrap().args.buffer, offset, draws);
+                    }
+                }
                 continue;
             }
             if let Some((buffer, start, size)) = buffer {

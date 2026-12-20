@@ -71,7 +71,8 @@ impl StaticMeshes {
             instances: InstanceBuffer::new(device, "transient mesh instances"),
             view_cull: ViewCull::new(),
             buckets: Vec::new(),
-            spans: Vec::new(),
+            plans: Vec::new(),
+            singles: culling::Singles::new(device),
             batch_draws: Vec::new(),
             order_scratch: Vec::new(),
             order: Vec::new(),
@@ -540,11 +541,6 @@ impl StaticMeshes {
         }
         if let Some(lods) = &mut r.lods {
             lods.written(&r.set);
-            if !r.buffer.usage.contains(wgpu::BufferUsages::STORAGE) {
-                // Its levels hold its instances (lods.rs `Sub`): written as they are picked again.
-                r.keys.clear();
-                return;
-            }
         }
         if let Some(merged) = &r.merged {
             if r.set.data.iter().any(|i| i.color[3] != r.set.data[0].color[3]) {
@@ -577,13 +573,13 @@ impl StaticMeshes {
                     run.start as usize,
                 );
             }
-        } else {
+        } else if let Some(buffer) = &r.buffer {
             uploads::coalesce(&mut runs, size_of::<MeshInstance>(), 1);
             for run in &runs {
                 let offset = run.start as u64 * size_of::<MeshInstance>() as u64;
                 uploads::write_buffer(
                     queue,
-                    &r.buffer.buffer,
+                    &buffer.buffer,
                     offset,
                     bytemuck::cast_slice(&r.set.data[run.start as usize..run.end as usize]),
                 );

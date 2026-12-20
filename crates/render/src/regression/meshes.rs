@@ -776,3 +776,65 @@ fn shared_chunks_match_separate_draws_across_views_and_updates() {
         assert!(r.take_errors().is_empty());
     }
 }
+
+/// Compare against transient, independently uploaded geometry so no reference draw
+/// uses the shared placement buffer. A gap must not put a missing quad back on screen.
+#[test]
+fn adjacent_chunks_join_only_for_the_same_placement() {
+    let settings = Settings { image_samples: 1, ..all_off(Settings::default()) };
+    let Ok(mut r) = pollster::block_on(Renderer::headless(96, 96, settings)) else { return };
+    r.capture_errors();
+    let quads = [0, 1, 2, 3, 4].map(|i| {
+        quad().map(|mut v| {
+            v.position[0] = v.position[0] * 0.4 + (i as f32 - 2.0);
+            v
+        })
+    });
+    let indices: &[u32] = &[0, 1, 2, 0, 2, 3];
+    let cells = quads.each_ref().map(|q| (q.as_slice(), indices));
+    let meshes = r.upload_mesh_chunks(&cells, Shading::Plain);
+    let separate = cells.map(|(v, ix)| r.upload_mesh(v, ix, Shading::Plain));
+    let at = placed(0.0, 1.0, 0.0);
+    let ids = meshes.iter().map(|&m| r.upload_mesh_instances(m, &[at])).collect::<Vec<_>>();
+    let multi = !crate::static_mesh::multi_draw_features(r.device.features()).is_empty();
+    let check = |r: &mut Renderer, middle: &[MeshInstance], runs: &[(u32, u32)]| {
+        let reference = separate
+            .iter()
+            .enumerate()
+            .map(|(i, &mesh)| MeshBatch::Transient {
+                mesh,
+                instances: if i == 2 { middle } else { std::slice::from_ref(&at) },
+            })
+            .collect::<Vec<_>>();
+        let retained = ids.iter().copied().map(MeshBatch::Retained).collect::<Vec<_>>();
+        let draw = |r: &mut Renderer, meshes: &[MeshBatch]| {
+            r.draw(&Frame { meshes, ..frame(&[]) }).unwrap();
+            r.read_image().unwrap()
+        };
+        // First reuse the previous check's slots, then repopulate them after
+        // a frame with no retained batches. Both must show the same update.
+        let reused = draw(r, &retained);
+        let expected = draw(r, &reference);
+        let actual = draw(r, &retained);
+        let errors = r.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(reused == expected);
+        assert!(actual == expected);
+        if multi {
+            assert_eq!(r.meshes.chunk_runs(), runs);
+        }
+        actual
+    };
+    let initial = check(&mut r, &[at], &[(5, 0)]);
+    let tint = MeshInstance { color: [1.0, 0.1, 0.1, 0.0], ..at };
+    r.write_mesh_instances(ids[2], 0, &[tint]);
+    assert!(initial != check(&mut r, &[tint], &[(5, 3)]));
+    r.set_mesh_instances(ids[2], &[]);
+    let gap = check(&mut r, &[], &[(4, 2)]);
+    assert!(gap != initial);
+    let pair = [placed(0.0, 0.0, 0.0), placed(0.0, 2.0, 0.0)];
+    r.set_mesh_instances(ids[2], &pair);
+    check(&mut r, &pair, &[(2, 0), (2, 0)]);
+    r.set_mesh_instances(ids[2], &[at]);
+    assert!(initial == check(&mut r, &[at], &[(5, 0)]));
+}

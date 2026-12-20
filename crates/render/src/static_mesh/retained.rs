@@ -20,64 +20,42 @@ impl Retained {
     ) -> Self {
         let set = InstanceSet::new(local_bounds, data);
         let source = source.filter(|_| lods.is_none());
-        // Made for what it holds (a town's meshes are one instance each): a set does not keep a
-        // frame list's slack. An LOD set's own instances are drawn only as the GPU culls them:
-        // without GPU culling its levels hold them (lods.rs `Sub`).
-        let usage = wgpu::BufferUsages::VERTEX
-            | wgpu::BufferUsages::COPY_DST
-            | if storage { wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::empty() };
-        let whole = lods.is_none() || storage;
-        let mut buffer = sized(device, "retained mesh instances", if whole { data.len() } else { 1 }, usage);
-        let merged = source.as_ref().and_then(|source| merge(device, queue, source, &set.data));
-        if merged.is_none() && whole {
-            buffer.upload(device, queue, &set.data);
-        }
-        let clusters = (storage && merged.is_none() && set.len() >= cull::MIN_CLUSTERED_INSTANCES)
-            .then(|| cull::Clusters::new(device, queue, &set));
         let lods = lods.map(|lods| Box::new(lods::LodSet::new(device, lods, &set, storage)));
-        Self {
-            mesh,
-            lods,
-            source,
-            set,
-            buffer,
-            clusters,
-            merged,
-            packed: sized(device, "compacted mesh instances", 1, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST),
-            scratch: Vec::new(),
-            keys: Vec::new(),
-            views: Vec::new(),
-        }
+        Self::from_set(device, queue, mesh, set, source, storage, lods)
     }
-    /// It made again on a new device (`keep.rs`): its placements kept in their stored order,
-    /// their buffers, merged mesh and clusters made anew from them.
+
+    /// Make the set again on a new device, preserving the stored order.
     pub(super) fn on(self, device: &wgpu::Device, queue: &wgpu::Queue, storage: bool) -> Self {
         let Retained { mesh, lods, source, set, .. } = self;
-        let usage = wgpu::BufferUsages::VERTEX
-            | wgpu::BufferUsages::COPY_DST
-            | if storage { wgpu::BufferUsages::STORAGE } else { wgpu::BufferUsages::empty() };
-        let whole = lods.is_none() || storage;
-        let mut buffer = sized(device, "retained mesh instances", if whole { set.len() } else { 1 }, usage);
-        let merged = source.as_ref().and_then(|source| merge(device, queue, source, &set.data));
-        if merged.is_none() && whole {
-            buffer.upload(device, queue, &set.data);
-        }
-        let clusters = (storage && merged.is_none() && set.len() >= cull::MIN_CLUSTERED_INSTANCES)
-            .then(|| cull::Clusters::new(device, queue, &set));
         let lods = lods.map(|lods| Box::new(lods.on(device, queue, &set, storage)));
-        Self {
+        Self::from_set(device, queue, mesh, set, source, storage, lods)
+    }
+
+    fn from_set(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh: MeshId,
+        set: InstanceSet,
+        source: Option<Arc<MergeSource>>,
+        storage: bool,
+        lods: Option<Box<lods::LodSet>>,
+    ) -> Self {
+        let mut r = Self {
             mesh,
             lods,
             source,
             set,
-            buffer,
-            clusters,
-            merged,
-            packed: sized(device, "compacted mesh instances", 1, usage.difference(wgpu::BufferUsages::STORAGE)),
+            storage,
+            buffer: None,
+            clusters: None,
+            merged: None,
+            packed: None,
             scratch: Vec::new(),
             keys: Vec::new(),
             views: Vec::new(),
-        }
+        };
+        r.upload(device, queue);
+        r
     }
 
     pub(super) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, views: &[MeshView], water: bool) {
@@ -87,26 +65,48 @@ impl Retained {
         self.keys.clear();
         self.keys.extend_from_slice(views);
         self.set.plan(views, self.merged.is_some(), water, &mut self.views, &mut self.scratch);
-        self.packed.upload(device, queue, &self.scratch);
+        if !self.scratch.is_empty() {
+            self.packed.get_or_insert_with(|| InstanceBuffer::new(device, "compacted mesh instances")).upload(
+                device,
+                queue,
+                &self.scratch,
+            );
+        }
     }
 
     pub(super) fn replace(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[MeshInstance]) {
         self.set.replace(data);
+        if let Some(lods) = &mut self.lods {
+            lods.replaced(device, &self.set);
+        }
+        self.upload(device, queue);
+    }
+
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let merged = self.source.as_ref().and_then(|s| merge(device, queue, s, &self.set.data));
         if let Some(old) = std::mem::replace(&mut self.merged, merged) {
             old.mesh.destroy();
         }
-        let storage = self.buffer.usage.contains(wgpu::BufferUsages::STORAGE);
-        if let Some(lods) = &mut self.lods {
-            lods.replaced(device, &self.set);
+        // CPU-picked LODs have their own per-level buffers. Merged geometry
+        // needs no transforms and single placements share a stream.
+        let own = if self.lods.is_some() {
+            self.storage && self.set.len() >= lods::LOD_GPU_MIN
+        } else {
+            self.merged.is_none() && self.set.len() > 1
+        };
+        if own {
+            let buffer = self.buffer.get_or_insert_with(|| {
+                let mut usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+                if self.storage {
+                    usage |= wgpu::BufferUsages::STORAGE;
+                }
+                sized(device, "retained mesh instances", self.set.len(), usage)
+            });
+            buffer.upload(device, queue, &self.set.data);
+        } else if let Some(buffer) = self.buffer.take() {
+            buffer.buffer.destroy();
         }
-        if self.merged.is_none() && (self.lods.is_none() || storage) {
-            self.buffer.upload(device, queue, &self.set.data);
-        }
-        if self.buffer.usage.contains(wgpu::BufferUsages::STORAGE)
-            && self.merged.is_none()
-            && self.set.len() >= cull::MIN_CLUSTERED_INSTANCES
-        {
+        if self.storage && self.merged.is_none() && self.set.len() >= cull::MIN_CLUSTERED_INSTANCES {
             match &mut self.clusters {
                 Some(clusters) => clusters.replace(device, queue, &self.set),
                 None => self.clusters = Some(cull::Clusters::new(device, queue, &self.set)),
@@ -122,8 +122,9 @@ impl Retained {
         if let Some(lods) = &self.lods {
             lods.destroy();
         }
-        self.buffer.buffer.destroy();
-        self.packed.buffer.destroy();
+        for buffer in self.buffer.iter().chain(&self.packed) {
+            buffer.buffer.destroy();
+        }
         if let Some(clusters) = &self.clusters {
             clusters.destroy();
         }

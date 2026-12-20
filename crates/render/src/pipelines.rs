@@ -639,6 +639,7 @@ impl Pipelines {
         use static_mesh::PassPipelines;
         match pass {
             Pass::Shadow => PassPipelines {
+                scan_group: self.want.packed,
                 rigid: self.rigid_shadow.as_ref(),
                 merged_plain: self.merged_plain_shadow.as_ref(),
                 merged_positions: true,
@@ -657,6 +658,7 @@ impl Pipelines {
                 impostor: self.impostor_shadow.as_ref(),
             },
             Pass::Prepass => PassPipelines {
+                scan_group: self.want.packed,
                 rigid: None,
                 merged_plain: self.merged_plain_pre.as_ref(),
                 merged_positions: false,
@@ -682,6 +684,7 @@ impl Pipelines {
                 ..PassPipelines::NONE
             },
             Pass::Opaque { clear } => PassPipelines {
+                scan_group: true,
                 rigid: None,
                 merged_plain: Some(if clear { &self.merged_clear } else { &self.merged_main }),
                 merged_positions: false,
@@ -700,6 +703,7 @@ impl Pipelines {
                 impostor: self.impostor_main.as_ref(),
             },
             Pass::Blended => PassPipelines {
+                scan_group: false,
                 rigid: None,
                 merged_plain: None,
                 merged_positions: false,

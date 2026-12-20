@@ -135,6 +135,19 @@ impl MeshView {
         }
     }
 
+    /// Add this view's bit to the masks of all the spheres it sees.
+    pub(crate) fn mark(&self, spheres: &[[f32; 4]], masks: &mut [u16], bit: u16, margin: f32) {
+        if self.local_light() {
+            for (m, s) in masks.iter_mut().zip(spheres) {
+                if self.sees_carrying([s[0], s[1], s[2]], s[3], margin) {
+                    *m |= bit;
+                }
+            }
+        } else {
+            self.frustum.cull_spheres(spheres, masks, |m, seen| *m |= bit * seen as u16);
+        }
+    }
+
     /// Whether a sphere whose radius `r` carries `margin` over its item's own (the sway a static
     /// mesh instance's has; none for a box's) is drawn into this view: inside every plane and, in
     /// a local light's, within its reach and not too small seen from it, by its own radius
@@ -263,13 +276,7 @@ impl ViewCull {
             if allowed >> v & 1 == 0 {
                 continue;
             }
-            if view.local_light() {
-                for (m, s) in self.masks.iter_mut().zip(&self.spheres) {
-                    *m |= (view.sees_carrying([s[0], s[1], s[2]], s[3], self.margin) as u16) << v;
-                }
-            } else {
-                view.frustum.cull_spheres(&self.spheres, &mut self.masks, |m, seen| *m |= (seen as u16) << v);
-            }
+            view.mark(&self.spheres, &mut self.masks, 1 << v, self.margin);
         }
 
         // The masks that occur, and how many items have each.
@@ -479,6 +486,13 @@ pub struct InstanceSet {
 }
 
 impl InstanceSet {
+    /// The exact world sphere of a lone instance. The enclosing cluster and root
+    /// are both looser and cannot improve the visibility decision for one item.
+    pub(crate) fn single(&self) -> Option<[f32; 4]> {
+        let [([x, y, z], r)] = self.bounds.as_slice() else { return None };
+        Some([*x, *y, *z, *r])
+    }
+
     /// The set of `data` (the caller's order) of a mesh whose sphere is `local_bounds`.
     pub fn new(local_bounds: ([f32; 3], f32), data: &[MeshInstance]) -> InstanceSet {
         let mut set = InstanceSet {

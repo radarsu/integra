@@ -170,8 +170,15 @@ impl crate::Renderer {
 #[derive(Clone, Copy)]
 pub(super) struct Run {
     pub first: usize,
+    /// Logical draws consumed, including any consecutive ranges joined below.
     pub count: u32,
-    pub offset: u64,
+    pub command: Command,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Command {
+    Direct { indices: u32 },
+    Multi { offset: u64, draws: u32 },
 }
 
 pub(super) struct MultiDraw {
@@ -202,18 +209,12 @@ impl StaticMeshes {
         let chunk = |d: &Draw| {
             let (mesh, _) = self.meshes[d.mesh].as_ref()?;
             let page = mesh.page.as_ref()?;
-            let instance = match d.source {
-                Source::Transient => None,
-                Source::Retained(id, false) => {
-                    let set = self.retained[id].as_ref()?;
-                    if set.set.len() != 1 || self.sways[d.mesh] {
-                        return None;
-                    }
-                    Some(&set.set.data[0])
-                }
+            let single = match d.source {
+                Source::Transient => false,
+                Source::Single(_) if !self.sways[d.mesh] => true,
                 _ => return None,
             };
-            Some((page, mesh, instance))
+            Some((page, mesh, single))
         };
         for (draws, runs) in self.draws.iter().zip(&mut multi.runs) {
             runs.clear();
@@ -221,30 +222,46 @@ impl StaticMeshes {
             while i < draws.len() {
                 let first = i;
                 i += 1;
-                let Some((page, _, instance)) = chunk(&draws[first]) else { continue };
+                let Some((page, mesh, single)) = chunk(&draws[first]) else { continue };
                 // Transient and retained draws belong to different shadow layers.
-                while i < draws.len()
-                    && chunk(&draws[i])
-                        .is_some_and(|(p, _, at)| Arc::ptr_eq(page, p) && instance.is_some() == at.is_some())
-                {
+                let placements = if single { &self.singles.placements } else { &self.packed };
+                let args = |mesh: &Mesh, d: &Draw| {
+                    [mesh.index_count, d.range.end - d.range.start, mesh.first_index, 0, d.range.start]
+                };
+                let start = multi.words.len();
+                let mut last = args(mesh, &draws[first]);
+                while let Some(draw) = draws.get(i) {
+                    let Some((p, next, retained)) = chunk(draw) else { break };
+                    if !Arc::ptr_eq(page, p) || single != retained {
+                        break;
+                    }
                     i += 1;
+                    // A single placement can cover adjacent index ranges as one
+                    // draw. Keep gaps (culled chunks) and distinct transforms apart.
+                    // Joining multi-instance draws would change primitive order.
+                    if last[1] == 1
+                        && draw.range.len() == 1
+                        && last[2] + last[0] == next.first_index
+                        && bytemuck::bytes_of(&placements[last[4] as usize])
+                            == bytemuck::bytes_of(&placements[draw.range.start as usize])
+                    {
+                        last[0] += next.index_count;
+                    } else {
+                        multi.words.push(last);
+                        last = args(next, draw);
+                    }
                 }
                 if i == first + 1 {
                     continue;
                 }
-                let offset = (multi.words.len() * size_of::<[u32; 5]>()) as u64;
-                runs.push(Run { first, count: (i - first) as u32, offset });
-                for draw in &draws[first..i] {
-                    let (_, mesh, instance) = chunk(draw).unwrap();
-                    let start = if let Some(at) = instance {
-                        let start = self.packed.len() as u32;
-                        self.packed.push(*at);
-                        start
-                    } else {
-                        draw.range.start
-                    };
-                    multi.words.push([mesh.index_count, draw.range.end - draw.range.start, mesh.first_index, 0, start]);
-                }
+                let command = if multi.words.len() == start {
+                    Command::Direct { indices: last[0] }
+                } else {
+                    multi.words.push(last);
+                    let offset = (start * size_of::<[u32; 5]>()) as u64;
+                    Command::Multi { offset, draws: (multi.words.len() - start) as u32 }
+                };
+                runs.push(Run { first, count: (i - first) as u32, command });
             }
         }
         multi.args.upload(device, queue, &multi.words);
@@ -255,5 +272,20 @@ impl StaticMeshes {
 impl StaticMeshes {
     pub(crate) fn chunk_draws(&self) -> u32 {
         self.multi.as_ref().map_or(0, |m| m.runs[0].iter().map(|r| r.count).sum())
+    }
+
+    /// Camera runs as (logical draws, indirect commands). Zero commands means one direct draw.
+    pub(crate) fn chunk_runs(&self) -> Vec<(u32, u32)> {
+        self.multi
+            .iter()
+            .flat_map(|m| &m.runs[0])
+            .map(|r| {
+                let commands = match r.command {
+                    Command::Direct { .. } => 0,
+                    Command::Multi { draws, .. } => draws,
+                };
+                (r.count, commands)
+            })
+            .collect()
     }
 }

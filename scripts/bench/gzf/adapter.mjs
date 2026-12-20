@@ -21,7 +21,7 @@ edit('static_mesh/chunks.rs', s => s.replace('let positions = (!xyz.is_empty())'
 impl crate::Renderer {
     pub fn chunk_stats(&self) -> (usize, u32) {
         self.meshes.multi.as_ref().map_or((0,0), |m| {
-            (m.runs.iter().map(Vec::len).sum(), m.args.len)
+            (m.runs.iter().map(Vec::len).sum(), m.runs.iter().flatten().map(|r| r.count).sum())
         })
     }
 }

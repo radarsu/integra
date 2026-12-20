@@ -86,7 +86,6 @@ function replay() {
     const names = fs.readdirSync(folder).filter(f => f.endsWith('.work.csv')).map(f => f.split('.')[0])
     const full = process.argv[3] === '--full'
     const pair = process.argv[3] === '--pair'
-    const peer = pair ? 'filtered' : 'gate'
     if (fs.existsSync(path.join(folder, 'times.txt'))) {
         const scheduled = read('times.txt').trim().split(/\r?\n/).map(line => line.split(' ')[0])
         assert.deepEqual(names.toSorted(), scheduled.toSorted(), 'incomplete replay')
@@ -110,12 +109,14 @@ function replay() {
     const settings = logs.old.match(/^SETTINGS .+$/m)?.[0]
     assert.ok(settings?.includes('msaa: true') && settings.includes('occlusion_culling: true'))
     assert.ok(settings.includes('ambient_occlusion: ' + full), 'wrong replay preset')
-    assert.equal(passes('old').filter(([,pass]) => pass === 'prepass').length, 16)
+    const chunkBaseline = /^CHUNKS /m.test(logs.old)
+    const peer = chunkBaseline ? 'old' : pair ? 'filtered' : 'gate'
+    assert.equal(passes('old').filter(([,pass]) => pass === 'prepass').length, chunkBaseline && !full ? 0 : 16)
     if (full) {
         assert.ok(frames.filtered)
     } else {
         assert.ok(frames.filtered && (pair || (frames.gate && frames.wide && frames.pages)), 'missing lighter variant')
-        assert.deepEqual(passes(peer), passes('old').filter(([,pass]) => pass !== 'prepass'), 'unexpected pass changes')
+        assert.deepEqual(passes(pair ? 'filtered' : 'gate'), passes('old').filter(([,pass]) => pass !== 'prepass'), 'unexpected pass changes')
     }
     const result = {}
     for (const [name, data] of Object.entries(frames)) {
@@ -153,11 +154,11 @@ function replay() {
             if (diffs.some(m => Number(m[3]) !== 0)) process.exitCode = 1
         }
         const chunks = [...log.matchAll(/^CHUNKS (\S+) \((\d+), (\d+)\)/gm)]
-        if (/^(wide|pages|filtered)/.test(name)) {
+        if (/^(wide|pages|filtered)/.test(name) || (chunkBaseline && name.startsWith('old'))) {
             assert.equal(chunks.length, 16, name + ' missing midpoint probes')
-            assert.ok(chunks.some(m => Number(m[2]) > 0), name + ' did not use multi-draw')
+            assert.ok(chunks.some(m => Number(m[2]) > 0), name + ' did not group chunk draws')
         }
-        result[name] = { wallMs: average(data,'interval_ms'), cpuWorkMs: average(data,'work'),
+        result[name] = { wallMs: average(data,'interval_ms'), cpuWorkMs: average(data,'work'), prepareMs: average(data,'prepare'),
             encoderFinishMs: average(data,'finish'), gpuMs: average(data,'gpu_ms'), gpuSamples: series(data,'gpu_ms').length,
             draws: average(data,'draws'), triangles: average(data,'triangles'), waitMs: average(data,'wait'),
             acquireMs: average(data,'acquire'), presentMs: average(data,'present'),
