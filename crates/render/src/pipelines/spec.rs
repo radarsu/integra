@@ -86,6 +86,13 @@ pub(crate) struct PipelineSpec<'a> {
     pub(crate) alpha_to_coverage: bool,
     /// Triangle strips instead of lists.
     pub(crate) strip: bool,
+    /// Compiled for what leaves out no fragment (common.wgsl `SOLID`).
+    pub(crate) solid: bool,
+}
+
+/// `spec` for draws that leave out no fragment, so it is depth-tested before it is shaded.
+pub(super) fn solid(spec: PipelineSpec<'_>) -> PipelineSpec<'_> {
+    PipelineSpec { solid: true, ..spec }
 }
 
 /// `spec` drawn over its own depth, drawn first (`Pass::DepthFirst`): at equal depth.
@@ -140,7 +147,10 @@ pub(crate) fn create_render_pipeline_sync(
         fragment: spec.fragment.map(|entry| wgpu::FragmentState {
             module: &spec.module.module.0,
             entry_point: Some(entry),
-            compilation_options: Default::default(),
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: if spec.solid { &[("SOLID", 1.0)] } else { &[] },
+                ..Default::default()
+            },
             targets: &colors,
         }),
         multiview_mask: None,
@@ -164,6 +174,7 @@ pub(crate) async fn pipeline(b: &Builder<'_>, spec: PipelineSpec<'_>, key: &Pipe
         color_writes,
         alpha_to_coverage,
         strip,
+        solid,
     } = spec;
     let (device, cache) = (b.device.clone(), b.pipeline_cache.cloned());
     let (layout, module, buffers) = (layout.clone(), module.clone(), buffers.to_vec());
@@ -183,6 +194,7 @@ pub(crate) async fn pipeline(b: &Builder<'_>, spec: PipelineSpec<'_>, key: &Pipe
             color_writes,
             alpha_to_coverage,
             strip,
+            solid,
         };
         create_render_pipeline_sync(&device, &spec, cache.as_ref())
     }))
@@ -217,6 +229,7 @@ pub(crate) fn fullscreen_pipeline(
                 color_writes: wgpu::ColorWrites::ALL,
                 alpha_to_coverage: false,
                 strip: false,
+                solid: false,
             },
             cache.as_ref(),
         )

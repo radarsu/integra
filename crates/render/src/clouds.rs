@@ -18,6 +18,11 @@
 //! filter (`cloud_sample`), as what is carried over is resampled: a bilinear filter would blur
 //! it a little more on every frame it is carried and leave the clouds' edges softer.
 //!
+//! What is due is marched first, into a target with a texel for each 2×2 block (`fs_cloud_march`),
+//! which the pass over the half-resolution target then reads (`fs_clouds`). A GPU shades pixels
+//! in blocks of 2×2, so marched where they lie, one in each block, the due pixels would keep the
+//! other three waiting: as dear as marching all four.
+//!
 //! **Why half resolution and a 2×2 schedule.** The clouds' edges are soft (their skin is widened
 //! by how coarse the march's detail is, `cloud_near`), so half resolution keeps them; a
 //! quarter would visibly blur the billows' edges against the blue. A 2×2 schedule refreshes
@@ -79,22 +84,34 @@ pub(crate) fn layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
             texture_entry(0, wgpu::TextureSampleType::Float { filterable: true }),
             sampler_entry(1, wgpu::SamplerBindingType::Filtering),
             uniform_entry(2, false),
+            texture_entry(3, wgpu::TextureSampleType::Float { filterable: true }),
         ],
     })
 }
 
-/// The march into the half-resolution target (no depth, one sample).
-pub(crate) async fn march_pipeline(
+/// The march's group 1: the schedule alone.
+pub(crate) fn march_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("cloud march"),
+        entries: &[crate::pipelines::uniform_entry(2, false)],
+    })
+}
+
+/// A pass into one of the clouds' targets (no depth, one sample): the march of what is due
+/// (`fs_cloud_march`), or the half-resolution clouds from it (`fs_clouds`).
+pub(crate) async fn pipeline(
     b: &Builder<'_>,
+    label: &'static str,
     layout: &wgpu::PipelineLayout,
     module: &Shader,
+    fragment: &'static str,
 ) -> crate::RenderPipeline {
     b.pipeline(PipelineSpec {
-        label: "cloud march",
+        label,
         layout,
         module,
         vertex: "vs_clouds",
-        fragment: Some("fs_clouds"),
+        fragment: Some(fragment),
         buffers: &[],
         cull: None,
         target: Target { color: Some(FORMAT), depth: None, samples: 1, shadow: false },
@@ -104,6 +121,7 @@ pub(crate) async fn march_pipeline(
         color_writes: wgpu::ColorWrites::ALL,
         alpha_to_coverage: false,
         strip: false,
+        solid: false,
     })
     .await
 }
@@ -114,6 +132,7 @@ pub(crate) async fn march_pipeline(
 struct ReuseUniform {
     previous: [[f32; 4]; 4],
     schedule: [f32; 4],
+    size: [f32; 4],
 }
 
 /// What a frame's clouds were marched from: what decides whether the next may take them.
@@ -148,6 +167,8 @@ impl Seen {
 pub(crate) struct CloudWork {
     /// The target marched into (and composited from); the other holds the frame before's.
     pub(crate) into: usize,
+    /// Every pixel is marched (no history), there and then.
+    all: bool,
     seen: Seen,
 }
 
@@ -158,6 +179,9 @@ pub(crate) struct CloudTargets {
     /// Group `i` binds target `i`: what the sky reads after marching into it, what the march
     /// reads while marching into the other.
     groups: [wgpu::BindGroup; 2],
+    /// What the last march wrote, a texel for each 2×2 block, and the march's own group.
+    marched: Tex,
+    march_group: wgpu::BindGroup,
     uniform: UniformBuffer,
     /// The target the last frame drew into, and what it saw (none: no history).
     written: usize,
@@ -168,10 +192,21 @@ pub(crate) struct CloudTargets {
 
 impl CloudTargets {
     /// The targets for a scene of `size`.
-    pub(crate) fn new(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, sampler: &wgpu::Sampler, size: (u32, u32)) -> Self {
+    pub(crate) fn new(
+        device: &wgpu::Device,
+        [layout, march]: [&wgpu::BindGroupLayout; 2],
+        sampler: &wgpu::Sampler,
+        size: (u32, u32),
+    ) -> Self {
         let half = (size.0.div_ceil(2).max(1), size.1.div_ceil(2).max(1));
         let targets = [Tex::new(device, "clouds", half, FORMAT, 1), Tex::new(device, "clouds", half, FORMAT, 1)];
+        let marched = Tex::new(device, "cloud march", (half.0.div_ceil(2), half.1.div_ceil(2)), FORMAT, 1);
         let uniform = UniformBuffer::new(device, "cloud schedule", size_of::<ReuseUniform>() as u64);
+        let march_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cloud march"),
+            layout: march,
+            entries: &[wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() }],
+        });
         let groups = [0, 1].map(|i| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("clouds"),
@@ -180,14 +215,15 @@ impl CloudTargets {
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&targets[i].view) },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                     wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&marched.view) },
                 ],
             })
         });
-        CloudTargets { targets, groups, uniform, written: 1, last: None, frame: 0 }
+        CloudTargets { targets, groups, marched, march_group, uniform, written: 1, last: None, frame: 0 }
     }
 
     pub(crate) fn textures(&self) -> impl Iterator<Item = &wgpu::Texture> {
-        self.targets.iter().map(|t| &t.texture)
+        self.targets.iter().chain([&self.marched]).map(|t| &t.texture)
     }
 
     /// Its schedule's uniform (the targets are counted with the others, `Targets::textures`).
@@ -206,9 +242,14 @@ impl CloudTargets {
         // would drift.
         let held = self.last.is_some_and(|last| last.view_proj == seen.view_proj);
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
-        let uniform = ReuseUniform { previous, schedule: [phase as f32, flag(all), flag(held), 0.0] };
+        let (w, h) = (self.targets[0].texture.width() as f32, self.targets[0].texture.height() as f32);
+        let uniform = ReuseUniform {
+            previous,
+            schedule: [phase as f32, flag(all), flag(held), 0.0],
+            size: [w, h, 1.0 / w, 1.0 / h],
+        };
         self.uniform.write(queue, 0, bytemuck::bytes_of(&uniform));
-        CloudWork { into: 1 - self.written, seen }
+        CloudWork { into: 1 - self.written, all, seen }
     }
 
     /// `work` was drawn: its target is the history now.
@@ -223,34 +264,45 @@ impl CloudTargets {
         self.last = None;
     }
 
-    /// March this frame's clouds into their target (the scene's group 0 is `view_b`).
+    /// March this frame's clouds (with `march` what is due, then with `pipeline`) into their target
+    /// (the scene's group 0 is `view_b`).
     pub(crate) fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         work: &CloudWork,
+        march: &wgpu::RenderPipeline,
         pipeline: &wgpu::RenderPipeline,
         view_b: &wgpu::BindGroup,
         profiler: &crate::timing::Profiler,
     ) {
-        let stamp = profiler.pass("clouds");
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("clouds"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &self.targets[work.into].view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: stamp.as_ref().map(crate::timing::Stamp::render),
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, view_b, &[0]);
-        pass.set_bind_group(1, &self.groups[1 - work.into], &[]);
-        pass.draw(0..3, 0..1);
-        profiler.draw(1, 1);
+        let mut draw = |label, into: &Tex, pipeline, group| {
+            let stamp = profiler.pass(label);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &into.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: stamp.as_ref().map(crate::timing::Stamp::render),
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, view_b, &[0]);
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(0..3, 0..1);
+            profiler.draw(1, 1);
+        };
+        if !work.all {
+            draw("cloud march", &self.marched, march, &self.march_group);
+        }
+        draw("clouds", &self.targets[work.into], pipeline, &self.groups[1 - work.into]);
     }
 
     /// What the sky reads this frame's clouds with (its group 1).

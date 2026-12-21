@@ -28,9 +28,9 @@
 use std::ops::Range;
 
 use integra_math::hash::Fnv64;
-use integra_math::vec::dot;
+use integra_math::vec::{dot, sub};
 
-use crate::{Instance, InstanceBuffer, MeshInstance, SWAY_MARGIN, Shading};
+use crate::{Handover, Instance, InstanceBuffer, MeshInstance, SWAY_MARGIN, Shading};
 
 /// A world-space sphere: centre and radius.
 pub(crate) type Sphere = ([f32; 3], f32);
@@ -374,6 +374,8 @@ pub(crate) struct ShapeInstances {
     packed: Vec<Instance>,
     /// Per view, the ranges of the uploaded list it draws.
     pub(crate) ranges: Vec<Vec<Range<u32>>>,
+    /// Whether none of them is in the handover this frame ([`Leaving::hands_over`]).
+    pub(crate) solid: bool,
 }
 
 impl ShapeInstances {
@@ -386,6 +388,7 @@ impl ShapeInstances {
             buckets: Vec::new(),
             packed: Vec::new(),
             ranges: Vec::new(),
+            solid: false,
         }
     }
 
@@ -395,12 +398,15 @@ impl ShapeInstances {
         queue: &wgpu::Queue,
         instances: &[Instance],
         views: &[MeshView],
+        leaving: &Leaving,
     ) {
         self.packed.clear();
         self.buckets.clear();
         let spherical = self.spherical;
         let sphere = |i: &Instance| (i.center, if spherical { i.half[0].abs() } else { dot(i.half, i.half).sqrt() });
         self.cull.cull(instances, sphere, views, u16::MAX, &mut self.packed, &mut self.buckets);
+        self.solid = leaving.handover.to <= 0.0
+            || !instances.iter().any(|i| i.drawn_near() && leaving.hands_over(true, false, sphere(i)));
         self.ranges.resize_with(views.len(), Vec::new);
         for (v, ranges) in self.ranges.iter_mut().enumerate() {
             ranges.clear();
@@ -471,6 +477,62 @@ fn spread(v: u32) -> u32 {
     (x | x << 2) & 0x0924_9249
 }
 
+/// What of a set of instances may be left out of what is drawn of it, pixel by pixel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Fades {
+    /// Some are dissolved ([`MeshInstance::dissolved`]).
+    pub(crate) dissolves: bool,
+    /// Some give way to the picture's subject ([`MeshInstance::giving_way`]).
+    pub(crate) gives_way: bool,
+}
+
+impl Fades {
+    pub(crate) fn of(data: &[MeshInstance]) -> Fades {
+        data.iter().fold(Fades::default(), |f, i| Fades {
+            dissolves: f.dissolves | (i.transform[0][3] != 0.0),
+            gives_way: f.gives_way | (i.transform[1][3] != 0.0),
+        })
+    }
+}
+
+/// Where a frame leaves something out of what fades: round the line kept clear to its subject,
+/// and over its handover's band. What fades but lies clear of both is drawn whole, and drawn as
+/// such it is depth-tested before it is shaded (static_mesh.rs, *Solid draws*).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Leaving {
+    pub(crate) eye: [f32; 3],
+    /// The way kept clear: its far end, its radius (0: none).
+    pub(crate) clearing: [f32; 4],
+    pub(crate) handover: Handover,
+}
+
+impl Leaving {
+    pub(crate) const NOTHING: Leaving = Leaving { eye: [0.0; 3], clearing: [0.0; 4], handover: Handover::NONE };
+    /// Metres by which the CPU's distances may fall short of the shader's.
+    const SLACK: f32 = 0.05;
+
+    /// Whether any of what `sphere` holds, instances that fade as `fades` says, may be left out.
+    pub(crate) fn fades(&self, fades: Fades, (centre, radius): Sphere) -> bool {
+        let [x, y, z, clear] = self.clearing;
+        let gives_way = || {
+            let line = sub([x, y, z], self.eye);
+            let to = sub(centre, self.eye);
+            let along = (dot(to, line) / dot(line, line).max(1e-6)).clamp(0.0, 1.0);
+            let off = sub(to, line.map(|v| v * along));
+            dot(off, off).sqrt() < clear + radius + Leaving::SLACK
+        };
+        fades.dissolves || fades.gives_way && clear > 0.0 && gives_way()
+    }
+
+    /// Whether any of what `sphere` holds is in the handover: drawn `near` only, or a stand-in.
+    pub(crate) fn hands_over(&self, near: bool, stand_in: bool, (centre, radius): Sphere) -> bool {
+        let Handover { from, to } = self.handover;
+        let away = (centre[0] - self.eye[0]).hypot(centre[2] - self.eye[2]);
+        let reach = radius + Leaving::SLACK;
+        to > 0.0 && (near && away + reach > from || stand_in && away - reach < to)
+    }
+}
+
 /// A placement set's instances as culling keeps them: in Morton order over the set's bounds, cut
 /// into clusters (see the module docs), addressed by the caller's indices.
 pub struct InstanceSet {
@@ -481,8 +543,13 @@ pub struct InstanceSet {
     /// The mesh's sphere (centre in mesh space, radius).
     pub(crate) local_bounds: Sphere,
     bounds: Vec<Sphere>,
-    root: Sphere,
+    pub(crate) root: Sphere,
     pub(crate) clusters: Vec<Cluster>,
+    /// Whether any of them is dissolved ([`MeshInstance::dissolved`]), or gives way to the
+    /// subject ([`MeshInstance::giving_way`]).
+    pub(crate) fades: Fades,
+    /// The greatest radius an instance's sphere has had since they were all replaced, metres.
+    pub(crate) largest: f32,
 }
 
 impl InstanceSet {
@@ -502,6 +569,8 @@ impl InstanceSet {
             bounds: Vec::new(),
             root: ([0.0; 3], 0.0),
             clusters: Vec::new(),
+            fades: Fades::default(),
+            largest: 0.0,
         };
         set.replace(data);
         set
@@ -513,10 +582,12 @@ impl InstanceSet {
         let order = morton_order(&centres);
         self.data.clear();
         self.data.extend(order.iter().map(|&k| data[k as usize]));
+        self.fades = Fades::of(data);
         self.slot = slots(&order);
         self.bounds.clear();
         self.bounds.extend(self.data.iter().map(|i| instance_sphere(i, self.local_bounds)));
         (self.clusters, self.root) = clusters(&self.bounds);
+        self.largest = self.bounds.iter().fold(0.0, |most, b| most.max(b.1));
     }
 
     pub fn len(&self) -> usize {
@@ -544,6 +615,7 @@ impl InstanceSet {
     /// Write `data` over the caller's instances from `first` on; `runs` is given the stored
     /// ranges that changed (sorted, adjacent ones joined).
     pub(crate) fn write(&mut self, first: usize, data: &[MeshInstance], runs: &mut Vec<Range<u32>>) {
+        let before = self.fades;
         // Full-set rewrite fast path (`write_mesh_instances(set, 0, all)`): avoids allocating and
         // O(N log N) sorting a permutation vector just to rediscover `0..len`.
         if first == 0 && data.len() == self.data.len() {
@@ -552,6 +624,7 @@ impl InstanceSet {
                 let at = at as usize;
                 self.data[at] = *d;
                 self.bounds[at] = instance_sphere(d, local);
+                self.largest = self.largest.max(self.bounds[at].1);
             }
             runs.clear();
             if !self.data.is_empty() {
@@ -561,6 +634,7 @@ impl InstanceSet {
                 c.sphere = enclosing(&self.bounds[c.range.start as usize..c.range.end as usize]);
             }
             self.root = enclosing_iter(self.clusters.iter().map(|c| c.sphere));
+            self.fades = Fades::of(data);
             return;
         }
         let mut changed: Vec<u32> = (first..first + data.len()).map(|i| self.slot[i]).collect();
@@ -568,6 +642,7 @@ impl InstanceSet {
             let at = self.slot[first + i] as usize;
             self.data[at] = *d;
             self.bounds[at] = instance_sphere(d, self.local_bounds);
+            self.largest = self.largest.max(self.bounds[at].1);
         }
         changed.sort_unstable();
         runs.clear();
@@ -575,6 +650,8 @@ impl InstanceSet {
             append_range(runs, *at..*at + 1);
         }
         self.root = refit(&mut self.clusters, &self.bounds, &changed);
+        // (What faded before may be what was written over.)
+        self.fades = if before == Fades::default() { Fades::of(data) } else { Fades::of(&self.data) };
     }
 
     /// Plan what each of `views` draws of the set (the renderer's CPU path: `Fallback`, and sets

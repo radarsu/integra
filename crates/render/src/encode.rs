@@ -498,10 +498,12 @@ impl Renderer {
         pass: &mut wgpu::RenderPass<'_>,
         boxes: &crate::RenderPipeline,
         spheres: &crate::RenderPipeline,
+        solid_boxes: Option<&crate::RenderPipeline>,
         view: usize,
     ) {
+        let whole = solid_boxes.filter(|_| self.box_instances.solid).unwrap_or(boxes);
         for (pipeline, mesh, instances) in
-            [(boxes, &self.cube, &self.box_instances), (spheres, &self.sphere, &self.sphere_instances)]
+            [(whole, &self.cube, &self.box_instances), (spheres, &self.sphere, &self.sphere_instances)]
         {
             let ranges = &instances.ranges[view];
             if ranges.is_empty() {
@@ -517,7 +519,9 @@ impl Renderer {
                 pass.draw_indexed(0..mesh.index_count, 0, range.clone());
             }
         }
-        self.box_sets.draw(pass, boxes, &self.cube, view, |triangles, instances| self.profiler.draw(triangles, instances));
+        self.box_sets.draw(pass, boxes, solid_boxes, &self.cube, view, |triangles, instances| {
+            self.profiler.draw(triangles, instances)
+        });
     }
 
     /// The camera's panes of glass: the frame's own, then the retained sets', blended over what
@@ -590,7 +594,7 @@ impl Renderer {
                     cache.clear(&mut pass);
                     pass.set_bind_group(0, &self.view_a, &[((1 + c) as u64 * VIEW_STRIDE) as u32]);
                     if let (Some(boxes), Some(spheres)) = (&p.box_shadow, &p.sphere_shadow) {
-                        self.draw_shapes(&mut pass, boxes, spheres, 1 + c);
+                        self.draw_shapes(&mut pass, boxes, spheres, None, 1 + c);
                     }
                     self.draw_mesh_layer(&mut pass, Pass::Shadow, 1 + c, Layer::Static);
                 }
@@ -605,6 +609,10 @@ impl Renderer {
                         if let (true, Some(cache)) = (kept, cache) {
                             cache.clear(&mut pass);
                         }
+                        // Drawn for this frame alone: no more of it than is looked up.
+                        let [x0, y0, x1, y1] = plan.receivers[c];
+                        let (x, y) = corner(c);
+                        pass.set_scissor_rect(x + x0, y + y0, x1 - x0, y1 - y0);
                         Layer::All
                     }
                     (TileWork::Refill, Some(cache)) => {
@@ -626,7 +634,7 @@ impl Renderer {
                 };
                 pass.set_bind_group(0, &self.view_a, &[((1 + c) as u64 * VIEW_STRIDE) as u32]);
                 if let (Layer::All, Some(boxes), Some(spheres)) = (layer, &p.box_shadow, &p.sphere_shadow) {
-                    self.draw_shapes(&mut pass, boxes, spheres, 1 + c);
+                    self.draw_shapes(&mut pass, boxes, spheres, None, 1 + c);
                 }
                 self.draw_mesh_layer(&mut pass, Pass::Shadow, 1 + c, layer);
                 self.draw_shattered(&mut pass, Pass::Shadow, 1 + c);
@@ -660,7 +668,7 @@ impl Renderer {
             });
             pass.set_bind_group(0, &self.view_a, &[(SHELTER_SLOT as u64 * VIEW_STRIDE) as u32]);
             if let (Some(boxes), Some(spheres)) = (&p.box_shadow, &p.sphere_shadow) {
-                self.draw_shapes(&mut pass, boxes, spheres, list);
+                self.draw_shapes(&mut pass, boxes, spheres, None, list);
             }
             self.draw_meshes(&mut pass, Pass::Shadow, list);
         }
@@ -689,7 +697,7 @@ impl Renderer {
                 pass.set_scissor_rect(x, y, side, side);
                 pass.set_bind_group(0, &self.view_a, &[((HERO_SLOT + i) as u64 * VIEW_STRIDE) as u32]);
                 if let (Some(boxes), Some(spheres)) = (&p.box_shadow, &p.sphere_shadow) {
-                    self.draw_shapes(&mut pass, boxes, spheres, list);
+                    self.draw_shapes(&mut pass, boxes, spheres, None, list);
                 }
                 self.draw_meshes(&mut pass, Pass::Shadow, list);
                 self.draw_shattered(&mut pass, Pass::Shadow, list);
@@ -733,7 +741,7 @@ impl Renderer {
                 });
                 pass.set_bind_group(0, &self.view_a, &[0]);
                 if let (Some(boxes), Some(spheres)) = (&p.box_pre, &p.sphere_pre) {
-                    self.draw_shapes(&mut pass, boxes, spheres, 0);
+                    self.draw_shapes(&mut pass, boxes, spheres, None, 0);
                 }
                 self.draw_meshes(&mut pass, Pass::Prepass, self.meshes.prepass_view());
                 self.draw_shattered(&mut pass, Pass::Prepass, 0);
@@ -783,8 +791,10 @@ impl Renderer {
 
         // The sky's clouds at half resolution, partly carried over from the frame before
         // (clouds.rs), for the sky to draw over.
-        if let (Some(work), Some(clouds), Some(pipeline)) = (&plan.clouds, &t.clouds, &p.cloud_march) {
-            clouds.encode(encoder, work, pipeline, &t.view_b, &self.profiler);
+        if let (Some(work), Some(clouds), Some(march), Some(pipeline)) =
+            (&plan.clouds, &t.clouds, &p.cloud_march, &p.clouds)
+        {
+            clouds.encode(encoder, work, march, pipeline, &t.view_b, &self.profiler);
         }
 
         // 3. The scene, in HDR. Water over the scene's copy (`water`) ends it before the water,
@@ -836,7 +846,7 @@ impl Renderer {
                     pass.set_bind_group(0, &t.view_b, &[0]);
                 }
             }
-            self.draw_shapes(&mut pass, &p.box_main, &p.sphere_main, 0);
+            self.draw_shapes(&mut pass, &p.box_main, &p.sphere_main, Some(&p.box_solid), 0);
             let opaque = p.mesh_passes(Pass::Opaque { clear: plan.clear_surface });
             self.count_meshes(&opaque, 0);
             if self.meshes.draw_main(&mut pass, &opaque) {

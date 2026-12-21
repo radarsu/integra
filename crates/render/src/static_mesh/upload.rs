@@ -64,6 +64,8 @@ impl StaticMeshes {
             sways: Vec::new(),
             windy: false,
             rigid: 0,
+            leaving: Leaving::NOTHING,
+            handed: std::collections::HashMap::new(),
             bounds: Vec::new(),
             merge_sources: Vec::new(),
             sources: Vec::new(),
@@ -155,6 +157,11 @@ impl StaticMeshes {
             false => bytemuck::cast_slice(vertices).to_vec(),
         };
         let mesh = Mesh::new(device, queue, "built mesh", &bytes, indices);
+        let has = |bit: u32| vertices.iter().any(|v| v.dressing & bit != 0);
+        let handed = [has(BuiltVertex::NEAR), has(BuiltVertex::STAND_IN)];
+        if handed != [false; 2] {
+            self.handed.insert(self.meshes.len(), handed);
+        }
         self.meshes.push(Some((mesh, Shading::Built)));
         self.sources.push(Some(MeshSource::Bytes { label: "built mesh", vertices: bytes, indices: indices.to_vec() }));
         self.sways.push(false);
@@ -203,6 +210,8 @@ impl StaticMeshes {
         assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
         let maps = self.maps.get(maps.0)?.as_ref()?;
         let (sampler, views) = (maps.sampler.clone(), maps.views.clone());
+        let welded = weld::weld(vertices, indices);
+        let (vertices, indices) = welded.as_ref().map_or((vertices, indices), |(v, i)| (v.as_slice(), i.as_slice()));
         let (mesh, decode, error) = if self.packed_vertices {
             let (packed, decode) = packed::textured(vertices);
             (Mesh::new(device, queue, "textured mesh", &packed, indices), decode, decode.position_error())
@@ -422,6 +431,7 @@ impl StaticMeshes {
             }
             self.merge_sources[mesh.0] = None;
             self.sources[mesh.0] = None;
+            self.handed.remove(&mesh.0);
         }
         // A set goes with its mesh; an LOD set with the last of its meshes (one whose levels draw
         // none goes only when released).
@@ -640,6 +650,7 @@ impl StaticMeshes {
             self.sources.push(source.filter(|_| kept));
         }
         (self.sways, self.bounds, self.merge_sources) = (lost.sways, lost.bounds, lost.merge_sources);
+        self.handed = lost.handed;
         // Surface maps are not kept: every one is lost, its id never handed out again.
         self.maps = (0..lost.maps.len()).map(|_| None).collect();
         let storage = self.culling.is_some();

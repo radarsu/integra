@@ -20,7 +20,13 @@ For a paired comparison against `4c21d953b9790288758e5614f82d121446e98350`, buil
 bash scripts/bench/gzf/build.sh /path/to/audit/repro /tmp/gzf-chunks --since-chunks
 ```
 
-Use the inputs described below and run these commands from the copied `gzf-chunks` folder. Each replays the baseline, the working renderer twice, then the baseline again. Use `--pair` for the lighter analysis and `--full` for the full analysis. The analyzer recognizes the chunk baseline by its midpoint probes and compares the lighter geometry and passes directly against it.
+To compare against any later revision instead, name it. The working renderer is told which of the port's materials are opaque (`opaque.mjs`) if it tells opaque draws apart, and so is a baseline that does.
+
+```sh
+bash scripts/bench/gzf/build.sh /path/to/audit/repro /tmp/gzf-since --since 80e1fc3
+```
+
+Use the inputs described below and run these commands from the copied folder. Each replays the baseline, the working renderer twice, then the baseline again. Use `--pair` for the lighter analysis and `--full` for the full analysis. The analyzer recognizes the chunk baseline by its midpoint probes. A renderer may submit other draws than its baseline (casters left out, depth drawn first), so each is held to the draws and triangles of its own first run.
 
 ```powershell
 pwsh -NoProfile -File .\run.ps1 -Out chunks-light -SinceChunks
@@ -73,9 +79,9 @@ node scripts/bench/gzf/analyze.mjs /path/to/full-01/stats --full > full.json
 node scripts/bench/gzf/analyze.mjs /path/to/audit --audit > pacing.json
 ```
 
-The analyzer checks the settings, midpoint resolution, pose sequence, all offscreen GPU samples, per-frame geometry against the corresponding baseline, and rounded per-pass counts per shot. It checks that only the prepass disappears between old and gate. It also checks for grouped draws and compares RGBA8 hashes at the quarter, half and three-quarter poses of each shot's unmeasured pass. It requires a `DIFF` line at each of those poses. The four values are the number of changed RGB pixels, pixels with a channel error above two, maximum absolute channel error and total absolute error. Pixel mismatches yield a nonzero exit even when the JSON summary was written. A matching sample set establishes agreement at those poses only. Windowed runs omit readback.
+The analyzer checks the settings, midpoint resolution, pose sequence, all offscreen GPU samples, per-frame geometry against the corresponding baseline, and rounded per-pass counts per shot. It checks that only the prepass disappears between old and gate. It also checks for grouped draws and compares RGBA8 hashes at the quarter, half and three-quarter poses of each shot's unmeasured pass. It requires a `DIFF` line at each of those poses. The four values are the number of changed RGB pixels, pixels with a channel error above two, maximum absolute channel error and total absolute error. Pixel mismatches yield a nonzero exit even when the JSON summary was written. Up to `80e1fc3` the renderer could leave out a tree at the right or bottom edge of the picture (its depth pyramid was read past its last texel), so Muzeum and Panorama differ from such a baseline by design: compare those against the working renderer's own first run. A matching sample set establishes agreement at those poses only. Windowed runs omit readback.
 
-In `--full` mode the analyzer requires identical logical draw counts per frame and the same shot and pass names. It reports how many frames have different triangle counts. The grove uses asynchronous GPU culling, so those counts can reflect different earlier frames. Review `geometryChanges` alongside the images. Full mode still requires every GPU sample and matching image hashes.
+In `--full` mode the analyzer requires each renderer's logical draw counts to repeat per frame, and the same shot and pass names. It reports how many frames have different triangle counts. The grove uses asynchronous GPU culling, so those counts can reflect different earlier frames. Review `geometryChanges` alongside the images. Full mode still requires every GPU sample and matching image hashes.
 
 Each interval runs from the preceding render end to this render end, including any explicit wait. CPU work includes mesh preparation (`prepareMs`) and excludes acquisition, presentation and explicit waits. GPU time sums timestamped passes and excludes gaps. The three times overlap. Draw counts describe logical draws before adjacent index ranges are joined. `CHUNKS` shows the number of runs and the logical draws they contain across prepared views at a shot's midpoint. A run can become one direct draw or a multi-draw with several indirect commands. Use `gpu.csv` and `times.txt` to check changing clock and power conditions. The analyzer keeps every interval in wall time and reports the subset below 100 ms separately for diagnosis. Stall spacing excludes shot transitions.
 

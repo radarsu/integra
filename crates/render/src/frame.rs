@@ -178,6 +178,11 @@ impl Instance {
         Instance { pattern: self.pattern | INSTANCE_NEAR, ..self }
     }
 
+    /// Whether it is drawn near only ([`Instance::near`]).
+    pub(crate) fn drawn_near(&self) -> bool {
+        self.pattern & INSTANCE_NEAR != 0
+    }
+
     /// A lamp lit at every hour (a room's): its glow (an emissive of at least 1) is as bright by
     /// day as by night, where a lamp's is dark until [`Lighting::lamps`](crate::Lighting::lamps)
     /// lights it.

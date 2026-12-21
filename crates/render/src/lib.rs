@@ -66,7 +66,8 @@
 //!                  in a compute pass; every pass below reads its skinned vertices
 //! shadow atlas  ── sun's cascaded shadow maps (up to 4, stable: texel-snapped spheres, the far
 //!                  ones held while the view stays in them); static casters kept in a cache of
-//!                  their own, restored where needed, moving ones drawn over them
+//!                  their own, restored where needed, moving ones drawn over them; one drawn for
+//!                  this frame alone, no more of it than the frame looks up (`shadow::Receivers`)
 //! shelter map   ── (weather only, made when it first falls) the opaque scene around the camera
 //!                  seen from straight above
 //! hero shadows  ── (High, `Settings::hero_shadows`) a few lamps' views, a tile of a small atlas
@@ -76,9 +77,11 @@
 //! clouds        ── (High, `Settings::cloud_reuse`) the sky's clouds marched at half resolution,
 //!                  a quarter of its pixels a frame on a 2×2 schedule, the rest carried over from
 //!                  the frame before where the camera's turn moved them (`clouds`)
-//! scene (HDR)   ── first the ground's and the foliage's depth alone (`Settings::depth_first`),
-//!                  then static meshes solid occluders first and the ground last, each shaded
-//!                  only where nothing nearer hides it;
+//! scene (HDR)   ── first the ground's, the foliage's and solid scans' depth alone
+//!                  (`Settings::depth_first`), then static meshes solid occluders first and the
+//!                  ground last, each shaded only where nothing nearer hides it: what leaves out
+//!                  no fragment through pipelines that cannot (`static_mesh`, *Solid draws*), and
+//!                  (High, natively) a page's chunks only where the prepass does not hide them;
 //!                  physically based shading (GGX, Burley, wrapped subsurface, sheen, strands),
 //!                  sky light from spherical harmonics + prefiltered sky reflections, local
 //!                  lights (their cluster's at High, hero shadows), fog (and the veil of a cloud
@@ -622,6 +625,11 @@ pub struct Renderer {
     shadow_cache: Option<shadow_cache::ShadowCache>,
     /// The cascades last drawn with, held while they can be (`Settings::shadow_stagger`).
     held_cascades: shadow::Held,
+    /// The projections of the last frame's cascades: one that stayed put may be kept.
+    last_cascades: Vec<Mat4>,
+    /// Draw every cascade whole, whatever of it is looked up.
+    #[cfg(test)]
+    pub(crate) whole_cascades: bool,
     /// Compute skinning (`High`, `Settings::compute_skinning`).
     skin: Option<skinning::ComputeSkin>,
     /// What is overhead, seen from above (`weather`): a depth map [`Renderer::shelter_size`]
@@ -991,6 +999,9 @@ impl Renderer {
             leaf_cards_ready: prewarm,
             shadow_cache,
             held_cascades: shadow::Held::default(),
+            last_cascades: Vec::new(),
+            #[cfg(test)]
+            whole_cascades: false,
             skin,
             shadow_atlas,
             shelter,

@@ -100,10 +100,15 @@ and everything written for a tier may use what it promises without checking agai
   cached and restored, moving casters drawn over it every frame, bit for bit what drawing all of
   them gives, but that a cascade whose slice begins past `SWAY_SHADOWS` draws what sways as it
   stands (so in the wind a wood's far trees stay in its static layer); hero shadow tiles are kept while their lamp and casters stand still; far cascades
-  are held while the view stays in them (`Settings::shadow_stagger`). Static mesh vertices are
+  are held while the view stays in them (`Settings::shadow_stagger`). A cascade drawn for one
+  frame alone is cut down to what that frame looks up of it (`shadow::Receivers`). Static mesh vertices are
   packed at upload (`Settings::packed_vertices`, fixed when the renderer is built;
   `crates/render/src/packed.rs`). Each of these switches, and the two above, can be turned off
   from the page's URL (`?shadow_cache=off`, ...: `Settings::with_switches`) to time it.
+- **What cannot be left out is depth-tested first.** Dissolving, giving way and handing over discard
+  fragments, and a shader that may discard and writes depth is tested only after it has run. Each
+  camera draw of which nothing is left out this frame uses a pipeline compiled without the
+  discards (`crates/render/src/static_mesh.rs`, *Solid draws*), on every tier.
 - **Local lights are clustered at `High`.** A frame hands the renderer any number of lights
   (`Effects::lights`, plain point lights; `Effects::lamps`, `Lamp`s that stay: a cone, a paper
   lantern's shape, a seeded flicker, a hero shadow asked for; `crates/render/src/lights.rs`).

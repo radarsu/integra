@@ -295,7 +295,8 @@ mod tests {
         let vertex = MeshVertex::zeroed();
         let mesh = renderer.upload_mesh(&[vertex; 3], &[0, 1, 2], Shading::Stone);
         let uploaded = renderer.gpu_memory().part(GpuUse::Meshes).buffer_bytes;
-        let added = 3 * renderer.meshes.vertex_bytes() as u64 + 3 * 4;
+        // (Three 16-bit indices, padded to a whole word.)
+        let added = 3 * renderer.meshes.vertex_bytes() as u64 + 8;
         assert_eq!(uploaded, before.part(GpuUse::Meshes).buffer_bytes + added);
         renderer.remove_mesh(mesh);
         assert_eq!(renderer.gpu_memory(), before, "removed, the mesh holds nothing");

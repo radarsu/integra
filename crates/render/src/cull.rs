@@ -25,6 +25,10 @@
 //!   rejected cluster loads no instance transforms; wholly contained clusters skip their
 //!   members' plane tests. Intersecting clusters keep individual tests, including each local
 //!   light's angular cutoff. Smaller sets use individual tests directly.
+//! - **Chunks of pages** (static_mesh/chunks.rs) are culled to each view's frustum on the CPU, and
+//!   drawn by multi-draws of one command a chunk. Where this frame's pyramid is built, the
+//!   camera's commands are tested against it too (`cs_chunks`, by each chunk's box), and those of
+//!   hidden chunks draw nothing. They never ask for the prepass themselves.
 //! - **What it writes.** Per set and slot, a run of the output buffer as long as the set (so no
 //!   view can overflow its run) and one `DrawIndexedIndirect`, whose instance count the survivors
 //!   add to; the draw reads its run as its instance buffer. The arguments are reset from a
@@ -292,11 +296,15 @@ pub(crate) struct Culling {
     hiz_module: std::cell::OnceCell<wgpu::ShaderModule>,
     frustum: [std::cell::OnceCell<wgpu::ComputePipeline>; 2],
     main: [std::cell::OnceCell<wgpu::ComputePipeline>; 2],
+    chunks: std::cell::OnceCell<wgpu::ComputePipeline>,
     hiz_first: std::cell::OnceCell<wgpu::ComputePipeline>,
     hiz_down: std::cell::OnceCell<wgpu::ComputePipeline>,
     shared_layout: wgpu::BindGroupLayout,
     input_layout: wgpu::BindGroupLayout,
     hiz_layout: wgpu::BindGroupLayout,
+    chunk_layout: wgpu::BindGroupLayout,
+    /// Chunks are tested against this frame's pyramid ([`Culling::chunk_group`]).
+    tests_chunks: bool,
     views: wgpu::Buffer,
     params: wgpu::Buffer,
     params_capacity: usize,
@@ -450,6 +458,8 @@ impl Culling {
                 },
             ],
         );
+        let chunk_layout =
+            layout("chunk cull", &[uniform(0, false), depth_texture(3, false), storage(6, true), storage(7, false)]);
         let empty = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("empty depth pyramid"),
@@ -468,6 +478,7 @@ impl Culling {
             pending: None,
             cull_module: std::cell::OnceCell::new(),
             hiz_module: std::cell::OnceCell::new(),
+            chunks: std::cell::OnceCell::new(),
             frustum: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
             main: [std::cell::OnceCell::new(), std::cell::OnceCell::new()],
             hiz_first: std::cell::OnceCell::new(),
@@ -514,7 +525,47 @@ impl Culling {
             shared_layout,
             input_layout,
             hiz_layout,
+            chunk_layout,
+            tests_chunks: false,
         }
+    }
+
+    /// Whether chunks are tested against the pyramid this frame: `drawn`, where the frame has
+    /// chunks and draws a prepass. Said before [`Culling::finish`].
+    pub(crate) fn test_chunks(&mut self, drawn: bool) -> bool {
+        self.tests_chunks = drawn && self.hiz.is_some() && self.camera.is_some_and(|c| c.occlusion);
+        self.tests_chunks
+    }
+
+    /// What tests the chunks `chunks` (cull.wgsl `Chunks`) binds, writing into their `commands`; with the
+    /// pyramid it was made over, as long as which it holds.
+    pub(crate) fn chunk_group(
+        &self,
+        chunks: &wgpu::Buffer,
+        commands: &wgpu::Buffer,
+    ) -> Option<(wgpu::TextureView, wgpu::BindGroup)> {
+        let hiz = &self.hiz.as_ref()?.all;
+        let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("chunk cull"),
+            layout: &self.chunk_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: self.views.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(hiz) },
+                wgpu::BindGroupEntry { binding: 6, resource: chunks.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 7, resource: commands.as_entire_binding() },
+            ],
+        });
+        Some((hiz.clone(), group))
+    }
+
+    /// Whether the pyramid is still the one `view` sees.
+    pub(crate) fn pyramid_is(&self, view: &wgpu::TextureView) -> bool {
+        self.hiz.as_ref().is_some_and(|h| h.all == *view)
+    }
+
+    fn chunk_pipeline(&self) -> &wgpu::ComputePipeline {
+        self.chunks
+            .get_or_init(|| self.compute_pipeline(self.cull_shader(), &[Some(&self.chunk_layout)], "cs_chunks", &[]))
     }
 
     fn compute_pipeline(
@@ -546,6 +597,7 @@ impl Culling {
         }
         self.hiz_first_pipeline();
         self.hiz_down_pipeline();
+        self.chunk_pipeline();
     }
 
     fn cull_shader(&self) -> &wgpu::ShaderModule {
@@ -694,7 +746,7 @@ impl Culling {
         views: &[crate::visibility::MeshView],
         margin: f32,
     ) {
-        if self.sets.is_empty() {
+        if self.sets.is_empty() && !self.tests_chunks {
             return;
         }
         let mut grown = false;
@@ -788,7 +840,9 @@ impl Culling {
             uniform.previous = [previous.scale[0], previous.scale[1], 1.0, 1.0];
         }
         uploads::write_buffer(queue, &self.views, 0, bytemuck::bytes_of(&uniform));
-        self.reserve();
+        if !self.sets.is_empty() {
+            self.reserve();
+        }
     }
 
     fn rebind(&mut self, device: &wgpu::Device) {
@@ -927,14 +981,16 @@ impl Culling {
     }
 
     /// The camera's slot, after the prepass (whose depth `occlusion` says the pyramid is to be
-    /// built from first); then the arguments are copied for reading back.
+    /// built from first), and the camera's chunks (their group, and how many); then the arguments
+    /// are copied for reading back.
     pub(crate) fn encode_main(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         profiler: &crate::timing::Profiler,
         occlusion: bool,
+        chunks: Option<(&wgpu::BindGroup, u32)>,
     ) {
-        if self.sets.is_empty() {
+        if self.sets.is_empty() && chunks.is_none() {
             return;
         }
         let stamp = profiler.pass("cull");
@@ -950,6 +1006,11 @@ impl Culling {
                 }
             }
             self.dispatch(&mut pass, true);
+            if let Some((group, count)) = chunks {
+                pass.set_pipeline(self.chunk_pipeline());
+                pass.set_bind_group(0, group, &[]);
+                pass.dispatch_workgroups(count.div_ceil(WORKGROUP), 1, 1);
+            }
         }
         if let Some(readback) = self.pending.map(|i| &self.readbacks[i]) {
             let bytes = self.args_used as u64 * ARGS_BYTES;

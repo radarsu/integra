@@ -205,3 +205,95 @@ fn far_cascades_keep_what_sways_in_the_wind() {
     assert!(both.iter().all(|&t| t > 0), "the near plants sway, drawn every frame: {both:?}");
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }
+
+/// A cascade drawn for one frame is cut down to what that frame looks up of it
+/// (`shadow::Receivers`): the picture is what drawing the whole of every cascade gives, byte for
+/// byte, with a camera that turns and walks, casters beside, before and behind the picture, and
+/// what is lit at a point off the picture along its edges (puffs of either kind, an impostor).
+#[test]
+fn cascades_cut_down_to_what_is_looked_up_draw_the_same_picture() {
+    let settings = Settings { shadow_resolution: 256, image_samples: 1, shadow_stagger: true, ..Settings::default() };
+    let ground = [Instance::new([0.0, -0.05, 0.0], [60.0, 0.05, 60.0], [0.5, 0.5, 0.45])];
+    let mut lighting = Lighting { shadow_distance: 60.0, ..Lighting::default() };
+    lighting.sun.direction = [0.5, 0.35, 0.3];
+    let mut runs: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut triangles = [0u64; 2];
+    for whole in [true, false] {
+        let Ok(mut renderer) = pollster::block_on(Renderer::headless(160, 96, settings)) else {
+            return eprintln!("skipped: no adapter");
+        };
+        renderer.capture_errors();
+        renderer.whole_cascades = whole;
+        let stone = cube_mesh(&mut renderer, Shading::Stone);
+        // Each a set of its own, so what each cascade leaves out shows in what it draws.
+        let pillars: Vec<MeshInstancesId> = (0..100)
+            .map(|i| {
+                let (x, z) = ((i % 10) as f32 * 5.0 - 22.0, (i / 10) as f32 * 5.0 - 24.0);
+                let mut pillar = placed(x, 1.0, z);
+                pillar.transform[1][1] = 2.5;
+                renderer.upload_mesh_instances(stone, &[pillar])
+            })
+            .collect();
+        let impostor = renderer.bake_impostor(&[stone]).expect("every tier bakes impostors");
+        let model = ball(&mut renderer);
+        let mut images = Vec::new();
+        for k in 0..8 {
+            let (turn, walk) = (k as f32 * 0.35, k as f32 * 0.9);
+            let forward = [turn.sin(), -0.12, -turn.cos()];
+            let eye = [walk - 3.0, 1.7, 4.0 - walk];
+            let ahead = |metres: f32, right: f32, up: f32| {
+                let at = |i: usize, side: f32| eye[i] + forward[i] * metres + side * right;
+                [at(0, turn.cos()), at(1, 0.0) + up, at(2, turn.sin())]
+            };
+            let camera = Camera { eye, target: ahead(1.0, 0.0, 0.0), fov_y: 0.9, near: 0.1, far: 90.0, up: Camera::UP };
+            let mut transform = IDENTITY;
+            transform[3][..3].copy_from_slice(&ahead(6.0, -3.0, -1.5));
+            let models = [ModelInstance {
+                model,
+                transform,
+                bones: Shared::EMPTY,
+                tints: Tints::NONE,
+                cloth: Shared::EMPTY,
+                flash: ModelInstance::NO_FLASH,
+                dissolve: ModelInstance::SOLID,
+            }];
+            // Their centres either side of the picture's edges, near and far.
+            let edge = |metres: f32| metres * (0.45f32).tan() * 160.0 / 96.0;
+            let grey = [0.6; 3];
+            let particles = [
+                Particle::new(ahead(3.0, edge(3.0) + 0.3, 0.0), 0.8, grey, 0.8, Sprite::Puff),
+                Particle::new(ahead(14.0, -edge(14.0) - 0.8, 0.0), 1.6, grey, 0.8, Sprite::Puff),
+            ];
+            let puffs = [EffectParticle::new(EffectSprite::Smoke, ahead(8.0, edge(8.0) + 0.5, 0.0), 1.2, grey)];
+            let effects = Effects { particles: &puffs, ..Effects::NONE };
+            let far = ahead(20.0, edge(20.0), 0.0);
+            let card = [placed(far[0], 1.0, far[2])];
+            let mut batches: Vec<MeshBatch> = pillars.iter().map(|&id| MeshBatch::Retained(id)).collect();
+            // (An impostor of no known distance asks for whole cascades: only on some frames.)
+            if k % 4 == 3 {
+                batches.push(MeshBatch::Transient { mesh: impostor, instances: &card });
+            }
+            let frame = Frame {
+                camera,
+                boxes: &ground,
+                models: &models,
+                meshes: &batches,
+                particles: &particles,
+                effects,
+                lighting,
+                ..frame(&[])
+            };
+            renderer.draw(&frame).expect("draws");
+            images.push(renderer.read_image().expect("reads back"));
+            let shadows = renderer.frame_stats().passes.iter().find(|p| p.pass == "shadows").map_or(0, |p| p.triangles);
+            triangles[usize::from(whole)] += shadows;
+        }
+        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+        runs.push(images);
+    }
+    for (k, (all, cut)) in runs[0].iter().zip(&runs[1]).enumerate() {
+        assert!(all == cut, "frame {k}: differs by {}", mean_difference(all, cut));
+    }
+    // (The far cascades are held, and drawn whole.)
+    assert!(triangles[0] * 20 < triangles[1] * 19, "casters are left out: {triangles:?}");
+}

@@ -122,6 +122,11 @@ fn vs_mesh(raw: MeshIn) -> MeshOut {
 @vertex fn vs_textured(raw: TexturedIn) -> MeshOut {
     return mesh_out(textured_in(raw));
 }
+// Its depth alone, drawn first in the scene pass (solid draws only, static_mesh.rs): at the very
+// depth `vs_textured` puts it.
+@vertex fn vs_textured_first(raw: TexturedIn) -> @builtin(position) @invariant vec4<f32> {
+    return mesh_out(textured_in(raw)).clip;
+}
 @vertex fn vs_textured_shadow(raw: TexturedIn) -> @builtin(position) vec4<f32> {
     return view.view_proj * vec4<f32>(mesh_world(textured_in(raw)), 1.0);
 }
@@ -294,8 +299,9 @@ fn finish_weathered(surface: Surface, world: vec3<f32>, pixel: vec2<f32>, porous
     }
     let s = weathered(surface, world, porous, holds);
     let depth = view_depth(world);
-    let ao = screen_ao(pixel, depth);
-    let shadow = sun_shadow(world, s.geometric, depth) * contact_shadow(pixel, depth);
+    let hidden = surface_occlusion(pixel, depth);
+    let ao = hidden.x;
+    let shadow = sun_shadow(world, s.geometric, depth) * hidden.y;
     return encode_hdr(apply_fog(shade_surface(s, world, ao, shadow), world));
 }
 
@@ -335,6 +341,9 @@ fn in_the_way(world: vec3<f32>) -> f32 {
 // (`MeshInstance::dissolved`), and what of it gives way to the subject (`in_the_way`), through
 // the one ordered dither.
 fn mesh_gone(in: MeshOut) -> bool {
+    if (SOLID) {
+        return false;
+    }
     return dissolved(in.clip.xy, max(in.dissolve, in.gives_way * in_the_way(in.world)));
 }
 

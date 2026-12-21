@@ -27,7 +27,7 @@ use std::ops::Range;
 use integra_math::hash::Fnv64;
 use integra_math::vec::dot;
 
-use crate::visibility::{Cluster, MeshView, Sphere, cluster_ranges, clusters, morton_order, refit, slots};
+use crate::visibility::{Cluster, Leaving, MeshView, Sphere, cluster_ranges, clusters, morton_order, refit, slots};
 use crate::{Instance, InstanceBuffer, MAX_DIRECT_RANGES, uploads};
 
 /// A retained box set ([`crate::Renderer::upload_boxes`]). Removed explicitly; never reused.
@@ -54,6 +54,8 @@ struct Part {
     bounds: Vec<Sphere>,
     clusters: Vec<Cluster>,
     root: Sphere,
+    /// Whether any is drawn near only ([`Instance::near`]).
+    near: bool,
     gpu: InstanceBuffer<Instance>,
     views: Vec<Vec<Range<u32>>>,
 }
@@ -68,7 +70,8 @@ impl Part {
         let (clusters, root) = clusters(&bounds);
         let mut gpu = sized(device, label, data.len());
         gpu.upload(device, queue, &data);
-        (Part { data, bounds, clusters, root, gpu, views: Vec::new() }, order)
+        let near = data.iter().any(Instance::drawn_near);
+        (Part { data, bounds, clusters, root, near, gpu, views: Vec::new() }, order)
     }
 
     /// Write `changed` (stored indices, sorted, their boxes already in `data`) to the GPU in the
@@ -78,6 +81,7 @@ impl Part {
             return;
         }
         self.root = refit(&mut self.clusters, &self.bounds, changed);
+        self.near = self.data.iter().any(Instance::drawn_near);
         let mut runs: Vec<Range<u32>> = Vec::new();
         for &at in changed {
             match runs.last_mut() {
@@ -295,8 +299,9 @@ fn sized(device: &wgpu::Device, label: &'static str, count: usize) -> InstanceBu
 #[derive(Default)]
 pub(crate) struct BoxSets {
     sets: Vec<Option<BoxSet>>,
-    /// The sets this frame draws, in the frame's order (those still held).
-    frame: Vec<usize>,
+    /// The sets this frame draws, in the frame's order (those still held), and whether none of a
+    /// set's boxes is in the frame's handover ([`Leaving::hands_over`]).
+    frame: Vec<(usize, bool)>,
     /// Bumped by every change to any set: a frame of retained things only is drawn again from
     /// it only while it stands (`Renderer::scene_key`).
     pub(crate) revision: u64,
@@ -312,7 +317,7 @@ impl BoxSets {
     }
 
     /// Plan what each of `views` draws of each of the frame's sets `ids`.
-    pub(crate) fn prepare(&mut self, ids: &[BoxSetId], views: &[MeshView]) {
+    pub(crate) fn prepare(&mut self, ids: &[BoxSetId], views: &[MeshView], leaving: &Leaving) {
         self.frame.clear();
         for id in ids {
             let Some(Some(set)) = self.sets.get_mut(id.0) else { continue };
@@ -320,22 +325,25 @@ impl BoxSets {
                 continue;
             }
             set.prepare(views);
-            self.frame.push(id.0);
+            let boxes = &set.parts[OPAQUE];
+            self.frame.push((id.0, !(boxes.near && leaving.hands_over(true, false, boxes.root))));
         }
     }
 
     /// Draw what view `view` sees of the frame's sets' opaque boxes, with `pipeline` (the pass's
-    /// boxes'), the renderer's box mesh `cube` bound as the boxes' is; `draw` counts each draw
-    /// (its indices' triangles × instances, instances).
+    /// boxes'; `solid` for the sets that leave out no fragment, where the pass has one), the
+    /// renderer's box mesh `cube` bound as the boxes' is; `draw` counts each draw (its indices'
+    /// triangles × instances, instances).
     pub(crate) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         pipeline: &crate::RenderPipeline,
+        solid: Option<&crate::RenderPipeline>,
         cube: &crate::Mesh,
         view: usize,
         draw: impl Fn(u64, u64),
     ) {
-        self.draw_part(pass, pipeline, cube, OPAQUE, view, &draw);
+        self.draw_part(pass, pipeline, solid, cube, OPAQUE, view, &draw);
     }
 
     /// Draw what the camera sees of the frame's sets' glass, with `pipeline` (the glass pass's),
@@ -347,30 +355,35 @@ impl BoxSets {
         cube: &crate::Mesh,
         draw: impl Fn(u64, u64),
     ) {
-        self.draw_part(pass, pipeline, cube, GLASS, 0, &draw);
+        self.draw_part(pass, pipeline, None, cube, GLASS, 0, &draw);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_part(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         pipeline: &crate::RenderPipeline,
+        solid: Option<&crate::RenderPipeline>,
         cube: &crate::Mesh,
         part: usize,
         view: usize,
         draw: &impl Fn(u64, u64),
     ) {
-        let mut bound = false;
-        for &s in &self.frame {
+        let mut bound: Option<&crate::RenderPipeline> = None;
+        for &(s, whole) in &self.frame {
             let Some(set) = self.sets[s].as_ref() else { continue };
             let part = &set.parts[part];
             if !part.drawn_in(view) {
                 continue;
             }
-            if !bound {
-                pass.set_pipeline(pipeline);
+            let pipeline = solid.filter(|_| whole).unwrap_or(pipeline);
+            if bound.is_none() {
                 pass.set_vertex_buffer(0, cube.vertices.slice(..));
                 pass.set_index_buffer(cube.indices.slice(..), wgpu::IndexFormat::Uint16);
-                bound = true;
+            }
+            if bound != Some(pipeline) {
+                pass.set_pipeline(pipeline);
+                bound = Some(pipeline);
             }
             part.draw(pass, cube, view, draw);
         }
@@ -379,7 +392,7 @@ impl BoxSets {
     /// A fingerprint of what view `view` draws of the frame's sets (shadow_cache.rs: what a depth
     /// view of them depends on, their opaque boxes), onto `key`.
     pub(crate) fn view_key(&self, view: usize, key: &mut Fnv64) {
-        for &s in &self.frame {
+        for &(s, _) in &self.frame {
             let Some(set) = self.sets[s].as_ref() else { continue };
             key.write(&(s as u64).to_le_bytes());
             key.write(&set.revision.to_le_bytes());

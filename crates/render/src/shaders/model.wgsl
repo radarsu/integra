@@ -192,8 +192,9 @@ fn fs_model(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) v
     s = soaked(s, in.world, 0.3);
 
     let depth = -(view.view * vec4<f32>(in.world, 1.0)).z;
-    let ao = screen_ao(in.clip.xy, depth);
-    let shadow = sun_shadow(in.world, geometric, depth) * contact_shadow(in.clip.xy, depth);
+    let hidden = surface_occlusion(in.clip.xy, depth);
+    let ao = hidden.x;
+    let shadow = sun_shadow(in.world, geometric, depth) * hidden.y;
     let color = shade_surface(s, in.world, ao, shadow);
     let facing = dot(geometric, normalize(view.eye.xyz - in.world));
     return encode_hdr(apply_fog(hit_flash(color, facing), in.world));

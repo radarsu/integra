@@ -52,7 +52,7 @@ pub struct Settings {
     /// every mesh is uploaded in its format: [`Renderer::change_settings`] leaves it as built.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub packed_vertices: bool,
-    /// The ground's and the foliage's depth drawn first in the scene pass, their colour after it
+    /// The ground's, the foliage's and solid scans' depth drawn first in the scene pass, their colour after it
     /// at equal depth (`Pass::DepthFirst`): the dearest surfaces to shade are then shaded once
     /// a sample, the front leaf of a crown and none of the ground it hides, and whatever they
     /// hide is not shaded at all. The leaves' colour writes no depth over it: a shader that

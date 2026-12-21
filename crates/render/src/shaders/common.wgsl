@@ -1263,13 +1263,19 @@ fn specular_aa(n: vec3<f32>, roughness: f32) -> f32 {
     return sqrt(sqrt(clamp(a * a + kernel, 0.0, 1.0)));
 }
 
+// Set by the pipelines of what leaves out no fragment (static_mesh.rs, *Solid draws*): the discards
+// of what dissolves, gives way or hands over are then compiled away. A shader that may discard and
+// writes depth is depth-tested only after it has run, so while one is there every hidden surface
+// is lit in full and thrown away, whether or not anything ever dissolves.
+override SOLID: bool = false;
+
 // Output of the prepass: view-space normal and linear view depth.
 // The handover (frame.rs `Handover`): over the band scene.look.zw (distance from the eye on the
 // ground, metres), what is drawn near (`role` 1) dissolves into its stand-ins (`role` 2) through
 // a 4×4 ordered dither, each pixel one or the other. Whether the fragment at `pixel` (`world`)
 // is left out; never for role 0, nor without a band.
 fn handed_over(pixel: vec2<f32>, world: vec3<f32>, role: u32) -> bool {
-    if (role == 0u || scene.look.w <= 0.0) {
+    if (SOLID || role == 0u || scene.look.w <= 0.0) {
         return false;
     }
     let share = clamp((length(world.xz - view.eye.xz) - scene.look.z) / max(scene.look.w - scene.look.z, 1e-3), 0.0, 1.0);

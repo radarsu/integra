@@ -69,6 +69,7 @@ fn reference_pipelines(renderer: &Renderer) -> Pipelines {
         color_writes: wgpu::ColorWrites::ALL,
         alpha_to_coverage: false,
         strip: false,
+        solid: false,
     };
     let a = pollster::block_on(builder.pipeline(spec(
         "reference main",

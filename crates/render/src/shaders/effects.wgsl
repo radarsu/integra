@@ -824,8 +824,9 @@ fn lit(base: vec3<f32>, n: vec3<f32>, roughness: f32, world: vec3<f32>, pixel: v
     s.emissive = emissive;
     s.rim = 0.0;
     let depth = -(view.view * vec4<f32>(world, 1.0)).z;
-    let ao = screen_ao(pixel, depth);
-    let shadow = sun_shadow(world, s.geometric, depth) * contact_shadow(pixel, depth);
+    let hidden = surface_occlusion(pixel, depth);
+    let ao = hidden.x;
+    let shadow = sun_shadow(world, s.geometric, depth) * hidden.y;
     return shade_surface(s, world, ao, shadow);
 }
 

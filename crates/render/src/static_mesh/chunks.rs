@@ -3,6 +3,33 @@
 use super::*;
 use std::mem::size_of_val;
 
+/// The box round `vertices`, `error` wider every way.
+fn extent(vertices: &[MeshVertex], error: f32) -> [[f32; 3]; 2] {
+    let mut bounds = [[f32::MAX; 3], [f32::MIN; 3]];
+    for v in vertices {
+        for k in 0..3 {
+            bounds[0][k] = bounds[0][k].min(v.position[k] - error);
+            bounds[1][k] = bounds[1][k].max(v.position[k] + error);
+        }
+    }
+    bounds
+}
+
+/// The box in the world round what `at` places inside the box `extent`.
+fn placed([lo, hi]: [[f32; 3]; 2], at: &MeshInstance) -> [[f32; 3]; 2] {
+    let t = &at.transform;
+    let mut bounds = [[0.0; 3]; 2];
+    for k in 0..3 {
+        let (mut middle, mut half) = (t[3][k], 0.0);
+        for j in 0..3 {
+            middle += t[j][k] * (lo[j] + hi[j]) * 0.5;
+            half += t[j][k].abs() * (hi[j] - lo[j]) * 0.5;
+        }
+        (bounds[0][k], bounds[1][k]) = (middle - half, middle + half);
+    }
+    bounds
+}
+
 pub(crate) struct Page {
     pub(crate) positions: Option<wgpu::Buffer>,
 }
@@ -78,13 +105,24 @@ impl crate::Renderer {
         ids: &mut Vec<MeshId>,
     ) {
         let meshes = &mut self.meshes;
+        let welded: Vec<_> = page.iter().map(|&(v, i)| weld::weld(v, i)).collect();
+        let page: Vec<_> = page
+            .iter()
+            .zip(&welded)
+            .map(|(&original, welded)| welded.as_ref().map_or(original, |(v, i)| (v.as_slice(), i.as_slice())))
+            .collect();
+        let page = page.as_slice();
         let mut bytes = Vec::new();
         let mut xyz = Vec::new();
         let mut elements: Vec<u32> = Vec::new();
         let mut base = 0u32;
         // A position-only pass cannot apply wind or widen a blade. Keep the ordinary
-        // shader for the entire page when any vertex needs it.
-        let rigid = maps.is_none() && page.iter().all(|(v, _)| v.iter().all(|v| v.sway == 0.0 && v.params[2] <= 1.5));
+        // shader for the entire page when any vertex needs it. Packed scans decode their
+        // positions in the shader, and are as small as they are.
+        let scan = maps.is_some();
+        let rigid = decode.is_none()
+            && !(scan && meshes.packed_vertices)
+            && page.iter().all(|(v, _)| v.iter().all(|v| v.sway == 0.0 && (scan || v.params[2] <= 1.5)));
         for &(vertices, indices) in page {
             assert!(indices.len().is_multiple_of(3));
             assert!(indices.iter().all(|&i| (i as usize) < vertices.len()));
@@ -133,8 +171,10 @@ impl crate::Renderer {
             let mesh = Mesh {
                 vertices: gpu.vertices.clone(),
                 indices: gpu.indices.clone(),
+                index_format: gpu.index_format,
                 first_index,
                 index_count: indices.len() as u32,
+                extent: extent(vertices, error),
                 page: Some(shared.clone()),
             };
             first_index += mesh.index_count;
@@ -185,6 +225,12 @@ pub(super) struct MultiDraw {
     pub runs: Vec<Vec<Run>>,
     pub args: InstanceBuffer<[u32; 5]>,
     words: Vec<[u32; 5]>,
+    /// What the GPU tests the camera's commands against its pyramid by (cull.wgsl `Chunks`): how
+    /// many, then each one's box and instances. Empty where it does not.
+    boxes: InstanceBuffer<[f32; 4]>,
+    box_words: Vec<[f32; 4]>,
+    /// The group that tests them, with the pyramid, commands and boxes it binds.
+    group: Option<([wgpu::Buffer; 2], wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 impl MultiDraw {
@@ -194,17 +240,48 @@ impl MultiDraw {
             args: InstanceBuffer::with_usage(
                 device,
                 "chunk draws",
-                wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                wgpu::BufferUsages::INDIRECT
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::STORAGE
+                    | if cfg!(test) { wgpu::BufferUsages::COPY_SRC } else { wgpu::BufferUsages::empty() },
             ),
             words: Vec::new(),
+            boxes: InstanceBuffer::with_usage(
+                device,
+                "chunk boxes",
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            ),
+            box_words: Vec::new(),
+            group: None,
         }
     }
 }
 
 impl StaticMeshes {
-    pub(super) fn prepare_chunks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    /// Whether this frame lists chunks the camera draws: worth testing against the pyramid.
+    pub(super) fn lists_chunks(&self, batches: &[MeshBatch]) -> bool {
+        self.multi.is_some()
+            && batches.iter().any(|batch| {
+                let mesh = match *batch {
+                    MeshBatch::Transient { mesh, .. } => mesh.0,
+                    MeshBatch::Retained(id) => match self.retained.get(id.0) {
+                        Some(Some(r)) => r.mesh.0,
+                        _ => return false,
+                    },
+                };
+                matches!(self.meshes.get(mesh), Some(Some((mesh, _))) if mesh.page.is_some())
+            })
+    }
+
+    /// The chunks' runs in every view. `tested`: the camera's are tested against the pyramid, so each
+    /// of its chunks keeps a command of its own.
+    pub(super) fn prepare_chunks(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, tested: bool) {
         let Some(multi) = &mut self.multi else { return };
         multi.words.clear();
+        multi.box_words.clear();
+        if tested {
+            multi.box_words.push([0.0; 4]);
+        }
         multi.runs.resize_with(self.draws.len(), Vec::new);
         let chunk = |d: &Draw| {
             let (mesh, _) = self.meshes[d.mesh].as_ref()?;
@@ -216,7 +293,8 @@ impl StaticMeshes {
             };
             Some((page, mesh, single))
         };
-        for (draws, runs) in self.draws.iter().zip(&mut multi.runs) {
+        for (v, (draws, runs)) in self.draws.iter().zip(&mut multi.runs).enumerate() {
+            let tested = tested && v == 0;
             runs.clear();
             let mut i = 0;
             while i < draws.len() {
@@ -230,12 +308,32 @@ impl StaticMeshes {
                 };
                 let start = multi.words.len();
                 let mut last = args(mesh, &draws[first]);
+                // A box for each of the camera's commands (the first in the buffer).
+                let mut test = |mesh: &Mesh, args: [u32; 5]| {
+                    // Several instances: never hidden, as a box round the eye is.
+                    let [lo, hi] = if args[1] == 1 {
+                        placed(mesh.extent, &placements[args[4] as usize])
+                    } else {
+                        [[-1.0e9; 3], [1.0e9; 3]]
+                    };
+                    multi.box_words.push([lo[0], lo[1], lo[2], f32::from_bits(args[1])]);
+                    multi.box_words.push([hi[0], hi[1], hi[2], 0.0]);
+                };
+                if tested {
+                    test(mesh, last);
+                }
                 while let Some(draw) = draws.get(i) {
                     let Some((p, next, retained)) = chunk(draw) else { break };
-                    if !Arc::ptr_eq(page, p) || single != retained {
+                    if !Arc::ptr_eq(page, p) || single != retained || draw.solid != draws[first].solid {
                         break;
                     }
                     i += 1;
+                    if tested {
+                        multi.words.push(last);
+                        last = args(next, draw);
+                        test(next, last);
+                        continue;
+                    }
                     // A single placement can cover adjacent index ranges as one
                     // draw. Keep gaps (culled chunks) and distinct transforms apart.
                     // Joining multi-instance draws would change primitive order.
@@ -251,10 +349,10 @@ impl StaticMeshes {
                         last = args(next, draw);
                     }
                 }
-                if i == first + 1 {
+                if i == first + 1 && !tested {
                     continue;
                 }
-                let command = if multi.words.len() == start {
+                let command = if multi.words.len() == start && !tested {
                     Command::Direct { indices: last[0] }
                 } else {
                     multi.words.push(last);
@@ -265,6 +363,26 @@ impl StaticMeshes {
             }
         }
         multi.args.upload(device, queue, &multi.words);
+        let (Some(culling), true) = (&self.culling, tested) else { return };
+        multi.box_words[0][0] = f32::from_bits(multi.box_words.len() as u32 / 2);
+        multi.boxes.upload(device, queue, &multi.box_words);
+        let bound = [&multi.boxes.buffer, &multi.args.buffer];
+        let current = |(buffers, pyramid, _): &([wgpu::Buffer; 2], wgpu::TextureView, wgpu::BindGroup)| {
+            buffers.each_ref() == bound && culling.pyramid_is(pyramid)
+        };
+        if !multi.group.as_ref().is_some_and(current) {
+            multi.group = culling
+                .chunk_group(bound[0], bound[1])
+                .map(|(pyramid, group)| (bound.map(wgpu::Buffer::clone), pyramid, group));
+        }
+    }
+
+    /// What tests the camera's chunks against the pyramid binds, and how many there are: none
+    /// where nothing does.
+    pub(super) fn tested_chunks(&self) -> Option<(&wgpu::BindGroup, u32)> {
+        let multi = self.multi.as_ref()?;
+        let count = multi.box_words.len() as u32 / 2;
+        multi.group.as_ref().filter(|_| count > 0).map(|(.., group)| (group, count))
     }
 }
 
@@ -272,6 +390,17 @@ impl StaticMeshes {
 impl StaticMeshes {
     pub(crate) fn chunk_draws(&self) -> u32 {
         self.multi.as_ref().map_or(0, |m| m.runs[0].iter().map(|r| r.count).sum())
+    }
+
+    /// The commands of every view's chunks, the camera's first, and how many of those the pyramid
+    /// was tested for.
+    pub(crate) fn chunk_commands(&self) -> Option<(&wgpu::Buffer, usize)> {
+        self.multi.as_ref().map(|m| (&m.args.buffer, m.box_words.len() / 2))
+    }
+
+    /// The camera's draws that leave out no fragment (*Solid draws*).
+    pub(crate) fn solid_draws(&self) -> usize {
+        self.draws[0].iter().filter(|d| d.solid).count()
     }
 
     /// Camera runs as (logical draws, indirect commands). Zero commands means one direct draw.

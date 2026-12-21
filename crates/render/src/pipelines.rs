@@ -51,9 +51,9 @@ pub(crate) struct Layouts {
     /// A layered mesh's: its maps, then its overlay's (`scenery.rs`), the layered pipelines'
     /// group 1.
     pub(crate) layered: wgpu::BindGroupLayout,
-    /// `High`: the clouds' half-resolution target and its schedule (clouds.rs), the cloud
-    /// pipelines' group 1.
-    pub(crate) clouds: Option<wgpu::BindGroupLayout>,
+    /// `High`: the clouds' half-resolution target, what was marched for it and its schedule
+    /// (clouds.rs), the cloud pipelines' group 1; and the march's own.
+    pub(crate) clouds: Option<[wgpu::BindGroupLayout; 2]>,
     /// The VFX library and tables (vfx.rs), the VFX pipelines' group 1.
     pub(crate) vfx: wgpu::BindGroupLayout,
     /// `High`: the scene's depth the distortions test against and what laying their pushes over
@@ -120,11 +120,15 @@ pub(crate) struct Pipelines {
     pub(crate) merged_plain_pre: Option<RenderPipeline>,
     pub(crate) merged_plain_shadow: Option<RenderPipeline>,
     pub(crate) box_main: RenderPipeline,
+    pub(crate) box_solid: RenderPipeline,
     /// Panes of glass (boxes of [`Pattern::Glass`](crate::Pattern::Glass)): blended over the
     /// scene after the water, leaving the depth as it is (`fs_glass`).
     pub(crate) glass_main: RenderPipeline,
     pub(crate) sphere_main: RenderPipeline,
     pub(crate) mesh_main: RenderPipeline,
+    pub(crate) solid: SolidPipelines,
+    /// The depth of solid scans alone, drawn first in the scene pass ([`Settings::depth_first`]).
+    pub(crate) solid_depth: SolidPipelines,
     pub(crate) mesh_clear: RenderPipeline,
     pub(crate) model_main: RenderPipeline,
     pub(crate) outline: RenderPipeline,
@@ -134,6 +138,7 @@ pub(crate) struct Pipelines {
     /// With [`Settings::cloud_reuse`] (clouds.rs): the clouds marched into their half-resolution
     /// target, and the sky drawn over what it holds.
     pub(crate) cloud_march: Option<RenderPipeline>,
+    pub(crate) clouds: Option<RenderPipeline>,
     pub(crate) sky_reused: Option<RenderPipeline>,
     pub(crate) box_pre: Option<RenderPipeline>,
     pub(crate) sphere_pre: Option<RenderPipeline>,
@@ -525,6 +530,18 @@ pub(crate) fn full_key(fragment: &str, format: wgpu::TextureFormat, module: &Sha
     }
 }
 
+/// The scene pass's pipelines for the draws that leave out no fragment (static_mesh.rs, *Solid
+/// draws*), by shading: those that would otherwise discard.
+#[derive(Clone, Default)]
+pub(crate) struct SolidPipelines {
+    pub(crate) plain: Option<RenderPipeline>,
+    pub(crate) bark: Option<RenderPipeline>,
+    pub(crate) stone: Option<RenderPipeline>,
+    pub(crate) textured: Option<RenderPipeline>,
+    pub(crate) layered: Option<RenderPipeline>,
+    pub(crate) built: Option<RenderPipeline>,
+}
+
 /// Which static-mesh pipelines a pass draws with.
 #[derive(Clone, Copy)]
 pub(crate) enum Pass {
@@ -560,8 +577,8 @@ impl Renderer {
         ] {
             let pipelines = self.pipelines.mesh_passes(pass);
             for &shading in shadings {
-                for merged in [false, true] {
-                    if let Some(pipeline) = pipelines.of(shading, merged)
+                for (merged, solid) in [(false, true), (false, false), (true, true)] {
+                    if let Some(pipeline) = pipelines.of(shading, merged, solid)
                         && pipeline.get().is_none()
                         && !selected.contains(&pipeline)
                     {
@@ -656,6 +673,7 @@ impl Pipelines {
                 fall: None,
                 built: self.built_shadow.as_ref(),
                 impostor: self.impostor_shadow.as_ref(),
+                solid: None,
             },
             Pass::Prepass => PassPipelines {
                 scan_group: self.want.packed,
@@ -675,12 +693,15 @@ impl Pipelines {
                 fall: None,
                 built: self.built_pre.as_ref(),
                 impostor: self.impostor_pre.as_ref(),
+                solid: None,
             },
             Pass::DepthFirst => PassPipelines {
                 rigid: self.rigid_depth.as_ref(),
                 merged_ground: self.merged_ground_depth.as_ref(),
                 ground: self.ground_depth.as_ref(),
                 foliage: self.foliage_depth.as_ref(),
+                scan_group: self.want.packed,
+                solid: Some(&self.solid_depth),
                 ..PassPipelines::NONE
             },
             Pass::Opaque { clear } => PassPipelines {
@@ -701,6 +722,7 @@ impl Pipelines {
                 fall: None,
                 built: self.built_main.as_ref(),
                 impostor: self.impostor_main.as_ref(),
+                solid: Some(&self.solid).filter(|_| !clear),
             },
             Pass::Blended => PassPipelines {
                 scan_group: false,
@@ -720,6 +742,7 @@ impl Pipelines {
                 fall: self.fall_main.as_ref(),
                 built: None,
                 impostor: None,
+                solid: None,
             },
         }
     }

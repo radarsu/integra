@@ -511,7 +511,7 @@ fn a_layered_mesh_leaves_the_single_layer_scans_as_they_were() {
         let layered = renderer.upload_layered_mesh(&small, &[0, 1, 2, 0, 2, 3], maps[0], maps[1], &uv2).unwrap();
         assert!(pipelines(renderer) == textured, "the textured pipelines are the ones they were");
         // The scene's, the prepass's and the shadow maps', and the impostor bake's two.
-        assert_eq!(renderer.pipelines.cache.len() - built, 5, "the layered pipelines alone are built");
+        assert_eq!(renderer.pipelines.cache.len() - built, 6, "the layered pipelines alone are built");
         assert!(renderer.pipelines.layered_pre.is_some() && renderer.pipelines.layered_shadow.is_some());
 
         let left = [placed(-1.3, 0.6, 0.5)];
@@ -775,6 +775,108 @@ fn shared_chunks_match_separate_draws_across_views_and_updates() {
         assert!(r.bake_impostor(&[scans[1]]).is_some());
         assert!(r.take_errors().is_empty());
     }
+}
+
+/// What reaches the picture's right and bottom edges is not taken for hidden: the pyramid's levels
+/// are rounded down, so past their last texel there is nothing, which read as nearer than
+/// anything (a tree at the edge of the picture went missing).
+#[test]
+fn what_stands_at_the_pictures_edge_is_not_hidden() {
+    let settings = Settings { ambient_occlusion: true, image_samples: 1, ..all_off(Settings::default()) };
+    // Half of it is 127 texels a side, odd over and over: the coarsest levels lose a quarter of it.
+    let Ok(mut renderer) = pollster::block_on(Renderer::headless(254, 254, settings)) else { return };
+    if renderer.tier() < Tier::High {
+        return;
+    }
+    renderer.capture_errors();
+    let data = mesh::sphere(16, 24);
+    let vertices: Vec<MeshVertex> =
+        data.vertices.iter().map(|v| MeshVertex::new(v.position, v.normal, [0.6, 0.5, 0.4])).collect();
+    let indices: Vec<u32> = data.indices.iter().map(|&i| i as u32).collect();
+    let ball = renderer.upload_mesh(&vertices, &indices, Shading::Bark);
+    // A ball reaching in past the right edge, tall in the picture and narrow, then one past the
+    // bottom one, each among enough behind the camera for the GPU to cull them.
+    let mut shown = 0;
+    for [x, y] in [[11.6, 1.0], [0.0, -10.6]] {
+        let mut balls = vec![placed(0.0, 1.0, 40.0); 16];
+        balls[0] = placed(x, y, -15.0);
+        for b in &mut balls {
+            (0..3).for_each(|k| b.transform[k][k] = 4.0);
+        }
+        let set = renderer.upload_mesh_instances(ball, &balls);
+        let batches = [MeshBatch::Retained(set)];
+        let lighting = Lighting { ambient_occlusion: 1.0, ..Lighting::default() };
+        let frame = Frame { meshes: &batches, lighting, ..frame(&[]) };
+        let mut draw = |occlusion_culling| {
+            pollster::block_on(renderer.set_settings(Settings { occlusion_culling, ..settings }));
+            renderer.draw(&frame).unwrap();
+            renderer.read_image().unwrap()
+        };
+        let (culled, all) = (draw(true), draw(false));
+        assert!(culled == all, "at {x}, {y}: differs by {}", mean_difference(&culled, &all));
+        renderer.draw(&Frame { meshes: &[], ..frame }).unwrap();
+        let bare = renderer.read_image().unwrap();
+        shown += all.chunks(4).zip(bare.chunks(4)).filter(|(a, b)| a != b).count();
+    }
+    assert!(shown > 1000, "the balls are in the picture: {shown} pixels");
+    assert!(renderer.take_errors().is_empty());
+}
+
+/// Chunks hidden behind what the prepass drew (cull.wgsl `cs_chunks`) draw nothing in the scene, and
+/// the picture is the one drawing them all gives: with some behind a wall, some peeping out past
+/// its edges, one round the eye and one placed twice.
+#[test]
+fn chunks_behind_a_wall_draw_nothing() {
+    let settings = Settings { ambient_occlusion: true, image_samples: 1, ..all_off(Settings::default()) };
+    let mut images = Vec::new();
+    for occlusion_culling in [true, false] {
+        let settings = Settings { occlusion_culling, ..settings };
+        let Ok(mut r) = pollster::block_on(Renderer::headless(128, 128, settings)) else { return };
+        r.capture_errors();
+        if crate::static_mesh::multi_draw_features(r.device.features()).is_empty() {
+            return eprintln!("skipped: no multi-draw");
+        }
+        let data = mesh::cube();
+        let vertices: Vec<MeshVertex> =
+            data.vertices.iter().map(|v| MeshVertex::new(v.position, v.normal, [0.3, 0.6, 0.4])).collect();
+        let indices: Vec<u32> = data.indices.iter().map(|&i| i as u32).collect();
+        let chunks = r.upload_mesh_chunks(&vec![(vertices.as_slice(), indices.as_slice()); 14], Shading::Stone);
+        // Eleven in a row far behind the wall, the outer ones beside it; one round the eye; one
+        // on the wall's near side; one placed twice, behind it.
+        let mut at: Vec<Vec<MeshInstance>> = (0..11).map(|i| vec![placed(i as f32 * 1.6 - 8.0, 1.0, -7.0)]).collect();
+        at.push(vec![placed(0.0, 1.0, 5.2)]);
+        at.push(vec![placed(0.8, 0.6, 0.8)]);
+        at.push(vec![placed(-0.6, 1.0, -4.0), placed(0.6, 1.0, -4.0)]);
+        let sets: Vec<_> = chunks.iter().zip(&at).map(|(&mesh, at)| r.upload_mesh_instances(mesh, at)).collect();
+        let batches: Vec<_> = sets.iter().copied().map(MeshBatch::Retained).collect();
+        let wall = [Instance::new([0.0, 1.0, -1.0], [2.0, 6.0, 0.2], [0.5, 0.4, 0.4])];
+        let lighting = Lighting { ambient_occlusion: 1.0, ..Lighting::default() };
+        let f = Frame { meshes: &batches, boxes: &wall, lighting, ..frame(&[]) };
+        r.draw(&f).unwrap();
+        images.push(r.read_image().unwrap());
+        let errors = r.take_errors();
+        assert!(errors.is_empty(), "{errors:?}");
+        let (commands, tested) = r.meshes.chunk_commands().unwrap();
+        if !occlusion_culling {
+            assert_eq!(tested, 0);
+            continue;
+        }
+        let words = crate::static_mesh::tests::read(&r.device, &r.queue, commands);
+        let drawn: Vec<bool> =
+            bytemuck::cast_slice::<u8, [u32; 5]>(&words)[..tested].iter().map(|c| c[1] > 0).collect();
+        let hidden = drawn.iter().filter(|d| !**d).count();
+        // (Those the frustum leaves out have no command at all.)
+        assert!(hidden >= 3 && drawn.len() - hidden >= 4, "{drawn:?}");
+        // Looked at past the wall's end, all of the row is drawn again.
+        let open = Frame { boxes: &[], ..f };
+        r.draw(&open).unwrap();
+        r.finish().unwrap();
+        let (commands, tested) = r.meshes.chunk_commands().unwrap();
+        let words = crate::static_mesh::tests::read(&r.device, &r.queue, commands);
+        let shown = bytemuck::cast_slice::<u8, [u32; 5]>(&words)[..tested].iter().filter(|c| c[1] > 0).count();
+        assert!(shown > drawn.len() - hidden, "{shown} drawn without the wall");
+    }
+    assert!(images[0] == images[1], "differs by {}", mean_difference(&images[0], &images[1]));
 }
 
 /// Compare against transient, independently uploaded geometry so no reference draw

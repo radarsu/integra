@@ -11,7 +11,7 @@ fn counts(
     let readback = buffer(device, "cluster test readback", ARGS_BYTES * culling.draw_slots() as u64, READBACK_USAGE);
     let mut encoder = device.create_command_encoder(&Default::default());
     culling.encode_frustum(&mut encoder, profiler);
-    culling.encode_main(&mut encoder, profiler, occlusion);
+    culling.encode_main(&mut encoder, profiler, occlusion, None);
     culling.encode_complete(&mut encoder, profiler);
     encoder.copy_buffer_to_buffer(&culling.args, 0, &readback, 0, readback.size());
     queue.submit([encoder.finish()]);
@@ -298,7 +298,7 @@ fn frame_of(
     let out = buffer(device, "lod test out", size, READBACK_USAGE);
     let mut encoder = device.create_command_encoder(&Default::default());
     culling.encode_frustum(&mut encoder, profiler);
-    culling.encode_main(&mut encoder, profiler, false);
+    culling.encode_main(&mut encoder, profiler, false, None);
     encoder.copy_buffer_to_buffer(&culling.args, 0, &args, 0, args.size());
     encoder.copy_buffer_to_buffer(&culling.out, 0, &out, 0, size);
     queue.submit([encoder.finish()]);

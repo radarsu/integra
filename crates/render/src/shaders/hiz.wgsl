@@ -15,7 +15,7 @@ fn cs_hiz_first(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // Each further level: the farthest of the texels below it (a level is half the one below,
-// rounded up, so the last texel of an odd row takes three).
+// rounded down, so the last texel of an odd row takes three).
 @compute @workgroup_size(8, 8)
 fn cs_hiz_down(@builtin(global_invocation_id) id: vec3<u32>) {
     let size = textureDimensions(level_out);

@@ -55,6 +55,8 @@ pub(crate) struct Plan {
     pub(crate) heroes: Vec<usize>,
     /// What the shadow passes draw of each tile (`shadow_cache.rs`).
     pub(crate) shadow_work: shadow_cache::ShadowWork,
+    /// Per cascade, the texels of its tile this frame looks up (`shadow::Receivers`).
+    pub(crate) receivers: Vec<[u32; 4]>,
     pub(crate) bloom: bool,
     pub(crate) outlines: bool,
     pub(crate) clear_sky: bool,
@@ -559,95 +561,20 @@ impl Renderer {
         // tested against all of them at once (visibility.rs).
         let planes = frustum_planes(&view_proj.0);
         let frustum = Frustum::new(planes);
-        let in_frustum = |c: [f32; 3], r: f32| frustum.intersects_sphere(c, r);
+        // What of the sun's cascades this frame looks up (`shadow::Receivers`).
+        let receivers = std::cell::RefCell::new(shadow::Receivers::new(&shape, &basis, &cascades, tile));
+        let in_frustum = |c: [f32; 3], r: f32| {
+            let seen = frustum.intersects_sphere(c, r);
+            if seen && !frustum.intersects_sphere(c, -r) {
+                // A soft sprite is lit at its centre, or halfway to it from its corners.
+                receivers.borrow_mut().light(c, r);
+            }
+            seen
+        };
         // The fog effects bring, into the volume (air.rs) while it is drawn.
         if let (true, Some(tables)) = (air_plan.volume, &mut self.air) {
             tables.upload_fog(&self.queue, frame.vfx.fog, camera.eye, reach, in_frustum);
         }
-        self.profiler.mark("prepare boxes");
-        let light = &basis;
-        let mut mesh_views = vec![MeshView::new(planes)];
-        mesh_views.extend(cascades.iter().map(|c| MeshView::new(c.planes(light))));
-        let shelter_list = sheltered.then_some(mesh_views.len());
-        if sheltered {
-            mesh_views.push(MeshView::new(shelter.planes()));
-        }
-        let hero_lists: Vec<usize> = (0..self.local.heroes.len()).map(|i| mesh_views.len() + i).collect();
-        mesh_views.extend(self.local.heroes.iter().map(|h| MeshView::local(h.planes(), h.at, h.reach)));
-        // Panes of glass go to the glass pass alone, which only the camera draws.
-        self.glass_boxes.clear();
-        if frame.boxes.iter().any(Instance::glass) {
-            self.opaque_boxes.clear();
-            for b in frame.boxes {
-                if b.glass() { &mut self.glass_boxes } else { &mut self.opaque_boxes }.push(*b);
-            }
-            self.box_instances.prepare(&self.device, &self.queue, &self.opaque_boxes, &mesh_views);
-        } else {
-            self.box_instances.prepare(&self.device, &self.queue, frame.boxes, &mesh_views);
-        }
-        self.glass_instances.prepare(&self.device, &self.queue, &self.glass_boxes, &mesh_views[..1]);
-        self.box_sets.prepare(frame.box_sets, &mesh_views);
-        self.sphere_instances.prepare(&self.device, &self.queue, frame.spheres, &mesh_views);
-        let cull_camera = cull::CullCamera {
-            view: view.0,
-            scale: [projection.0[0][0], projection.0[1][1]],
-            occlusion: depth_ready && self.settings.occlusion_culling,
-            temporal: !still,
-            eye: frame.camera.eye,
-            depth_eye: self.meshes.lod_anchor(frame.camera.eye),
-        };
-        if let (true, Some((pre_color, _))) = (cull_camera.occlusion, &self.targets.prepass) {
-            let size = (pre_color.texture.width(), pre_color.texture.height());
-            self.meshes.bind_prepass(&self.device, &pre_color.view, size);
-        }
-        // What sways in this wind moves in the shadow maps (`shadow_cache.rs`; `wind_offset`'s
-        // threshold).
-        self.meshes.windy = frame.wind[0].hypot(frame.wind[1]) >= 1e-3;
-        self.profiler.mark("prepare meshes");
-        let prepass = self.meshes.prepare(&self.device, &self.queue, frame.meshes, &mesh_views, needs_depth, cull_camera);
-        // Shattered objects (`shatter`), culled for the same views by where their pieces can be.
-        self.shatters.prepare(&self.device, &self.queue, frame.vfx.shattered, &mesh_views);
-        // fs_sky_clear is constant only for a featureless gradient. Flat applies its
-        // grade in the sky shader, and an inset needs the clear alpha left untouched.
-        let background = (!flat
-            && !self.transparent
-            && scene.air[0][0] == 0.0
-            && sky.air.is_none()
-            && !sky.sun_disc
-            && sky.haze == 0.0
-            && sky.zenith == sky.horizon
-            && sky.horizon == sky.ground
-            && scene.clouds[0] == 0.0
-            && !sky.clouds.storm.drawn()
-            && scene.weather2[0] == 0.0
-            && scene.deck[3] == 0.0
-            && scene.veil[3] == 0.0
-            && sky.zenith.iter().all(|c| c.is_finite() && *c >= 0.0))
-        .then(|| {
-            // common.wgsl encode_hdr, before multisampling and tone mapping.
-            let [r, g, b] = sky.zenith;
-            let scale = 1.0 + r.max(g).max(b);
-            wgpu::Color { r: (r / scale).into(), g: (g / scale).into(), b: (b / scale).into(), a: 1.0 }
-        });
-        self.profiler.mark("prepare main bundle");
-        self.meshes.prepare_main_bundle(
-            &self.device,
-            &self.pipelines.mesh_passes(Pass::Opaque { clear: scene.clear_surface() }),
-            self.settings.depth_first.then(|| self.pipelines.mesh_passes(Pass::DepthFirst)).as_ref(),
-            &self.targets.view_b,
-            self.scene_format(),
-            if self.settings.msaa { 4 } else { 1 },
-            (frame.boxes.is_empty()
-                && frame.box_sets.is_empty()
-                && frame.spheres.is_empty()
-                && frame.models.is_empty()
-                && frame.vfx.shattered.is_empty()
-                && frame.blades.fields.is_empty())
-            // (Not the sky drawn over the reused clouds: its group 1 changes every frame; nor in
-            // an inset, which draws none.)
-            .then_some(self.pipelines.sky_for(scene.clouds[0] <= 0.0))
-            .filter(|_| clouds.is_none() && !self.transparent && background.is_none()),
-        );
         self.profiler.mark("prepare effects");
         self.blades.prepare(&self.queue, &frame.blades, camera.eye, &view_proj);
         // The soft sprites, held to the frame's fill (`fill.rs`): the particles first, the effects'
@@ -726,6 +653,111 @@ impl Renderer {
         let half = (self.pipelines.soft_half.is_some() && self.targets.half.is_some() && heavy)
             .then(|| soft_order::cut(&self.soft_order.runs, |kind| resolution.halves(kind)));
 
+        let mut receivers = receivers.into_inner();
+        // Drawn whole: for a still, whose jittered samples share one atlas; and wherever something is
+        // looked up that is not known here (an impostor off the picture, a particle simulated on the
+        // GPU), or past its tile's edge (the air's volume filters over it, into the next tile).
+        let corner = tan_half * (1.0 + aspect * aspect).sqrt();
+        receivers.everywhere_from(self.meshes.nearest_impostor(frame.meshes) / (1.0 + corner * corner).sqrt());
+        let (particles, sprites) = self.vfx.simulated_depths();
+        let whole =
+            still || !(particles.is_empty() && sprites.is_empty()) || air_plan.volume && receivers.reach_edge(2.0);
+        #[cfg(test)]
+        let whole = whole || self.whole_cascades;
+        // One that stayed where it was may be kept for the frames to come (shadow_cache.rs).
+        for (i, c) in cascades.iter().enumerate() {
+            if whole || self.last_cascades.get(i) == Some(&c.view_proj) {
+                receivers.everywhere(i);
+            }
+        }
+        self.last_cascades.clear();
+        self.last_cascades.extend(cascades.iter().map(|c| c.view_proj));
+        self.profiler.mark("prepare boxes");
+        let mut mesh_views = vec![MeshView::new(planes)];
+        mesh_views.extend((0..cascades.len()).map(|c| MeshView::new(receivers.planes(c))));
+        let shelter_list = sheltered.then_some(mesh_views.len());
+        if sheltered {
+            mesh_views.push(MeshView::new(shelter.planes()));
+        }
+        let hero_lists: Vec<usize> = (0..self.local.heroes.len()).map(|i| mesh_views.len() + i).collect();
+        mesh_views.extend(self.local.heroes.iter().map(|h| MeshView::local(h.planes(), h.at, h.reach)));
+        let leaving = visibility::Leaving { eye: camera.eye, clearing: scene.clearing, handover: frame.handover };
+        self.meshes.leaving = leaving;
+        // Panes of glass go to the glass pass alone, which only the camera draws.
+        self.glass_boxes.clear();
+        if frame.boxes.iter().any(Instance::glass) {
+            self.opaque_boxes.clear();
+            for b in frame.boxes {
+                if b.glass() { &mut self.glass_boxes } else { &mut self.opaque_boxes }.push(*b);
+            }
+            self.box_instances.prepare(&self.device, &self.queue, &self.opaque_boxes, &mesh_views, &leaving);
+        } else {
+            self.box_instances.prepare(&self.device, &self.queue, frame.boxes, &mesh_views, &leaving);
+        }
+        self.glass_instances.prepare(&self.device, &self.queue, &self.glass_boxes, &mesh_views[..1], &leaving);
+        self.box_sets.prepare(frame.box_sets, &mesh_views, &leaving);
+        self.sphere_instances.prepare(&self.device, &self.queue, frame.spheres, &mesh_views, &leaving);
+        let cull_camera = cull::CullCamera {
+            view: view.0,
+            scale: [projection.0[0][0], projection.0[1][1]],
+            occlusion: depth_ready && self.settings.occlusion_culling,
+            temporal: !still,
+            eye: frame.camera.eye,
+            depth_eye: self.meshes.lod_anchor(frame.camera.eye),
+        };
+        if let (true, Some((pre_color, _))) = (cull_camera.occlusion, &self.targets.prepass) {
+            let size = (pre_color.texture.width(), pre_color.texture.height());
+            self.meshes.bind_prepass(&self.device, &pre_color.view, size);
+        }
+        // What sways in this wind moves in the shadow maps (`shadow_cache.rs`; `wind_offset`'s
+        // threshold).
+        self.meshes.windy = frame.wind[0].hypot(frame.wind[1]) >= 1e-3;
+        self.profiler.mark("prepare meshes");
+        let prepass =
+            self.meshes.prepare(&self.device, &self.queue, frame.meshes, &mesh_views, needs_depth, cull_camera);
+        // Shattered objects (`shatter`), culled for the same views by where their pieces can be.
+        self.shatters.prepare(&self.device, &self.queue, frame.vfx.shattered, &mesh_views);
+        // fs_sky_clear is constant only for a featureless gradient. Flat applies its
+        // grade in the sky shader, and an inset needs the clear alpha left untouched.
+        let background = (!flat
+            && !self.transparent
+            && scene.air[0][0] == 0.0
+            && sky.air.is_none()
+            && !sky.sun_disc
+            && sky.haze == 0.0
+            && sky.zenith == sky.horizon
+            && sky.horizon == sky.ground
+            && scene.clouds[0] == 0.0
+            && !sky.clouds.storm.drawn()
+            && scene.weather2[0] == 0.0
+            && scene.deck[3] == 0.0
+            && scene.veil[3] == 0.0
+            && sky.zenith.iter().all(|c| c.is_finite() && *c >= 0.0))
+        .then(|| {
+            // common.wgsl encode_hdr, before multisampling and tone mapping.
+            let [r, g, b] = sky.zenith;
+            let scale = 1.0 + r.max(g).max(b);
+            wgpu::Color { r: (r / scale).into(), g: (g / scale).into(), b: (b / scale).into(), a: 1.0 }
+        });
+        self.profiler.mark("prepare main bundle");
+        self.meshes.prepare_main_bundle(
+            &self.device,
+            &self.pipelines.mesh_passes(Pass::Opaque { clear: scene.clear_surface() }),
+            self.settings.depth_first.then(|| self.pipelines.mesh_passes(Pass::DepthFirst)).as_ref(),
+            &self.targets.view_b,
+            self.scene_format(),
+            if self.settings.msaa { 4 } else { 1 },
+            (frame.boxes.is_empty()
+                && frame.box_sets.is_empty()
+                && frame.spheres.is_empty()
+                && frame.models.is_empty()
+                && frame.vfx.shattered.is_empty()
+                && frame.blades.fields.is_empty())
+            // (Not the sky drawn over the reused clouds: its group 1 changes every frame; nor in
+            // an inset, which draws none.)
+            .then_some(self.pipelines.sky_for(scene.clouds[0] <= 0.0))
+            .filter(|_| clouds.is_none() && !self.transparent && background.is_none()),
+        );
         self.profiler.mark("prepare models");
         // Cull first: models visible to neither the camera nor a shadow cascade need no bone,
         // material or cloth upload. Camera and shadow visibility remain independent.
@@ -741,8 +773,8 @@ impl Renderer {
             let (center, radius) = transform_sphere(&instance.transform, model.center, model.radius);
             let seen = frustum.intersects_sphere(center, radius);
             let mut mask = 0u8;
-            for (c, cascade) in cascades.iter().enumerate() {
-                mask |= (cascade.touches(&basis, center, radius) as u8) << c;
+            for c in 0..cascades.len() {
+                mask |= (mesh_views[1 + c].sees_carrying(center, radius, 0.0) as u8) << c;
             }
             if !seen && mask == 0 {
                 continue;
@@ -780,6 +812,7 @@ impl Renderer {
         }
         self.profiler.mark("prepare shadow plan");
         let shadow_work = self.plan_shadows(&cascades, &moving, &hero_lists, still);
+        let receivers = (0..cascades.len()).map(|c| receivers.rect(c)).collect();
         self.profiler.mark("prepare draws");
         let (far, far_error) = self.upload_draws(&instances, &tags, camera.eye, tan_half, h);
         let water = match (&self.water, &self.targets.water, &self.pipelines.water_screen) {
@@ -823,6 +856,7 @@ impl Renderer {
             fill,
             heroes: hero_lists,
             shadow_work,
+            receivers,
             bloom,
             outlines: frame.outlines,
             clear_sky: scene.clouds[0] <= 0.0,

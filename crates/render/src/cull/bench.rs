@@ -103,7 +103,7 @@ fn retained_culling_cost() {
                     // Repeat to make the small cases measurable without timing CPU submission.
                     for _ in 0..8 {
                         culling.encode_frustum(&mut encoder, &profiler);
-                        culling.encode_main(&mut encoder, &profiler, occlusion);
+                        culling.encode_main(&mut encoder, &profiler, occlusion, None);
                     }
                     profiler.finish(&mut encoder, FrameStats { frame, ..Default::default() });
                     queue.submit([encoder.finish()]);

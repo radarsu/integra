@@ -24,9 +24,23 @@
 //! [Mesh chunks](crate::Renderer::upload_mesh_chunks) and [textured chunks](crate::Renderer::upload_textured_chunks)
 //! keep separate visibility tests. Where the device supports native multi-draw with first-instance offsets,
 //! consecutive visible pieces of one page can share a command. Contiguous index ranges with one
-//! identical placement collapse into one draw. Rigid untextured pages also keep a 12-byte
-//! position stream per vertex for the ground's depth-first draw and the shadow maps. Lighting and
-//! the normals prepass still use the full layout. Other devices upload separate meshes.
+//! identical placement collapse into one draw. Rigid pages also keep a 12-byte position stream per
+//! vertex (but packed scans, which are as small) for the depth-first draws and the shadow maps.
+//! Lighting and the normals prepass still use the full layout. Other devices upload separate meshes.
+//!
+//! # Solid draws
+//!
+//! A mesh may leave out some of its fragments: what dissolves ([`MeshInstance::dissolved`]), gives
+//! way to the subject ([`MeshInstance::giving_way`]) or hands over to its stand-ins
+//! ([`BuiltVertex::near`]) does so by `discard`. A shader that may discard and writes depth is
+//! depth-tested only once it has run, so every wall behind the front one is lit in full and
+//! thrown away, though nothing of it ever dissolves. So each camera draw is told apart on the CPU
+//! (`Draw::solid`): where none of its instances is dissolved, none that gives way reaches the
+//! frame's [`Clearing`](crate::Clearing) and none of it is in the frame's
+//! [`Handover`](crate::Handover)'s band (`Leaving`), it is drawn with a pipeline compiled without
+//! the discards (common.wgsl `SOLID`, `SolidPipelines`), and is depth-tested first. The picture is
+//! the same. Merged sets never fade, and boxes are told apart the same way (box_sets.rs). An LOD
+//! set the GPU picks the levels of is not: its instances fade as it picks them.
 //!
 //! # Levels of detail
 //!
@@ -90,7 +104,7 @@ use crate::bound::Bound;
 use crate::cull::{self, CullCamera, Culling};
 use crate::{packed, uploads};
 use crate::visibility::{
-    Buckets, InstanceSet, MeshView, Sphere, ViewCull, ViewPlan, enclosing, instance_sphere, view_ranges,
+    Buckets, Fades, InstanceSet, Leaving, MeshView, Sphere, ViewCull, ViewPlan, enclosing, instance_sphere, view_ranges,
 };
 use crate::{InstanceBuffer, Mesh};
 
@@ -101,6 +115,7 @@ mod layouts;
 pub(crate) mod lods;
 mod retained;
 mod upload;
+mod weld;
 
 pub(crate) use chunks::{Page, multi_draw_features};
 pub use lods::{LOD_BAND, Level, Lods, MAX_LEVELS};
@@ -291,6 +306,10 @@ impl BuiltVertex {
     /// No occlusion, all the sky.
     pub const OPEN: u32 = u32::MAX;
 
+    /// [`BuiltVertex::dressing`]'s bits for its part in the handover.
+    pub(crate) const NEAR: u32 = 1 << 25;
+    pub(crate) const STAND_IN: u32 = 1 << 26;
+
     /// Its light (each 0..1): the occlusion darkens its ambient light everywhere, the sky only
     /// where no irradiance probes speak for it ([`Renderer::add_probes`](crate::Renderer::add_probes)).
     pub fn with_light(self, occlusion: f32, sky: f32) -> BuiltVertex {
@@ -301,13 +320,13 @@ impl BuiltVertex {
     /// Drawn near only: it dissolves into its stand-ins over the frame's
     /// [`Handover`](crate::Handover).
     pub fn near(self) -> BuiltVertex {
-        BuiltVertex { dressing: self.dressing | 1 << 25, ..self }
+        BuiltVertex { dressing: self.dressing | BuiltVertex::NEAR, ..self }
     }
 
     /// A stand-in for what is drawn near: it takes over from that over the frame's
     /// [`Handover`](crate::Handover), and is drawn alone beyond it.
     pub fn stand_in(self) -> BuiltVertex {
-        BuiltVertex { dressing: self.dressing | 1 << 26, ..self }
+        BuiltVertex { dressing: self.dressing | BuiltVertex::STAND_IN, ..self }
     }
 
     /// Of a lamp lit at every hour (a room's), as [`Instance::always_lit`](crate::Instance::always_lit).
@@ -447,6 +466,8 @@ pub(crate) struct PassPipelines<'a> {
     pub(crate) fall: Option<&'a crate::RenderPipeline>,
     pub(crate) built: Option<&'a crate::RenderPipeline>,
     pub(crate) impostor: Option<&'a crate::RenderPipeline>,
+    /// What it draws solid draws with instead (*Solid draws*), where it has any.
+    pub(crate) solid: Option<&'a crate::pipelines::SolidPipelines>,
 }
 
 impl<'a> PassPipelines<'a> {
@@ -469,9 +490,12 @@ impl<'a> PassPipelines<'a> {
         fall: None,
         built: None,
         impostor: None,
+        solid: None,
     };
 
-    pub(crate) fn of(&self, shading: Shading, merged: bool) -> Option<&'a crate::RenderPipeline> {
+    /// What it draws a draw of `shading` with: `merged` into one mesh, or (`solid`) leaving out no
+    /// fragment.
+    pub(crate) fn of(&self, shading: Shading, merged: bool, solid: bool) -> Option<&'a crate::RenderPipeline> {
         if merged {
             return match shading {
                 Shading::Plain => self.merged_plain,
@@ -479,6 +503,20 @@ impl<'a> PassPipelines<'a> {
                 Shading::Stone => self.merged_stone,
                 _ => None,
             };
+        }
+        if let (true, Some(pipelines)) = (solid, self.solid) {
+            let own = match shading {
+                Shading::Plain => &pipelines.plain,
+                Shading::Bark => &pipelines.bark,
+                Shading::Stone => &pipelines.stone,
+                Shading::Textured => &pipelines.textured,
+                Shading::Layered => &pipelines.layered,
+                Shading::Built => &pipelines.built,
+                _ => &None,
+            };
+            if own.is_some() {
+                return own.as_ref();
+            }
         }
         match shading {
             Shading::Plain => self.plain,
@@ -509,6 +547,11 @@ pub(crate) struct StaticMeshes {
     /// The views (one bit each, by index) drawing what sways as it stands this frame: there it is
     /// in the static layer (the far cascades, `prepare.rs`).
     pub(crate) rigid: u32,
+    /// Where this frame leaves something out of what fades (`prepare.rs`).
+    pub(crate) leaving: Leaving,
+    /// Per built mesh with a part in the handover, whether any of it is drawn near only and
+    /// whether any is a stand-in.
+    handed: std::collections::HashMap<usize, [bool; 2]>,
     bounds: Vec<Sphere>,
     merge_sources: Vec<Option<Arc<MergeSource>>>,
     /// Per mesh, what it is made again from on a new device (`keep.rs`); none for a textured mesh
@@ -620,6 +663,8 @@ struct Draw {
     mesh: usize,
     source: Source,
     range: Range<u32>,
+    /// It leaves out no fragment in the camera's view (*Solid draws*).
+    solid: bool,
 }
 struct MergeSource {
     vertices: Vec<MeshVertex>,
@@ -781,7 +826,7 @@ fn bounding_sphere(positions: impl Iterator<Item = [f32; 3]> + Clone) -> ([f32; 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 mod bench;

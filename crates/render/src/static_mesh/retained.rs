@@ -184,8 +184,10 @@ pub(super) fn merge(device: &wgpu::Device, queue: &wgpu::Queue, source: &MergeSo
     let mesh = Mesh {
         vertices: buffer("merged static placements", count * vertex_bytes, wgpu::BufferUsages::VERTEX),
         indices: buffer("merged static placements", source.indices.len() * data.len() * 4, wgpu::BufferUsages::INDEX),
+        index_format: wgpu::IndexFormat::Uint32,
         index_count: (source.indices.len() * data.len()) as u32,
         first_index: 0,
+        extent: [[0.0; 3]; 2],
         page: None,
     };
     write_merged(queue, &mesh.vertices, streams, data.len(), source, data, 0);

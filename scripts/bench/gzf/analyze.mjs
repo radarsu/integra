@@ -110,13 +110,16 @@ function replay() {
     assert.ok(settings?.includes('msaa: true') && settings.includes('occlusion_culling: true'))
     assert.ok(settings.includes('ambient_occlusion: ' + full), 'wrong replay preset')
     const chunkBaseline = /^CHUNKS /m.test(logs.old)
-    const peer = chunkBaseline ? 'old' : pair ? 'filtered' : 'gate'
+    // Submission may change what is listed: a renderer is held to its own first run.
+    const peer = chunkBaseline || pair ? 'filtered' : 'gate'
     assert.equal(passes('old').filter(([,pass]) => pass === 'prepass').length, chunkBaseline && !full ? 0 : 16)
     if (full) {
         assert.ok(frames.filtered)
     } else {
         assert.ok(frames.filtered && (pair || (frames.gate && frames.wide && frames.pages)), 'missing lighter variant')
-        assert.deepEqual(passes(pair ? 'filtered' : 'gate'), passes('old').filter(([,pass]) => pass !== 'prepass'), 'unexpected pass changes')
+        // Against a chunk baseline the passes stay the same, but not what is submitted in them.
+        const listed = rs => chunkBaseline ? rs.map(([shot,pass]) => [shot,pass]) : rs
+        assert.deepEqual(listed(passes(pair ? 'filtered' : 'gate')), listed(passes('old').filter(([,pass]) => pass !== 'prepass')), 'unexpected pass changes')
     }
     const result = {}
     for (const [name, data] of Object.entries(frames)) {
@@ -125,14 +128,14 @@ function replay() {
         assert.equal(log.match(/^SETTINGS .+$/m)?.[0], settings, name + ' settings changed')
         assert.deepEqual([...log.matchAll(/^FRAME (\S+) \(1920, 1080\) /gm)].map(m => m[1]), [...lengths.keys()], name)
         assert.deepEqual(poses(data), poses(frames.old), name)
-        const base = full || name.startsWith('old') ? 'old' : peer
+        const base = name.startsWith('old') ? 'old' : full ? 'filtered' : peer
         const geometryChanges = geometry(data).filter(([draws,triangles],i) =>
             draws !== frames[base][i].draws || triangles !== frames[base][i].triangles).length
         if (!window) {
             assert.equal(series(data, 'gpu_ms').length, data.length, name + ' missing GPU samples')
             if (full) {
                 // GPU-cull counts for the grove come from asynchronous readbacks.
-                assert.deepEqual(data.map(r => r.draws), frames.old.map(r => r.draws), name + ' draw changes')
+                assert.deepEqual(data.map(r => r.draws), frames[base].map(r => r.draws), name + ' draw changes')
                 const topology = key => passes(key).map(([shot,pass]) => [shot,pass])
                 assert.deepEqual(topology(name), topology(base), name)
             } else {

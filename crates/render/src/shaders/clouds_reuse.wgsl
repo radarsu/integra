@@ -1,6 +1,8 @@
 // The sky's clouds carried over between frames (clouds.rs, `Settings::cloud_reuse`): marched at
 // half resolution, a quarter of the pixels each frame on a 2×2 schedule, the rest taken from the
-// frame before where the camera's turn moved them; then the sky drawn over that.
+// frame before where the camera's turn moved them; then the sky drawn over that. What is due is
+// marched into a target of its own, a texel for each 2×2 block (`fs_cloud_march`): marched where
+// it lies, one pixel in four, the GPU would run it in blocks of four with three of them idle.
 
 struct CloudReuse {
     // The previous frame's view-projection (unjittered): where a direction was seen then.
@@ -9,12 +11,16 @@ struct CloudReuse {
     // pixel is (no history to take from); z: 1 when the view is the previous frame's (each texel
     // taken as it is).
     schedule: vec4<f32>,
+    // xy: the half-resolution target's size, texels; zw: 1 / that.
+    size: vec4<f32>,
 };
 
 // The march reads the previous frame's clouds; the sky reads this frame's.
 @group(1) @binding(0) var cloud_target: texture_2d<f32>;
 @group(1) @binding(1) var cloud_sampler: sampler;
 @group(1) @binding(2) var<uniform> reuse: CloudReuse;
+// What this frame marched, a texel for each 2×2 block (not where every pixel is).
+@group(1) @binding(3) var cloud_marched: texture_2d<f32>;
 
 struct CloudsOut {
     @builtin(position) clip: vec4<f32>,
@@ -37,6 +43,29 @@ fn cloud_ray(ndc: vec2<f32>) -> vec3<f32> {
     let far = view.inv_view_proj * vec4<f32>(ndc, 0.0, 1.0);
     let near = view.inv_view_proj * vec4<f32>(ndc, 1.0, 1.0);
     return normalize(far.xyz / far.w - near.xyz / near.w);
+}
+
+// The view ray through the middle of a texel of the half-resolution target, worked out from the
+// texel alone, so a pixel is marched along the same ray whichever pass marches it.
+fn cloud_texel_ray(texel: vec2<u32>) -> vec3<f32> {
+    let uv = (vec2<f32>(texel) + 0.5) * reuse.size.zw;
+    return cloud_ray(vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0));
+}
+
+// The clouds along `d`. (Nothing to march where a storm's deck hides them: the sky draws it over
+// them.)
+fn clouds_along(d: vec3<f32>) -> vec4<f32> {
+    if (storm_hides(d)) {
+        return vec4<f32>(0.0);
+    }
+    return cloud_layer(d, SKY_CLOUD_STEPS);
+}
+
+// The pixel of each 2×2 block that is due this frame.
+@fragment
+fn fs_cloud_march(in: CloudsOut) -> @location(0) vec4<f32> {
+    let due = u32(reuse.schedule.x);
+    return clouds_along(cloud_texel_ray(vec2<u32>(in.clip.xy) * 2u + vec2<u32>(due & 1u, due >> 1u)));
 }
 
 // The half-resolution clouds bound at `uv`, filtered with a Catmull-Rom spline (nine bilinear
@@ -72,13 +101,15 @@ fn cloud_sample(uv: vec2<f32>) -> vec4<f32> {
 // up, so its steps between two marches of a pixel move them by far less than a texel.
 @fragment
 fn fs_clouds(in: CloudsOut) -> @location(0) vec4<f32> {
-    let d = cloud_ray(in.ndc);
     let texel = vec2<u32>(in.clip.xy);
-    let due = reuse.schedule.y > 0.5 || (texel.x & 1u) + 2u * (texel.y & 1u) == u32(reuse.schedule.x);
-    if (!due && reuse.schedule.z > 0.5) {
-        return textureLoad(cloud_target, texel, 0);
-    }
-    if (!due) {
+    let d = cloud_texel_ray(texel);
+    if (reuse.schedule.y < 0.5) {
+        if ((texel.x & 1u) + 2u * (texel.y & 1u) == u32(reuse.schedule.x)) {
+            return textureLoad(cloud_marched, texel / 2u, 0);
+        }
+        if (reuse.schedule.z > 0.5) {
+            return textureLoad(cloud_target, texel, 0);
+        }
         let seen = reuse.previous * vec4<f32>(d, 0.0);
         if (seen.w > 0.0) {
             let at = seen.xy / seen.w;
@@ -88,11 +119,7 @@ fn fs_clouds(in: CloudsOut) -> @location(0) vec4<f32> {
             }
         }
     }
-    // (Nothing to march where a storm's deck hides the clouds: the sky draws it over them.)
-    if (storm_hides(d)) {
-        return vec4<f32>(0.0);
-    }
-    return cloud_layer(d, SKY_CLOUD_STEPS);
+    return clouds_along(d);
 }
 
 // The sky (sky.wgsl's `fs_sky`) with the half-resolution clouds over it, upsampled, and a

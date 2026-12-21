@@ -15,6 +15,9 @@
 // pick from the eye, remembering each instance's pick (`picked`: hysteresis); the depth views
 // pick from the eye snapped to a grid, remembering nothing. A level's run is as long as the CPU's
 // bound on it this frame: an instance past it is counted out again (`emit`).
+//
+// The camera's chunks of pages (static_mesh/chunks.rs) are tested against the pyramid too, each by
+// its box, and the command of one that is hidden made to draw nothing (`cs_chunks`).
 
 struct Instance {
     m0: vec4<f32>,
@@ -263,9 +266,41 @@ fn keep(slot: u32, instance: Instance, p: Pick) {
     }
 }
 
-// Whether the sphere `s` may be seen past what the prepass drew: its screen rectangle
-// (conservative), the pyramid level where that rectangle spans at most two texels each way, the
-// farthest depth there, against the sphere's nearest.
+// Whether something between `lower` and `upper` on the screen (normalised device coordinates), no
+// nearer than `near` metres, may be seen past what the prepass drew: the pyramid level where that
+// rectangle, `more` texels wider every way, spans at most two texels each way, and the farthest
+// depth there.
+fn seen_past(lower: vec2<f32>, upper: vec2<f32>, near: f32, more: f32) -> bool {
+    let lo_ndc = clamp(lower, vec2<f32>(-1.0), vec2<f32>(1.0));
+    let hi_ndc = clamp(upper, vec2<f32>(-1.0), vec2<f32>(1.0));
+    // Normalised device coordinates → texture coordinates (y down).
+    let uv_lo = vec2<f32>(lo_ndc.x * 0.5 + 0.5, 0.5 - hi_ndc.y * 0.5);
+    let uv_hi = vec2<f32>(hi_ndc.x * 0.5 + 0.5, 0.5 - lo_ndc.y * 0.5);
+    let size = vec2<f32>(textureDimensions(hiz, 0));
+    let levels = textureNumLevels(hiz);
+    let lo0 = vec2<u32>(clamp(uv_lo * size - vec2<f32>(more), vec2<f32>(0.0), size - 1.0));
+    let hi0 = vec2<u32>(clamp(uv_hi * size + vec2<f32>(more), vec2<f32>(0.0), size - 1.0));
+    var level = 0u;
+    // Test the aligned coordinates: even a short span can straddle three mip texels.
+    while ((any((hi0 >> vec2<u32>(level)) - (lo0 >> vec2<u32>(level)) > vec2<u32>(1u))) && level + 1u < levels) {
+        level++;
+    }
+    // A level is half the one below rounded down, its last texel of an odd row holding three
+    // (hiz.wgsl): past the row's end lies nothing, which would read as nearer than anything.
+    // (Worked out, not asked of the texture: llvmpipe answers for one invocation's level alone.)
+    let last = max(vec2<u32>(size) >> vec2<u32>(level), vec2<u32>(1u)) - 1u;
+    let lo = min(lo0 >> vec2<u32>(level), last);
+    let hi = min(hi0 >> vec2<u32>(level), last);
+    let far = max(
+        max(textureLoad(hiz, lo, i32(level)).r, textureLoad(hiz, vec2<u32>(hi.x, lo.y), i32(level)).r),
+        max(textureLoad(hiz, vec2<u32>(lo.x, hi.y), i32(level)).r, textureLoad(hiz, hi, i32(level)).r),
+    );
+    // Half precision depth, and a margin for it.
+    return near <= far * 1.005 + 0.1;
+}
+
+// Whether the sphere `s` may be seen past what the prepass drew, by its screen rectangle
+// (conservative) and its nearest depth.
 fn unoccluded_at(s: vec4<f32>, camera: mat4x4<f32>, scale: vec2<f32>) -> bool {
     if (views.params.w <= 0.0) {
         return true;
@@ -283,28 +318,7 @@ fn unoccluded_at(s: vec4<f32>, camera: mat4x4<f32>, scale: vec2<f32>) -> bool {
     let far_depth = -v.z + s.w;
     let lower = min(min(a / near, a / far_depth), min(b / near, b / far_depth));
     let upper = max(max(a / near, a / far_depth), max(b / near, b / far_depth));
-    let lo_ndc = clamp(lower, vec2<f32>(-1.0), vec2<f32>(1.0));
-    let hi_ndc = clamp(upper, vec2<f32>(-1.0), vec2<f32>(1.0));
-    // Normalised device coordinates → texture coordinates (y down).
-    let uv_lo = vec2<f32>(lo_ndc.x * 0.5 + 0.5, 0.5 - hi_ndc.y * 0.5);
-    let uv_hi = vec2<f32>(hi_ndc.x * 0.5 + 0.5, 0.5 - lo_ndc.y * 0.5);
-    let size = vec2<f32>(textureDimensions(hiz, 0));
-    let levels = textureNumLevels(hiz);
-    let lo0 = vec2<u32>(clamp(uv_lo * size, vec2<f32>(0.0), size - 1.0));
-    let hi0 = vec2<u32>(clamp(uv_hi * size, vec2<f32>(0.0), size - 1.0));
-    var level = 0u;
-    // Test the aligned coordinates: even a short span can straddle three mip texels.
-    while ((any((hi0 >> vec2<u32>(level)) - (lo0 >> vec2<u32>(level)) > vec2<u32>(1u))) && level + 1u < levels) {
-        level++;
-    }
-    let lo = lo0 >> vec2<u32>(level);
-    let hi = hi0 >> vec2<u32>(level);
-    let far = max(
-        max(textureLoad(hiz, lo, i32(level)).r, textureLoad(hiz, vec2<u32>(hi.x, lo.y), i32(level)).r),
-        max(textureLoad(hiz, vec2<u32>(lo.x, hi.y), i32(level)).r, textureLoad(hiz, hi, i32(level)).r),
-    );
-    // Half precision depth, and a margin for it.
-    return near <= far * 1.005 + 0.1;
+    return seen_past(lower, upper, near, 0.0);
 }
 
 fn unoccluded(s: vec4<f32>) -> bool {
@@ -389,4 +403,51 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
             keep(group_set.slots, instance, p);
         }
     }
+}
+
+// A chunk the camera's frustum holds: its box in the world, and the instances its command draws.
+struct Chunk {
+    lo: vec3<f32>,
+    instances: u32,
+    hi: vec3<f32>,
+    pad: u32,
+};
+struct Chunks {
+    // x: how many.
+    count: vec4<u32>,
+    chunks: array<Chunk>,
+};
+@group(0) @binding(6) var<storage, read> camera_chunks: Chunks;
+// The chunks' commands (`DrawIndexedIndirect`, five words each), the camera's first.
+@group(0) @binding(7) var<storage, read_write> commands: array<u32>;
+
+// Whether the box may be seen past what the prepass drew. The prepass is half the picture's size
+// each way: a texel wider, so what shows by less than a texel past an edge is held to what lies
+// beyond the edge, not to the edge.
+fn box_unoccluded(lo: vec3<f32>, hi: vec3<f32>) -> bool {
+    if (views.params.w <= 0.0) {
+        return true;
+    }
+    var near = 3.0e38;
+    var lower = vec2<f32>(3.0e38);
+    var upper = vec2<f32>(-3.0e38);
+    for (var k = 0u; k < 8u; k++) {
+        let corner = select(lo, hi, vec3<bool>((k & 1u) != 0u, (k & 2u) != 0u, (k & 4u) != 0u));
+        let v = (views.view * vec4<f32>(corner, 1.0)).xyz;
+        if (-v.z <= 0.1) {
+            return true;
+        }
+        near = min(near, -v.z);
+        let at = v.xy * views.params.xy / -v.z;
+        lower = min(lower, at);
+        upper = max(upper, at);
+    }
+    return seen_past(lower, upper, near, 1.0);
+}
+
+@compute @workgroup_size(64)
+fn cs_chunks(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= camera_chunks.count.x) { return; }
+    let chunk = camera_chunks.chunks[id.x];
+    commands[id.x * 5u + 1u] = select(0u, chunk.instances, box_unoccluded(chunk.lo, chunk.hi));
 }

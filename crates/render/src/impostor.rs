@@ -256,7 +256,7 @@ impl Impostors {
                         pass.set_bind_group(1, maps, &[]);
                     }
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.set_index_buffer(mesh.indices.slice(..), mesh.index_format);
                     pass.draw_indexed(mesh.first_index..mesh.first_index + mesh.index_count, 0, 0..1);
                 }
             }

@@ -247,14 +247,34 @@ impl std::ops::Deref for UniformBuffer {
 pub(crate) struct Mesh {
     pub(crate) vertices: wgpu::Buffer,
     pub(crate) indices: wgpu::Buffer,
+    pub(crate) index_format: wgpu::IndexFormat,
     pub(crate) index_count: u32,
     /// Chunks share buffers. Their indices are relative to the page's first vertex.
     pub(crate) first_index: u32,
+    /// The box round a chunk's vertices, mesh space.
+    pub(crate) extent: [[f32; 3]; 2],
     pub(crate) page: Option<std::sync::Arc<crate::static_mesh::Page>>,
 }
 
 impl Mesh {
-    pub(crate) fn new<V: Pod, I: Pod>(
+    pub(crate) fn new<V: Pod>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        vertices: &[V],
+        indices: &[u32],
+    ) -> Mesh {
+        // WebGL reserves the all-ones index for primitive restart. Check the
+        // page-relative values, since multi-draw can span several chunks.
+        if indices.iter().all(|&i| i < u16::MAX as u32) {
+            let small: Vec<_> = indices.iter().map(|&i| i as u16).collect();
+            Self::from_slices(device, queue, label, vertices, &small)
+        } else {
+            Self::from_slices(device, queue, label, vertices, indices)
+        }
+    }
+
+    fn from_slices<V: Pod, I: Pod>(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         label: &str,
@@ -280,14 +300,20 @@ impl Mesh {
                     usage: wgpu::BufferUsages::INDEX,
                 },
             ),
+            index_format: match size_of::<I>() {
+                2 => wgpu::IndexFormat::Uint16,
+                4 => wgpu::IndexFormat::Uint32,
+                _ => unreachable!(),
+            },
             index_count: indices.len() as u32,
             first_index: 0,
+            extent: [[0.0; 3]; 2],
             page: None,
         }
     }
 
     pub(crate) fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, data: &MeshData) -> Mesh {
-        Mesh::new(device, queue, label, &data.vertices, &data.indices)
+        Mesh::from_slices(device, queue, label, &data.vertices, &data.indices)
     }
 
     /// Free its buffers now (*What is let go is destroyed*).

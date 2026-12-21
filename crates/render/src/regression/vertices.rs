@@ -320,3 +320,64 @@ fn drawing_depth_first_draws_the_same_picture() {
     assert!(counted[0] > counted[1], "the ground and the leaves are drawn first: {counted:?}");
     assert!(differ as f32 <= 0.0005 * (width * height) as f32, "{differ} pixels differ (by up to {most})");
 }
+
+/// What leaves out no fragment is drawn with pipelines that cannot (static_mesh.rs, *Solid
+/// draws*): the same picture as the ones that discard draw of it, for every shading that has
+/// both, buildings and boxes near the camera in a handover among them.
+#[test]
+fn solid_draws_are_the_picture_discarding_ones_draw() {
+    let (width, height) = (256u32, 160u32);
+    let settings = Settings { shadow_resolution: 256, image_samples: 1, ..Settings::default() };
+    let Ok(mut renderer) = pollster::block_on(Renderer::headless(width, height, settings)) else {
+        return eprintln!("skipped: no adapter");
+    };
+    renderer.capture_errors();
+    let mut scene = vertex_scene(&mut renderer);
+    let face = Built {
+        pattern: Pattern::Masonry,
+        unit: 0.6,
+        roughness: 0.7,
+        emissive: 0.0,
+        weathering: WeatheringId::NONE,
+        along_level: true,
+        seed: 3,
+        ground: -1.5,
+    };
+    let (face, indices) = built_quad(&face);
+    let face: Vec<BuiltVertex> = face.into_iter().map(BuiltVertex::near).collect();
+    let near = renderer.upload_built(&face, &indices);
+    scene.transient.push((near, vec![at(-0.4, 0.5, -2.6, 0.4, [1.0, 1.0, 1.0, 0.2])]));
+    let boxes = [Instance::new([2.6, 0.4, -1.2], [0.3, 0.4, 0.3], [0.5, 0.4, 0.3]).near()];
+    let set = [renderer.upload_boxes(&[Instance::new([-2.4, 0.5, -1.4], [0.3, 0.5, 0.3], [0.3, 0.4, 0.5]).near()])];
+    // So little of it dissolved, and so little of the band behind the camera's near side, that
+    // the dither leaves nothing out: whole, but not known to be.
+    let (hair, wide) = (1.0e-6, crate::Handover { from: 0.0, to: 1.0e6 });
+    let far = crate::Handover { from: 1.0e5, to: 1.0e6 };
+    let mut draw = |scene: &VertexScene, handover| {
+        let batches = scene.batches();
+        let camera =
+            Camera { eye: [0.0, 1.4, 6.0], target: [0.0, 0.4, -1.0], fov_y: 0.8, near: 0.1, far: 60.0, up: Camera::UP };
+        let frame =
+            Frame { camera, meshes: &batches, boxes: &boxes, box_sets: &set, handover, time: 2.0, ..frame(&[]) };
+        let image = renderer.render_image(&frame).expect("draws");
+        assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+        (image, renderer.meshes.solid_draws(), renderer.box_instances.solid)
+    };
+    let (solid, whole, boxes_whole) = draw(&scene, far);
+    for (_, instances) in &mut scene.transient {
+        for i in instances.iter_mut() {
+            // (An impostor's dissolve is the complement of a mesh's.)
+            if i.color[3] != 0.0 {
+                *i = i.dissolved(hair);
+            }
+        }
+    }
+    let (discarding, fading, boxes_fading) = draw(&scene, wide);
+    // Stone, plain, bark, textured and the building drawn near.
+    assert_eq!((whole - fading, boxes_whole, boxes_fading), (5, true, false), "{whole} solid, then {fading}");
+    let most = solid.iter().zip(&discarding).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(most <= 1, "the pictures differ by up to {most}");
+    // Past the band's end what is drawn near is gone, however it is drawn.
+    let (gone, ..) = draw(&scene, crate::Handover { from: 0.5, to: 1.0 });
+    assert!(mean_difference(&gone, &solid) > 0.1);
+}

@@ -127,6 +127,14 @@ impl Lods {
         Lods { levels, size: Lods::FIXED, reach: f32::INFINITY, gives_way: 0.0 }
     }
 
+    /// The nearest to the eye any instance is drawn at `level` (or fading into it), metres: with
+    /// its hysteresis, and as far as the eye may be from where the levels are picked.
+    pub(crate) fn starts(&self, level: usize) -> f32 {
+        let Some(before) = level.checked_sub(1).map(|l| &self.levels[l]) else { return 0.0 };
+        let narrow = if before.fade > 0.0 { 1.0 - before.fade } else { 1.0 - LOD_BAND };
+        (before.until * self.size[1] * narrow - LOD_STEP).max(0.0)
+    }
+
     /// Its `until`s grown with each instance's scale by `size` ([`Lods::size`]).
     pub fn sized(self, size: [f32; 3]) -> Lods {
         Lods { size, ..self }

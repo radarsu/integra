@@ -39,6 +39,22 @@ impl Hasher for WordHash {
 }
 
 impl StaticMeshes {
+    /// How far from the eye the nearest impostor `batches` may draw stands (its near side, metres; at
+    /// most): none, infinitely. An impostor is lit at the surface it stands for, anywhere in its sphere.
+    pub(crate) fn nearest_impostor(&self, batches: &[MeshBatch]) -> f32 {
+        let impostor = |mesh: MeshId| matches!(self.meshes.get(mesh.0), Some(Some((_, Shading::Impostor))));
+        let nearest = |batch: &MeshBatch| match *batch {
+            MeshBatch::Transient { mesh, .. } => impostor(mesh).then_some(0.0),
+            MeshBatch::Retained(id) => {
+                let r = self.retained.get(id.0)?.as_ref()?;
+                let Some(lod) = &r.lods else { return impostor(r.mesh).then_some(0.0) };
+                let level = lod.draws.iter().find(|(_, mesh)| impostor(*mesh))?.0;
+                Some((lod.lods.starts(level) - r.set.largest).max(0.0))
+            }
+        };
+        batches.iter().filter_map(nearest).fold(f32::INFINITY, f32::min)
+    }
+
     /// What a draw binds and issues ([`Binding`]).
     fn binding(&self, draw: &Draw) -> Option<Binding<'_>> {
         let (gpu, _) = self.meshes[draw.mesh].as_ref()?;
@@ -198,7 +214,7 @@ impl StaticMeshes {
             if let Some((buffer, start, size)) = instances {
                 encoder.set_vertex_buffer(1, slice(buffer, start, size));
             }
-            encoder.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            encoder.set_index_buffer(mesh.indices.slice(..), mesh.index_format);
             if let Some(group) = group {
                 encoder.set_bind_group(1, group, &[]);
             }
@@ -224,7 +240,7 @@ impl StaticMeshes {
     ) -> impl Iterator<Item = (&'a wgpu::RenderPipeline, Binding<'a>, Option<&'a wgpu::BindGroup>)> + 'a {
         draws.iter().filter_map(move |draw| {
             let (_, shading) = self.meshes[draw.mesh].as_ref()?;
-            let pipeline = pipelines.of(*shading, self.merged(draw))?;
+            let pipeline = pipelines.of(*shading, self.merged(draw), draw.solid)?;
             Some((&**pipeline, self.binding(draw)?, self.group(draw.mesh, *shading, pipelines)))
         })
     }
@@ -276,7 +292,7 @@ impl StaticMeshes {
                     Source::Retained(id, _) => self.retained[id].as_ref().unwrap().merged.as_ref(),
                     _ => None,
                 };
-                pipelines.of(*shading, merged.is_some())?;
+                pipelines.of(*shading, merged.is_some(), draw.solid)?;
                 let instances = match draw.source {
                     Source::Culled { retained, set, slot, draw: d } => {
                         let all = match self.culling.as_ref() {
@@ -317,7 +333,7 @@ impl StaticMeshes {
                 continue;
             }
             let Some((_, shading)) = &self.meshes[draw.mesh] else { continue };
-            if pipelines.of(*shading, self.merged(draw)).is_none() {
+            if pipelines.of(*shading, self.merged(draw), draw.solid).is_none() {
                 continue;
             }
             if !fixed {
@@ -367,7 +383,7 @@ impl StaticMeshes {
             let Some((_, shading)) = &self.meshes[draw.mesh] else {
                 continue;
             };
-            let Some(pipeline) = pipelines.of(*shading, self.merged(draw)) else {
+            let Some(pipeline) = pipelines.of(*shading, self.merged(draw), draw.solid) else {
                 continue;
             };
             let Some((mesh, buffer, indices, instances, indirect, streams)) = self.binding(draw) else { continue };
@@ -386,7 +402,7 @@ impl StaticMeshes {
             }
             if let Some(run) = run {
                 bound.vertices(pass, 1, buffer.unwrap().0, 0, 0);
-                bound.indices(pass, &mesh.indices, wgpu::IndexFormat::Uint32);
+                bound.indices(pass, &mesh.indices, mesh.index_format);
                 match run.command {
                     chunks::Command::Direct { indices } => {
                         pass.draw_indexed(mesh.first_index..mesh.first_index + indices, 0, instances);
@@ -400,7 +416,8 @@ impl StaticMeshes {
             if let Some((buffer, start, size)) = buffer {
                 bound.vertices(pass, 1, buffer, start, size);
             }
-            bound.indices_at(pass, &mesh.indices, wgpu::IndexFormat::Uint32, mesh.first_index as u64 * 4);
+            let offset = mesh.first_index as u64 * mesh.index_format.byte_size() as u64;
+            bound.indices_at(pass, &mesh.indices, mesh.index_format, offset);
             match indirect {
                 Some((args, offset)) => pass.draw_indexed_indirect(args, offset),
                 None => pass.draw_indexed(indices, 0, instances),

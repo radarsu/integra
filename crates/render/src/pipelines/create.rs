@@ -2,8 +2,8 @@
 //! build needs, then each pass's pipelines, reused from the previous build where they are made of
 //! the same.
 
+use super::spec::{COVER_OVER, depth_first, over_depth, solid};
 use super::*;
-use super::spec::{COVER_OVER, depth_first, over_depth};
 
 /// The half-resolution soft sprites' module for a scene multisampled or not (soft_half.rs).
 fn soft_half_module(multisampled: bool) -> &'static str {
@@ -74,11 +74,10 @@ pub(crate) async fn create_pipelines(
         .map(|water| pipeline_layout("water", &[Some(&view_b), Some(water)]));
     let impostor_main_layout = pipeline_layout("impostor", &[Some(&view_b), Some(&layouts.impostor)]);
     // The clouds carried over between frames (clouds.rs) read their target in group 1.
-    let clouds_layout = layouts
-        .clouds
-        .as_ref()
-        .filter(|_| want.cloud_reuse)
-        .map(|clouds| pipeline_layout("clouds", &[Some(&view_b), Some(clouds)]));
+    let clouds_layout = layouts.clouds.as_ref().filter(|_| want.cloud_reuse).map(|[clouds, march]| {
+        let layout = |label, group| pipeline_layout(label, &[Some(&view_b), Some(group)]);
+        (layout("clouds", clouds), layout("cloud march", march))
+    });
     let impostor_depth_layout = pipeline_layout("impostor depth", &[Some(&layouts.view_a), Some(&layouts.impostor)]);
     let textured_layout = pipeline_layout("textured", &[Some(&view_b), Some(&layouts.textured)]);
     // Neither depth pass samples surface maps. Only packed scans need group 1
@@ -267,6 +266,7 @@ pub(crate) async fn create_pipelines(
         color_writes: wgpu::ColorWrites::ALL,
         alpha_to_coverage: false,
         strip: false,
+        solid: false,
     };
     let shapes = &shape_buffers[..];
     // Static meshes in the format they are uploaded in.
@@ -308,6 +308,12 @@ pub(crate) async fn create_pipelines(
             b.pipeline(spec("built", &scene_main, &mesh_module, "vs_built", Some("fs_built"), built, back, main))
                 .await,
         )
+    } else {
+        None
+    };
+    let built_solid = if world {
+        let spec = spec("built solid", &scene_main, &mesh_module, "vs_built", Some("fs_built"), built, back, main);
+        Some(b.pipeline(solid(spec)).await)
     } else {
         None
     };
@@ -510,7 +516,8 @@ pub(crate) async fn create_pipelines(
             .await
         },
         merged_main: {
-            b.pipeline(spec(
+            // (A set that fades is not merged.)
+            b.pipeline(solid(spec(
                 "merged static mesh",
                 &scene_main,
                 plain,
@@ -519,7 +526,7 @@ pub(crate) async fn create_pipelines(
                 merged_plain,
                 back,
                 main,
-            ))
+            )))
             .await
         },
         merged_plain_pre: if want.prepass {
@@ -636,7 +643,7 @@ pub(crate) async fn create_pipelines(
         },
         merged_stone: if world {
             Some(
-                b.pipeline(spec(
+                b.pipeline(solid(spec(
                     "merged stone",
                     &scene_main,
                     &mesh_module,
@@ -645,7 +652,7 @@ pub(crate) async fn create_pipelines(
                     merged,
                     back,
                     main,
-                ))
+                )))
                 .await,
             )
         } else {
@@ -688,6 +695,10 @@ pub(crate) async fn create_pipelines(
         box_main: {
             b.pipeline(spec("box", &scene_main, &scene_module, "vs_box", Some("fs_scene"), shapes, back, main)).await
         },
+        box_solid: {
+            let spec = spec("box solid", &scene_main, &scene_module, "vs_box", Some("fs_scene"), shapes, back, main);
+            b.pipeline(solid(spec)).await
+        },
         glass_main: {
             b.pipeline(PipelineSpec {
                 depth_write: false,
@@ -697,8 +708,9 @@ pub(crate) async fn create_pipelines(
             .await
         },
         sphere_main: {
-            b.pipeline(spec("sphere", &scene_main, &scene_module, "vs_sphere", Some("fs_scene"), shapes, back, main))
-                .await
+            // (A sphere has no part in a handover.)
+            let spec = spec("sphere", &scene_main, &scene_module, "vs_sphere", Some("fs_scene"), shapes, back, main);
+            b.pipeline(solid(spec)).await
         },
         mesh_clear: {
             b.pipeline(spec(
@@ -715,6 +727,83 @@ pub(crate) async fn create_pipelines(
         },
         mesh_main: {
             b.pipeline(spec("static mesh", &scene_main, plain, "vs_mesh", Some("fs_mesh"), meshes, back, main)).await
+        },
+        solid: SolidPipelines {
+            plain: {
+                let spec =
+                    spec("static mesh solid", &scene_main, plain, "vs_mesh", Some("fs_mesh"), meshes, back, main);
+                Some(b.pipeline(solid(spec)).await)
+            },
+            bark: if world {
+                let spec =
+                    spec("bark solid", &scene_main, &mesh_module, "vs_mesh", Some("fs_bark"), meshes, back, main);
+                Some(b.pipeline(solid(spec)).await)
+            } else {
+                None
+            },
+            stone: if world {
+                let spec =
+                    spec("stone solid", &scene_main, &mesh_module, "vs_mesh", Some("fs_stone"), meshes, back, main);
+                Some(b.pipeline(solid(spec)).await)
+            } else {
+                None
+            },
+            textured: if world {
+                Some(
+                    b.pipeline(over_depth(solid(spec(
+                        "textured solid",
+                        &textured_layout,
+                        &mesh_module,
+                        "vs_textured",
+                        Some("fs_textured"),
+                        textured,
+                        back,
+                        main,
+                    ))))
+                    .await,
+                )
+            } else {
+                None
+            },
+            layered: match &layered_layouts {
+                Some((layout, _)) => {
+                    let spec = spec(
+                        "layered solid",
+                        layout,
+                        &mesh_module,
+                        "vs_layered",
+                        Some("fs_layered"),
+                        textured,
+                        back,
+                        main,
+                    );
+                    Some(b.pipeline(solid(spec)).await)
+                }
+                None => None,
+            },
+            built: built_solid,
+        },
+        solid_depth: SolidPipelines {
+            textured: if world && want.depth_first {
+                // Only packed scans need group 1, for their vertices' decode (see mesh_passes).
+                let layout = if want.packed { &textured_layout } else { &scene_main };
+                Some(
+                    b.pipeline(depth_first(spec(
+                        "textured first",
+                        layout,
+                        &mesh_module,
+                        "vs_textured_first",
+                        Some("fs_depth_first"),
+                        textured,
+                        back,
+                        main,
+                    )))
+                    .await,
+                )
+            } else {
+                None
+            },
+            ..SolidPipelines::default()
         },
         ground_main,
         bark_main: if world {
@@ -1368,11 +1457,19 @@ pub(crate) async fn create_pipelines(
             .await
         },
         cloud_march: match (&clouds_layout, clouds_module) {
-            (Some(layout), Some(module)) => Some(clouds::march_pipeline(&b, layout, module).await),
+            (Some((_, layout)), Some(module)) => {
+                Some(clouds::pipeline(&b, "cloud march", layout, module, "fs_cloud_march").await)
+            }
+            _ => None,
+        },
+        clouds: match (&clouds_layout, clouds_module) {
+            (Some((layout, _)), Some(module)) => {
+                Some(clouds::pipeline(&b, "clouds", layout, module, "fs_clouds").await)
+            }
             _ => None,
         },
         sky_reused: match (&clouds_layout, clouds_module) {
-            (Some(layout), Some(module)) => Some(
+            (Some((layout, _)), Some(module)) => Some(
                 b.pipeline(PipelineSpec {
                     depth_write: false,
                     depth_test: DepthTest::NearerOrEqual,

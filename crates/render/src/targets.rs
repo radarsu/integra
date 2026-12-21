@@ -306,7 +306,7 @@ pub(crate) fn create_targets(
         .clouds
         .as_ref()
         .filter(|_| settings.cloud_reuse)
-        .map(|layout| clouds::CloudTargets::new(device, layout, inputs.linear_sampler, full));
+        .map(|[layout, march]| clouds::CloudTargets::new(device, [layout, march], inputs.linear_sampler, full));
     let mut textures = vec![depth_texture, hdr.texture.clone(), stand_in.texture.clone()];
     textures.extend(msaa_texture);
     textures.extend(prepass.iter().flat_map(|(c, d)| [c.texture.clone(), d.texture.clone()]));

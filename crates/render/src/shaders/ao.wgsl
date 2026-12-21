@@ -13,13 +13,17 @@ fn screen_ao(pixel: vec2<f32>, depth: f32) -> f32 {
     return mix(1.0, screen_occlusion(pixel, depth).x, scene.params.y);
 }
 
-// Contact shadows at `pixel` (full-resolution fragment coordinates), upsampled as `screen_ao`
-// is: 1 where the sun reaches, 0 where something just by the surface hides it.
-fn contact_shadow(pixel: vec2<f32>, depth: f32) -> f32 {
-    if (scene.look.y < 0.5) {
-        return 1.0;
+// Opaque surfaces need both channels at the same point. Share the four depth-weighted
+// texture reads, keeping the AO intensity and contact switch independent.
+fn surface_occlusion(pixel: vec2<f32>, depth: f32) -> vec2<f32> {
+    if (scene.params.x < 0.5 && scene.look.y < 0.5) {
+        return vec2<f32>(1.0);
     }
-    return screen_occlusion(pixel, depth).y;
+    let o = screen_occlusion(pixel, depth);
+    return vec2<f32>(
+        select(1.0, mix(1.0, o.x, scene.params.y), scene.params.x >= 0.5),
+        select(1.0, o.y, scene.look.y >= 0.5),
+    );
 }
 
 // The half-resolution occlusion target at `pixel`, depth-aware: ambient occlusion, contact shadows.

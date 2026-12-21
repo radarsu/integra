@@ -5,7 +5,7 @@ use super::retained::{merge, transformed};
 use super::upload::{ACROSS_LENGTHS, ACROSS_STEP, ACROSS_TURNS, BLADE_PATTERN, with_blade_partners};
 
 /// Read `buffer` back (tests only).
-fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u8> {
+pub(crate) fn read(device: &wgpu::Device, queue: &wgpu::Queue, buffer: &wgpu::Buffer) -> Vec<u8> {
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
         size: buffer.size(),

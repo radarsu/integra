@@ -198,7 +198,7 @@ pub(crate) mod tests {
             let stride = if renderer.settings().packed_vertices { 24 } else { size_of::<MeshVertex>() as u64 };
             assert_eq!(
                 renderer.gpu_memory().part(GpuUse::Meshes).buffer_bytes - buffers_before,
-                3 * stride + 12 + 48,
+                3 * stride + 8 + 48, // Three u16 indices padded to a whole GPU word.
                 "vertex and index buffers plus the per-mesh decode uniform"
             );
             // The mesh holds its maps after they are let go, and they are still counted.
@@ -215,7 +215,8 @@ pub(crate) mod tests {
 
     /// WebGL2 (`Fallback`, integra-webgl) draws through naga's GLSL ES 3.00 writer: the textured
     /// and the layered shading's entry points translate there (derivatives and all), each binding
-    /// given a slot as integra-webgl gives it one, in either vertex format.
+    /// given a slot as integra-webgl gives it one, in either vertex format, its overrides processed as
+    /// integra-webgl processes them: as they are, and for solid draws.
     #[test]
     fn the_textured_shading_translates_for_webgl2() {
         for packed in [true, false] {
@@ -239,21 +240,38 @@ pub(crate) mod tests {
                 zero_initialize_workgroup_memory: true,
             };
             let (vertex, fragment) = (naga::ShaderStage::Vertex, naga::ShaderStage::Fragment);
-            for (stage, entry) in [
-                (vertex, "vs_textured"),
-                (vertex, "vs_textured_shadow"),
-                (fragment, "fs_textured"),
-                (vertex, "vs_layered"),
-                (vertex, "vs_layered_depth"),
-                (vertex, "vs_layered_shadow"),
-                (fragment, "fs_layered"),
+            for (stage, entry, solid) in [
+                (vertex, "vs_textured", false),
+                (vertex, "vs_textured_first", false),
+                (vertex, "vs_textured_shadow", false),
+                (fragment, "fs_textured", false),
+                (fragment, "fs_textured", true),
+                (vertex, "vs_layered", false),
+                (vertex, "vs_layered_depth", false),
+                (vertex, "vs_layered_shadow", false),
+                (fragment, "fs_layered", false),
+                (fragment, "fs_layered", true),
             ] {
-                let pipeline =
-                    naga::back::glsl::PipelineOptions { shader_stage: stage, entry_point: entry.into(), multiview: None };
+                let constants = solid.then(|| ("SOLID".to_string(), 1.0)).into_iter().collect();
+                let (module, info) =
+                    naga::back::pipeline_constants::process_overrides(&module, &info, Some((stage, entry)), &constants)
+                        .expect("overrides");
+                let pipeline = naga::back::glsl::PipelineOptions {
+                    shader_stage: stage,
+                    entry_point: entry.into(),
+                    multiview: None,
+                };
                 let mut glsl = String::new();
-                naga::back::glsl::Writer::new(&mut glsl, &module, &info, &options, &pipeline, naga::proc::BoundsCheckPolicies::default())
-                    .and_then(|mut writer| writer.write())
-                    .unwrap_or_else(|e| panic!("{entry} (packed {packed}): {e}"));
+                naga::back::glsl::Writer::new(
+                    &mut glsl,
+                    &module,
+                    &info,
+                    &options,
+                    &pipeline,
+                    naga::proc::BoundsCheckPolicies::default(),
+                )
+                .and_then(|mut writer| writer.write())
+                .unwrap_or_else(|e| panic!("{entry} (packed {packed}): {e}"));
                 assert!(!glsl.is_empty());
             }
         }

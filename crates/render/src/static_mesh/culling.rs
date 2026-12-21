@@ -254,6 +254,8 @@ impl StaticMeshes {
         }
         self.singles.prepare(device, queue, views);
         let has_prepass = needs_depth || self.culling.as_ref().is_some_and(Culling::needs_depth);
+        let chunks = has_prepass && self.lists_chunks(batches);
+        let tested = self.culling.as_mut().is_some_and(|culling| culling.test_chunks(chunks));
         if let Some(culling) = &mut self.culling {
             if has_prepass {
                 let mut slots = views.to_vec();
@@ -286,6 +288,16 @@ impl StaticMeshes {
             draws[prepass].clear();
         }
         let active_views = views.len() + usize::from(has_prepass);
+        let (leaving, handed) = (self.leaving, &self.handed);
+        // Whether a draw of `mesh` leaves out no fragment (*Solid draws*): asked of the camera's
+        // draws, the only ones shaded.
+        let whole = |shading: Shading, mesh: usize, fades: Fades, sphere: Sphere| match shading {
+            Shading::Built => handed.get(&mesh).is_none_or(|&[near, far]| !leaving.hands_over(near, far, sphere)),
+            Shading::Plain | Shading::Bark | Shading::Stone | Shading::Textured | Shading::Layered => {
+                !leaving.fades(fades, sphere)
+            }
+            _ => false,
+        };
         for (v, list) in draws[..active_views].iter_mut().enumerate() {
             list.clear();
             let seen = if v == prepass { 0 } else { v };
@@ -297,38 +309,50 @@ impl StaticMeshes {
                 }
                 match batches[index] {
                     MeshBatch::Transient { instances, .. } => {
+                        let bounds = self.bounds[mesh];
+                        let all_whole = |drawn: &[MeshInstance]| {
+                            v == 0
+                                && drawn.iter().all(|i| {
+                                    whole(shading, mesh, Fades::of(std::slice::from_ref(i)), instance_sphere(i, bounds))
+                                })
+                        };
                         if let Plan::Buckets(span) = &self.plans[index] {
                             // The runs of this batch's groups the view draws (the prepass: the
                             // camera's).
                             self.runs.clear();
                             view_ranges(&self.buckets[span.clone()], seen, &mut self.packed, &mut self.runs);
+                            let packed = &self.packed;
                             list.extend(self.runs.iter().map(|range| Draw {
                                 mesh,
                                 source: Source::Transient,
                                 range: range.clone(),
+                                solid: all_whole(&packed[range.start as usize..range.end as usize]),
                             }));
                             continue;
                         }
                         if v == prepass {
                             // The camera's own, as packed for it.
                             if let Plan::Camera(range) = &self.plans[index] {
-                                list.push(Draw { mesh, source: Source::Transient, range: range.clone() });
+                                list.push(Draw { mesh, source: Source::Transient, range: range.clone(), solid: false });
                             }
                             continue;
                         }
                         let start = self.packed.len() as u32;
-                        view.cull_instances(instances, self.bounds[mesh], &mut self.packed);
+                        view.cull_instances(instances, bounds, &mut self.packed);
                         let end = self.packed.len() as u32;
                         if end > start {
                             self.plans[index] = Plan::Camera(start..end);
-                            list.push(Draw { mesh, source: Source::Transient, range: start..end });
+                            let solid = all_whole(&self.packed[start as usize..end as usize]);
+                            list.push(Draw { mesh, source: Source::Transient, range: start..end, solid });
                         }
                     }
                     MeshBatch::Retained(id) => {
+                        let whole = |set: &InstanceSet| v == 0 && whole(shading, mesh, set.fades, set.root);
                         if let Plan::Single(slot) = self.plans[index] {
                             if self.singles.masks[slot] & (1 << seen) != 0 {
                                 let start = slot as u32;
-                                list.push(Draw { mesh, source: Source::Single(id.0), range: start..start + 1 });
+                                let solid = v == 0 && self.retained[id.0].as_ref().is_some_and(|r| whole(&r.set));
+                                list.push(Draw { mesh, source: Source::Single(id.0), range: start..start + 1, solid });
                             }
                             continue;
                         }
@@ -353,6 +377,8 @@ impl StaticMeshes {
                                 mesh,
                                 source: Source::Culled { retained: id.0, set, slot: v as u32, draw },
                                 range: 0..0,
+                                // (The GPU dresses an LOD set's instances as it picks their levels.)
+                                solid: r.lods.is_none() && whole(&r.set),
                             });
                             continue;
                         }
@@ -361,20 +387,24 @@ impl StaticMeshes {
                             let level = lod.draws[draw].0;
                             let Some(sub) = lod.subs.get(level) else { continue };
                             let plan = &sub.views[seen];
+                            let solid = whole(&sub.set);
                             for range in &plan.ranges {
                                 list.push(Draw {
                                     mesh,
                                     source: Source::Lod { retained: id.0, level, packed: plan.packed },
                                     range: range.clone(),
+                                    solid,
                                 });
                             }
                             continue;
                         }
+                        let solid = whole(&r.set);
                         for range in &r.views[seen].ranges {
                             list.push(Draw {
                                 mesh,
                                 source: Source::Retained(id.0, r.views[seen].packed),
                                 range: range.clone(),
+                                solid,
                             });
                         }
                     }
@@ -389,11 +419,12 @@ impl StaticMeshes {
                     mesh: draw.mesh,
                     source: Source::Culled { retained, set, slot: slot + 1, draw: d },
                     range: 0..0,
+                    solid: false,
                 }),
                 _ => None,
             }));
         }
-        self.prepare_chunks(device, queue);
+        self.prepare_chunks(device, queue, tested);
         self.instances.upload(device, queue, &self.packed);
         has_prepass
     }
@@ -433,7 +464,7 @@ impl StaticMeshes {
         occlusion: bool,
     ) {
         if let Some(culling) = &self.culling {
-            culling.encode_main(encoder, profiler, occlusion);
+            culling.encode_main(encoder, profiler, occlusion, self.tested_chunks().filter(|_| occlusion));
         }
     }
 

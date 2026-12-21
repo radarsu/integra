@@ -249,8 +249,9 @@ fn fs_scene(in: VertexOut) -> @location(0) vec4<f32> {
     let lit_up = select(1.0, 0.0, in.material.z > 0.0);
     s = weathered(s, in.world, lit_up, lit_up);
     let depth = -(view.view * vec4<f32>(in.world, 1.0)).z;
-    let ao = screen_ao(in.clip.xy, depth);
-    let shadow = sun_shadow(in.world, geometric, depth) * contact_shadow(in.clip.xy, depth);
+    let hidden = surface_occlusion(in.clip.xy, depth);
+    let ao = hidden.x;
+    let shadow = sun_shadow(in.world, geometric, depth) * hidden.y;
     let color = shade_surface(s, in.world, ao, shadow);
     return encode_hdr(apply_fog(color, in.world));
 }

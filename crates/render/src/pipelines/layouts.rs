@@ -208,7 +208,7 @@ pub(crate) fn create_layouts(device: &wgpu::Device, tier: Tier) -> Layouts {
         ),
         textured: layout("surface maps", &scan_entries(false)),
         layered: layout("layered surface maps", &scan_entries(true)),
-        clouds: (tier >= Tier::High).then(|| clouds::layout(device)),
+        clouds: (tier >= Tier::High).then(|| [clouds::layout(device), clouds::march_layout(device)]),
         vfx: crate::vfx::layout(device),
         distortion: (tier >= Tier::High).then(|| std::sync::Arc::new(crate::distortion::layouts(device))),
         soft_half: std::sync::Arc::new(crate::soft_half::layouts(device)),

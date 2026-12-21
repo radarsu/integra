@@ -180,6 +180,116 @@ impl Held {
     }
 }
 
+/// Metres past a receiver its shadow may be looked up at, whatever the texels' size: what strands
+/// are offset by (strands.wgsl, 16 mm).
+const LOOKUP_REACH: f32 = 0.02;
+
+/// What of each cascade this frame looks up ([`Receivers::new`]: the camera's slice of it, and what is
+/// lit at a point just off the picture), along the light's axes from the cascade's centre. A
+/// cascade is a square round the sphere round its slice, so a good part of it is never looked up. What can
+/// only shadow that part need not be drawn, nor any texel of it: a caster shadows what is straight behind
+/// it along the light, so one beside every receiver, or behind them all, darkens nothing.
+///
+/// Only a cascade drawn whole for this frame alone may be cut down so (`prepare.rs`): one that is
+/// kept (shadow_cache.rs) holds what later frames look up too.
+pub(crate) struct Receivers {
+    basis: Basis,
+    eye: Vec3,
+    forward: Vec3,
+    tile: u32,
+    /// Per cascade: where its slice begins (its blend with the one before included), the cascade,
+    /// and the least and the most of what is looked up in it along the light's right, up and
+    /// forward (none: everywhere).
+    slices: Vec<(f32, Cascade, Option<[Vec3; 2]>)>,
+}
+
+impl Receivers {
+    pub(crate) fn new(camera: &CameraShape, basis: &Basis, cascades: &[Cascade], tile: u32) -> Receivers {
+        let mut start = 0.0;
+        let slices = cascades.iter().map(|&c| {
+            // `map_shadow` blends into the next cascade over the last 15% of each.
+            let from = start * 0.85;
+            start = c.split;
+            let mut bounds = [[f32::MAX; 3], [f32::MIN; 3]];
+            for corner in slice_corners(camera, from, c.split) {
+                extend(&mut bounds, basis, &c, corner, 0.0);
+            }
+            (from, c, Some(bounds))
+        });
+        Receivers { basis: *basis, eye: camera.eye, forward: camera.forward, tile, slices: slices.collect() }
+    }
+
+    /// Something is lit at a point within `radius` of `center` that may be off the picture.
+    pub(crate) fn light(&mut self, center: Vec3, radius: f32) {
+        let depth = dot(sub(center, self.eye), self.forward);
+        for (from, c, bounds) in &mut self.slices {
+            // (What is behind the eye is looked up in the first.)
+            if let (true, Some(bounds)) = (depth - radius < c.split && (depth + radius > *from || *from <= 0.0), bounds)
+            {
+                extend(bounds, &self.basis, c, center, radius);
+            }
+        }
+    }
+
+    /// Anything of cascade `c` may be looked up.
+    pub(crate) fn everywhere(&mut self, c: usize) {
+        self.slices[c].2 = None;
+    }
+
+    /// Anything that lies `from` metres or more before the eye may be lit off the picture.
+    pub(crate) fn everywhere_from(&mut self, from: f32) {
+        for (_, c, bounds) in &mut self.slices {
+            if c.split > from {
+                *bounds = None;
+            }
+        }
+    }
+
+    /// Whether what is looked up in some cascade comes within `texels` of its tile's edge.
+    pub(crate) fn reach_edge(&self, texels: f32) -> bool {
+        self.slices.iter().any(|(_, c, bounds)| {
+            bounds.is_some_and(|[lo, hi]| (0..2).any(|k| lo[k].abs().max(hi[k].abs()) > c.radius - texels * c.texel))
+        })
+    }
+
+    /// The texels of cascade `c` that may be looked up: from its tile's corner, half-open.
+    pub(crate) fn rect(&self, c: usize) -> [u32; 4] {
+        let side = self.tile as f32;
+        let (_, c, Some([lo, hi])) = &self.slices[c] else { return [0, 0, self.tile, self.tile] };
+        let margin = HOLD_MARGIN + LOOKUP_REACH / c.texel;
+        // (x right, y down.)
+        let at = |metres: f32| (metres / c.radius * 0.5 + 0.5) * side;
+        let low = |v: f32| (v - margin).floor().clamp(0.0, side - 1.0) as u32;
+        let high = |v: f32| (v + margin).ceil().clamp(1.0, side) as u32;
+        [low(at(lo[0])), low(at(-hi[1])), high(at(hi[0])), high(at(-lo[1]))]
+    }
+
+    /// The planes round what can cast into what is looked up of cascade `c`, as [`Cascade::planes`]
+    /// has them round what can cast into all of it.
+    pub(crate) fn planes(&self, c: usize) -> [[f32; 4]; 6] {
+        let (_, c, bounds) = &self.slices[c];
+        let mut planes = c.planes(&self.basis);
+        if let Some([lo, hi]) = bounds {
+            let margin = HOLD_MARGIN * c.texel + LOOKUP_REACH;
+            // The offsets of planes at the cascade's own radius, brought in to the receivers.
+            for (plane, extent) in planes.iter_mut().zip([-lo[0], hi[0], -lo[1], hi[1], hi[2]]) {
+                plane[3] -= (c.radius - (extent + margin)).max(0.0);
+            }
+        }
+        planes
+    }
+}
+
+/// Grow `bounds` to a sphere's, along the light's axes from `cascade`'s centre.
+fn extend([lo, hi]: &mut [Vec3; 2], basis: &Basis, cascade: &Cascade, center: Vec3, radius: f32) {
+    let d = sub(center, cascade.center);
+    for (k, axis) in [basis.right, basis.up, basis.forward].into_iter().enumerate() {
+        let at = dot(d, axis);
+        lo[k] = lo[k].min(at - radius);
+        hi[k] = hi[k].max(at + radius);
+    }
+}
+
 /// The cascade round `corners` (its slice, ending `end` from the camera), `room` (a share of its
 /// radius) larger than they need.
 fn cascade(corners: &[Vec3; 8], basis: &Basis, end: f32, tile: u32, room: f32) -> Cascade {
@@ -233,7 +343,8 @@ impl Cascade {
         (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
     }
 
-    /// The same caster prism as `touches`, including reach behind the cascade.
+    /// The planes round what can cast a shadow into it, as far behind it (towards the sun) as
+    /// [`CASTER_REACH`].
     pub(crate) fn planes(&self, basis: &Basis) -> [[f32; 4]; 6] {
         let plane = |axis: Vec3, sign: f32, extent: f32| {
             [axis[0] * sign, axis[1] * sign, axis[2] * sign, extent - sign * dot(self.center, axis)]
@@ -246,16 +357,6 @@ impl Cascade {
             plane(basis.forward, -1.0, self.radius),
             plane(basis.forward, 1.0, self.radius + CASTER_REACH),
         ]
-    }
-
-    /// Whether a sphere can cast a shadow into this cascade.
-    pub(crate) fn touches(&self, basis: &Basis, center: Vec3, radius: f32) -> bool {
-        let d = sub(center, self.center);
-        let reach = self.radius + radius;
-        dot(d, basis.right).abs() <= reach
-            && dot(d, basis.up).abs() <= reach
-            && dot(d, basis.forward) <= reach
-            && dot(d, basis.forward) >= -(reach + CASTER_REACH)
     }
 }
 
@@ -362,5 +463,60 @@ mod tests {
         for c in 2..4 {
             assert!(moves[c] * 4 <= fresh_moves[c], "cascade {c} moved {} times, a fresh one {}", moves[c], fresh_moves[c]);
         }
+    }
+
+    fn casts(receivers: &Receivers, c: usize, center: Vec3, radius: f32) -> bool {
+        crate::Frustum::new(receivers.planes(c)).intersects_sphere(center, radius)
+    }
+
+    #[test]
+    fn receivers_hold_every_lookup_and_every_caster_onto_it() {
+        let sun = normalize_or_zero([0.4, 0.6, -0.3]);
+        let (basis, tile) = (light_basis(sun), 1024);
+        let mut seen = 0;
+        for (k, yaw) in (0..24).map(|k| (k, k as f32 * 0.27)) {
+            let camera = camera([k as f32 * 3.1, 2.0, -7.0], [yaw.cos(), 0.2 * yaw.sin() - 0.1, yaw.sin()]);
+            let cascades = cascades(&camera, sun, 120.0, 4, tile);
+            let mut receivers = Receivers::new(&camera, &basis, &cascades, tile);
+            // A puff lit at a point off the picture, to its left.
+            let puff = add(camera.eye, add(scale(camera.forward, 9.0), scale(camera.right, -9.0)));
+            receivers.light(puff, 1.5);
+            let mut lit = vec![(9.0, puff)];
+            for i in 0..512u32 {
+                let unit = |n: u32| (i.wrapping_mul(n) >> 7) as f32 % 97.0 / 96.0;
+                let (depth, x, y) = (
+                    0.1 + 119.8 * unit(2654435761).powi(2),
+                    unit(1597334677) * 2.0 - 1.0,
+                    unit(3812015801) * 2.0 - 1.0,
+                );
+                let h = depth * camera.tan_half_fov;
+                let across = add(scale(camera.right, x * h * camera.aspect), scale(camera.up, y * h));
+                lit.push((depth, add(camera.eye, add(scale(camera.forward, depth), across))));
+            }
+            for (depth, p) in lit {
+                let c = cascades.iter().position(|c| depth < c.split).unwrap();
+                // Its own cascade, and the next where the two blend.
+                for c in [Some(c), (depth > cascades[c].split * 0.9 && c < 3).then_some(c + 1)].into_iter().flatten() {
+                    let at = texel_of(&cascades[c], p, tile);
+                    let [x0, y0, x1, y1] = receivers.rect(c).map(|v| v as f32);
+                    let within =
+                        |v: f32, lo: f32, hi: f32| (lo == 0.0 || v >= lo + 5.0) && (hi == tile as f32 || v <= hi - 5.0);
+                    assert!(within(at[0], x0, x1) && within(at[1], y0, y1), "{at:?} outside {:?}", receivers.rect(c));
+                    // What stands towards the sun from it casts onto it.
+                    for up in [0.0, 5.0, 40.0] {
+                        assert!(casts(&receivers, c, add(p, scale(sun, up)), 0.1), "a caster {up} m up the light");
+                    }
+                    seen += 1;
+                }
+            }
+            for (c, cascade) in cascades.iter().enumerate() {
+                let [x0, y0, x1, y1] = receivers.rect(c);
+                assert!(x0 < x1 && y0 < y1 && x1 <= tile && y1 <= tile);
+                // And no more than the whole cascade's.
+                let outside = add(cascade.center, scale(basis.right, cascade.radius * 1.1));
+                assert!(!casts(&receivers, c, outside, 0.0));
+            }
+        }
+        assert!(seen > 10000, "{seen}");
     }
 }
