@@ -262,6 +262,22 @@ The `dev` profile is optimised (`opt-level = 3`, incremental), because tests sim
 of ticks; `--release` is for benchmarks and shipping. On WSL, where `/dev/dxg` shares the host's
 GPU, run anything that renders through `scripts/soft.sh`, which keeps it on CPU rasterisers.
 
+### Parallel worktrees: Kache pilot
+
+For builds in parallel checkouts, install the measured Kache version and run Cargo through the
+opt-in wrapper:
+
+```sh
+cargo install kache --locked --version 2.5.1
+scripts/cargo-kache.sh build --locked --workspace
+kache stats --full --last-build --root "$PWD"
+```
+
+The wrapper selects Kache for that command and keeps Cargo's `target/` inside this checkout, so
+worktrees share Kache's per-user store without sharing Cargo's writable build state. Plain Cargo
+commands stay unchanged. The first compiler build fills a fresh Kache store. Ephemeral CI runners
+need a persistent or remote Kache store before they can reuse outputs across jobs.
+
 ### The headless toolkit
 
 `integra-cli` is generic over the game: a game's own binary calls
