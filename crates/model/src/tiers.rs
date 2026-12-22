@@ -236,6 +236,49 @@ pub fn chain(maps: Textures) -> Vec<Textures> {
     levels
 }
 
+/// How finely a model wears its surface maps: of its textured triangles (`indices` into
+/// `vertices`, those flagged [`crate::bake::TEXTURED`]), each wears √(its UV area / its surface
+/// area) of the maps' UV units along a metre, and this is the least of those worn by all but the
+/// coarsest `coarse` share of its textured surface (by area; 0: the coarsest triangle of all), to
+/// within a sixteenth of a doubling. A map `w` texels wide lays `w ×` this texels along a metre of
+/// the surface: what a renderer weighs against the pixels a metre of it covers on screen to know
+/// which level it samples. None without a textured triangle of any area. One pass over the
+/// triangles, nothing allocated.
+pub fn uv_per_metre(vertices: &[crate::bake::Vertex], indices: &[u32], coarse: f32) -> Option<f32> {
+    // Areas by log2 of what each wears, in steps of an eighth of a doubling from 2^-LOWEST.
+    const STEPS: usize = 8;
+    const LOWEST: f32 = 16.0;
+    let mut areas = [0.0f32; 2 * LOWEST as usize * STEPS];
+    let textured = |v: &crate::bake::Vertex| v.material & crate::bake::TEXTURED != 0;
+    for t in indices.as_chunks::<3>().0 {
+        let [Some(a), Some(b), Some(c)] = t.map(|i| vertices.get(i as usize)) else { continue };
+        if !(textured(a) && textured(b) && textured(c)) {
+            continue;
+        }
+        let edge = |p: [f32; 3], q: [f32; 3]| [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+        let (e1, e2) = (edge(a.position, b.position), edge(a.position, c.position));
+        let cross = [e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]];
+        let surface = (cross[0] * cross[0] + cross[1] * cross[1] + cross[2] * cross[2]).sqrt();
+        let (u1, u2) = ([b.uv[0] - a.uv[0], b.uv[1] - a.uv[1]], [c.uv[0] - a.uv[0], c.uv[1] - a.uv[1]]);
+        let picture = (u1[0] * u2[1] - u1[1] * u2[0]).abs();
+        if surface > 1e-12 && picture > 0.0 {
+            let step = ((0.5 * (picture / surface).log2() + LOWEST) * STEPS as f32).floor();
+            areas[(step.max(0.0) as usize).min(areas.len() - 1)] += surface;
+        }
+    }
+    let total: f32 = areas.iter().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let past = total * coarse.clamp(0.0, 1.0);
+    let mut covered = 0.0;
+    let step = areas.iter().position(|&area| {
+        covered += area;
+        area > 0.0 && covered > past
+    })?;
+    Some(((step as f32 + 0.5) / STEPS as f32 - LOWEST).exp2())
+}
+
 /// One level's texels padded (edge texels repeated) to whole blocks, for an encoder.
 pub fn padded(rgba: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
     let (pw, ph) = (width.div_ceil(BLOCK) * BLOCK, height.div_ceil(BLOCK) * BLOCK);
@@ -316,5 +359,32 @@ mod tests {
         assert_eq!(rgba8_bytes(4, 4), (16 + 4 + 1) * 12);
         assert_eq!(Blocks::level_bytes(8, 8, 0), 4 * 16);
         assert_eq!(Blocks::level_bytes(8, 8, 2), 16, "a 2×2 level is one block");
+    }
+
+    #[test]
+    fn how_finely_a_model_wears_its_maps_leaves_out_its_coarsest_share() {
+        use crate::bake::{TEXTURED, Vertex};
+        // Two unit squares (a metre a side): one wears a tenth of the maps' width along a metre,
+        // the other, three times its area, a hundredth; and an untextured one, ignored.
+        let square = |x: f32, side: f32, uv: f32, material: u32| -> [Vertex; 4] {
+            [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[u, v]| Vertex {
+                position: [x + u * side, v * side, 0.0],
+                uv: [u * uv, v * uv],
+                material,
+                ..Vertex::default()
+            })
+        };
+        let mut vertices = Vec::new();
+        vertices.extend(square(0.0, 1.0, 0.1, TEXTURED));
+        vertices.extend(square(2.0, 3f32.sqrt(), 0.01 * 3f32.sqrt(), TEXTURED));
+        vertices.extend(square(5.0, 1.0, 1.0, 0));
+        let indices: Vec<u32> = (0..3).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|i| q * 4 + i)).collect();
+        let at = |coarse: f32| uv_per_metre(&vertices, &indices, coarse).unwrap();
+        // To within a sixteenth of a doubling.
+        let near = |got: f32, want: f32| (got / want).log2().abs() <= 1.0 / 16.0;
+        assert!(near(at(0.0), 0.01), "the coarsest: {}", at(0.0));
+        assert!(near(at(0.5), 0.01), "half the area is still the coarse square's: {}", at(0.5));
+        assert!(near(at(0.8), 0.1), "past its three quarters, the fine one's: {}", at(0.8));
+        assert_eq!(uv_per_metre(&vertices[8..], &[0, 1, 2], 0.0), None, "nothing textured");
     }
 }

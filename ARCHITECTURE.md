@@ -105,7 +105,7 @@ supplies), `integra-matter` (destructible volumetric matter over the land), `int
 sightlines, hit queries over moving bodies and a body's recent past),
 `integra-physics` (deterministic swept character and prop motion through those solids, and what a
 character controller needs round it: climbing, getting a wedged body out, not taking the step of a
-body at rest), `integra-navigation` (where an agent can go and how it gets there: a tiled layered
+body at rest; and rigid bodies that turn, tip over, stack and sleep, `rigid`), `integra-navigation` (where an agent can go and how it gets there: a tiled layered
 grid of floors (with barriers no walker passes, stands on or climbs), hierarchical search, routes,
 flow fields (a fine one round a goal, and over a whole map a `Beacon`: the next entrance on the
 cheapest way from every entrance, each tile's field made the first time a walker there asks,
@@ -446,6 +446,7 @@ The simulation and its server:
 - [time.md](docs/architecture/time.md): turning a world back to an earlier moment, and a map's own time standing still
 - [weather.md](docs/architecture/weather.md): a weather over a whole map's sky as world state
 - [recordings.md](docs/architecture/recordings.md): a recording's files, and replays and forks from them
+- [notes.md](docs/architecture/notes.md): why an entity did what it did, said by the rule that decided, heard only when a tool replays the moment (`integra why`)
 - [screenings.md](docs/architecture/screenings.md): episodes worth watching, watched live or replayed instead of one's own world
 
 The client and the network:
@@ -462,6 +463,7 @@ Content as data:
 - [settlements.md](docs/architecture/settlements.md): towns planned on generated land, built in a game's style (`crates/settlement`)
 - [surfaces.md](docs/architecture/surfaces.md): one vocabulary of surface patterns and one standard they are drawn to (`crates/surface`)
 - [solids.md](docs/architecture/solids.md): hulls, boxes cut by planes, drawn exactly as they collide
+- [rigid-bodies.md](docs/architecture/rigid-bodies.md): solids that fall, tip over, stack and sleep (`integra_physics::rigid`)
 - [navigation.md](docs/architecture/navigation.md): where agents can go, routes, flow fields and lines of sight
 - [props.md](docs/architecture/props.md): plants and rocks generated as meshes at four levels of detail (`crates/props`)
 - [detail-meshes.md](docs/architecture/detail-meshes.md): secondary forms and kits generated for clients and tools (`crates/detail`)
@@ -481,4 +483,5 @@ Presentation:
 Holding the line:
 
 - [performance-guards.md](docs/architecture/performance-guards.md): the arenas against Bevy, three.js and PlayCanvas, guards and budgets
+- [faults.md](docs/architecture/faults.md): planted faults, one line each, switched on at run time, that some test must catch (`scripts/faults.py`)
 - [not-yet.md](docs/architecture/not-yet.md): what the engine deliberately leaves out for now

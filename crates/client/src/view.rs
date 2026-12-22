@@ -424,7 +424,7 @@ impl Smoother {
             self.previous = Some(position);
         } else {
             // Shift both interpolation ends, and show the difference as a fading offset.
-            self.offset += error;
+            self.offset += if integra_kernel::fault!("client.correction_offset_negated") { -error } else { error };
             self.previous = self.previous.map(|p| p - error);
         }
         self.current = Some(position);

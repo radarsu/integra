@@ -16,8 +16,11 @@ pub const EASE: f32 = 0.6;
 
 const S: f32 = std::f32::consts::FRAC_1_SQRT_2;
 
+/// Rays in the fan.
+pub const FAN: usize = 13;
+
 /// The fan: straight up, up and out, level (unit vectors), and how much each counts.
-const RAYS: [([f32; 3], f32); 13] = [
+const RAYS: [([f32; 3], f32); FAN] = [
     ([0.0, 1.0, 0.0], 3.0),
     ([S, S, 0.0], 1.5),
     ([-S, S, 0.0], 1.5),
@@ -69,11 +72,14 @@ pub struct Probe {
     next: usize,
     cast: usize,
     space: Space,
+    /// How open the space is (1: nothing near round or over; 0: walled in and roofed), eased as
+    /// the space is.
+    open: f32,
 }
 
 impl Default for Probe {
     fn default() -> Self {
-        Probe { hits: [REACH; RAYS.len()], next: 0, cast: 0, space: Space::OPEN }
+        Probe { hits: [REACH; RAYS.len()], next: 0, cast: 0, space: Space::OPEN, open: 1.0 }
     }
 }
 
@@ -96,17 +102,26 @@ impl Probe {
             self.next = (self.next + 1) % RAYS.len();
             self.cast += 1;
         }
-        let judged = judge(&self.hits);
-        self.space = if self.cast <= RAYS.len() {
-            judged
+        let (judged, closed) = judge(&self.hits);
+        if self.cast <= RAYS.len() {
+            self.space = judged;
+            self.open = 1.0 - closed;
         } else {
-            self.space.towards(&judged, 1.0 - (-dt.max(0.0) / EASE).exp())
-        };
+            let k = 1.0 - (-dt.max(0.0) / EASE).exp();
+            self.space = self.space.towards(&judged, k);
+            self.open += (1.0 - closed - self.open) * k;
+        }
         self.space
     }
 
     pub fn space(&self) -> Space {
         self.space
+    }
+
+    /// How open the space round the listener is: 1 with nothing near round it or over it (a
+    /// plain), towards 0 walled in and roofed (a room, a tunnel).
+    pub fn open(&self) -> f32 {
+        self.open
     }
 
     /// Start over (another place: a warp, another world).
@@ -115,8 +130,8 @@ impl Probe {
     }
 }
 
-/// What the fan's hits say.
-fn judge(hits: &[f32; RAYS.len()]) -> Space {
+/// What the fan's hits say, and how closed in the space is (0..1).
+fn judge(hits: &[f32; RAYS.len()]) -> (Space, f32) {
     let mut closed = 0.0;
     let mut weight = 0.0;
     let mut struck = 0.0;
@@ -131,9 +146,10 @@ fn judge(hits: &[f32; RAYS.len()]) -> Space {
     }
     let closed = closed / weight;
     let size = if n > 0.0 { struck / n } else { REACH };
-    Space {
+    let space = Space {
         decay: Space::OPEN.decay + closed * (0.4 + size / 14.0).min(3.0),
         damping: Space::OPEN.damping - 0.25 * closed,
         wet: Space::OPEN.wet + 0.33 * closed,
-    }
+    };
+    (space, closed)
 }

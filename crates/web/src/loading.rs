@@ -48,6 +48,9 @@ pub use integra_data::Need;
 mod steps;
 pub use steps::{Spent, Step, Steps};
 
+pub mod sharpness;
+pub use sharpness::Sharpness;
+
 /// How fast the veil's bar creeps on between steps of the work it follows (`Veil::creep`): the
 /// time over which it covers most of what is left of the way to where it creeps (milliseconds).
 pub const CREEP_MS: f64 = 6_000.0;
@@ -377,6 +380,17 @@ pub fn look_budget() -> u64 {
     crate::journal::tap("look_budget", || (device_memory_gb() * 64.0 * MB).clamp(192.0 * MB, 512.0 * MB) as u64)
 }
 
+/// Bytes the finer levels of character looks' maps may take on the GPU above their tails
+/// ([`Sharpness`]): `tuning`'s share per GB of the device's memory, within its floor and cap. Apart
+/// from [`look_budget`], which holds the looks themselves at their tails.
+pub fn sharpness_budget(tuning: &sharpness::Tuning) -> u64 {
+    const MB: f64 = 1e6;
+    let [floor, cap] = tuning.budget_mb;
+    crate::journal::tap("sharpness_budget", || {
+        (device_memory_gb() * tuning.budget_mb_per_gb * MB).clamp(floor * MB, cap * MB) as u64
+    })
+}
+
 /// How many of the worlds last left the page keeps drawn-ready for a journey back (their map,
 /// its props and town, and the land around it), as many as the world in view each: one where the
 /// device says it has 8 GB or more (a desktop that says nothing is taken to), none below, where a
@@ -399,22 +413,29 @@ fn device_memory_gb() -> f64 {
     8.0
 }
 
-/// The longest side of the look textures to fetch: the graphics' own texture size (the
-/// renderer's `texture_size`), no larger than the biggest tier whose maps
-/// ([`LOOKS_HELD`] looks' worth, block-compressed or RGBA8) fit `budget` ([`look_budget`]). The
-/// renderer drops levels over the graphics' size at upload, so a tier larger than it is never
-/// needed.
+/// The longest side of the maps of a model fetched whole at one tier (a monster, a colossus; a
+/// character look comes at its tail and sharpens by need, [`Sharpness`]): the graphics' own
+/// texture size (the renderer's `texture_size`), no larger than the biggest tier whose maps
+/// ([`LOOKS_HELD`] models' worth, block-compressed or RGBA8) fit `budget` ([`look_budget`]), and
+/// [`THRIFTY_TIER`] at least. The renderer drops levels over the graphics' size at upload, so a
+/// tier larger than it is never needed.
 pub fn look_tier(texture_size: u32, compressed: bool, budget: u64) -> u32 {
     // Three maps, a third more for their mip chains; a block is a byte a texel, RGBA8 four.
     let bytes = |tier: u64| tier * tier * 3 * 4 / 3 * if compressed { 1 } else { 4 };
-    let afford = LOOK_TIERS.iter().copied().filter(|&t| bytes(u64::from(t)) * LOOKS_HELD <= budget).max();
-    texture_size.min(afford.unwrap_or(LOOK_TIERS[0]))
+    let afford =
+        LOOK_TIERS.iter().copied().filter(|&t| t >= THRIFTY_TIER && bytes(u64::from(t)) * LOOKS_HELD <= budget).max();
+    texture_size.min(afford.unwrap_or(THRIFTY_TIER))
 }
 
-/// The tiers looks are packed at (`integra model pack`'s `TIERS`), smallest first.
-pub const LOOK_TIERS: [u32; 3] = [1024, 2048, 4096];
+/// The tiers models are packed at (`integra model pack`'s `TIERS`), smallest first: a character
+/// look's smallest is the tail it is held at for good ([`Sharpness`]).
+pub const LOOK_TIERS: [u32; 4] = [512, 1024, 2048, 4096];
 
-/// How many looks' maps the look budget should hold at the tier fetched: a crowd on screen.
+/// The finest tier fetched on a slow or metered connection ([`thrifty`]), and the least a model
+/// fetched whole at one tier is fetched at ([`look_tier`]).
+pub const THRIFTY_TIER: u32 = 1024;
+
+/// How many models' maps fetched whole at one tier the look budget should hold: a few on screen.
 pub const LOOKS_HELD: u64 = 6;
 
 thread_local! {
@@ -440,7 +461,7 @@ pub fn look_warming() -> u64 {
 }
 
 /// Whether the connection asks to save data or is slow (`slow_connection`): then nothing is
-/// warmed, and looks come at the smallest tier.
+/// warmed, and maps come no finer than [`THRIFTY_TIER`].
 pub fn thrifty() -> bool {
     crate::journal::tap("thrifty", || save_data() || slow_connection())
 }
@@ -525,6 +546,6 @@ mod tests {
         assert_eq!(look_tier(1024, true, 512 * MB), 1024, "a preset asking less gets less");
         assert_eq!(look_tier(4096, true, 192 * MB), 2048, "a small device holds less");
         assert_eq!(look_tier(4096, false, 192 * MB), 1024);
-        assert_eq!(look_tier(4096, false, 10 * MB), 1024, "the smallest tier at least");
+        assert_eq!(look_tier(4096, false, 10 * MB), THRIFTY_TIER, "the thrifty tier at least: below, a tail");
     }
 }

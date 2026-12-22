@@ -104,7 +104,7 @@ fn detect<E: Edge>(world: &World, before: Captured, emits: &mut Emits<'_>) {
             None => E::changed(world, id, None, Some(now), emits),
         }
     }
-    for (gone, value) in was {
+    for (gone, value) in if crate::fault!("kernel.edge_drops_trailing") { [].iter().peekable() } else { was } {
         E::changed(world, *gone, Some(value), None, emits);
     }
 }

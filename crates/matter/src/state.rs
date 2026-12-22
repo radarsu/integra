@@ -311,7 +311,7 @@ impl Matter {
         for op in ops {
             let key = op.key(base);
             for c in op.bricks(base) {
-                let input = match changed.get(&c) {
+                let input = match changed.get(&c).filter(|_| !integra_kernel::fault!("matter.ops_read_stale_brick")) {
                     Some(ch) => ch.input(),
                     None => match matter.edit(c) {
                         Some(e) => Input::Brick(e.hash),
@@ -719,7 +719,7 @@ fn fill_shape(base: &Base, c: [i32; 3], voxels: &mut [u8], shape: &Shape, with: 
                 if target <= f {
                     continue;
                 }
-                let m = if f > 0 { material(v) } else { with };
+                let m = if f > 0 && !integra_kernel::fault!("matter.top_up_recolours") { material(v) } else { with };
                 added[with as usize] += (target - f) as u32;
                 voxels[at] = voxel(m, target);
             }

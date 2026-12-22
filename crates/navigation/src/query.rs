@@ -199,7 +199,7 @@ impl<'a> Query<'a> {
         let mut at = a;
         while ix < nx || iz < nz {
             let (lhs, rhs) = ((1 + 2 * ix) * nz, (1 + 2 * iz) * nx);
-            let (du, dv) = if lhs == rhs {
+            let (du, dv) = if lhs == rhs && !integra_kernel::fault!("navigation.line_corner_steps_sideways") {
                 ix += 1;
                 iz += 1;
                 (sx, sz)

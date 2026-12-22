@@ -98,7 +98,7 @@ pub fn avoid(me: &Agent, wanted: Vec3, others: &[Agent], horizon: f32) -> Vec3 {
         for &(c, s) in &FAN {
             let turned = Vec3::new(dir.x * c - dir.z * s, 0.0, dir.x * s + dir.z * c) * (speed * scale);
             let sc = score(turned);
-            if sc < best.0 {
+            if sc < best.0 || (integra_kernel::fault!("navigation.avoid_ties_to_last") && sc == best.0) {
                 best = (sc, turned);
             }
         }

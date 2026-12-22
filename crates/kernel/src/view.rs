@@ -97,7 +97,7 @@ pub struct Owners {
 impl Owners {
     /// `relation` names `entity` for this viewer (none: [`EntityId::NONE`]).
     pub fn with(mut self, relation: Ownership, entity: EntityId) -> Owners {
-        self.names.retain(|(r, _)| *r != relation);
+        self.names.retain(|(r, _)| *r != relation || crate::fault!("kernel.owners_rebind_keeps_old_entity"));
         if entity != EntityId::NONE {
             self.names.push((relation, entity));
         }
@@ -181,7 +181,7 @@ impl Redaction {
     /// `SnapshotFilter::component_key`: the redacted ids where the policy depends on them, count
     /// first, so a game may write more after it.
     pub fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
-        if matches!(info.view, View::InSight | View::Owner(_)) {
+        if matches!(info.view, View::InSight | View::Owner(_)) && !crate::fault!("kernel.redaction_key_omits_ids") {
             key.extend_from_slice(&(self.ids.len() as u32).to_le_bytes());
             for id in &self.ids {
                 key.extend_from_slice(&id.0.to_le_bytes());
@@ -332,7 +332,7 @@ impl Rewrites {
     /// `SnapshotFilter::component_key`: what each layer that says anything of it says, top first.
     pub fn component_key(&self, info: &ComponentInfo, key: &mut Vec<u8>) {
         for column in self.layers().filter_map(|layer| layer.rewritten(info.type_id)) {
-            key.push(column.all as u8);
+            key.push(if crate::fault!("kernel.rewrite_key_omits_withhold_all") { 0 } else { column.all as u8 });
             key.extend_from_slice(&(column.rows.len() as u32).to_le_bytes());
             for &(id, row) in &column.rows {
                 key.extend_from_slice(&id.0.to_le_bytes());
@@ -421,7 +421,7 @@ impl World {
             let Some(relation) = info.view.ownership() else { continue };
             let owner = owners.of(relation);
             let ids: Vec<EntityId> = column.rows().alive().filter(|id| Some(*id) != owner).collect();
-            column.remove_entities(&ids);
+            column.remove_entities(if crate::fault!("kernel.owned_leaks") { &ids[ids.len().min(1)..] } else { &ids });
         }
     }
 
@@ -739,5 +739,37 @@ mod tests {
         assert_eq!(through, expected.snapshot());
         assert_eq!(expected.get::<Score>(a), Some(&Score(1)));
         assert_eq!(expected.get::<Pos>(b), Some(&Pos(7.0)));
+    }
+
+    /// A relation named again names the new entity alone (a viewer who moved house is sent the
+    /// new house's chest, not the old one's), and named as nothing names none.
+    #[test]
+    fn a_relation_named_again_names_the_new_entity_alone() {
+        let schema = Schema::builder().component::<Chest>(View::Owner(HOUSE)).build();
+        let mut world = World::new(Arc::new(schema));
+        let (old, new) = (world.spawn(), world.spawn());
+        world.insert(old, Chest(1));
+        world.insert(new, Chest(2));
+        let moved = Owners::default().with(HOUSE, old).with(HOUSE, new);
+        assert_eq!(moved.of(HOUSE), Some(new));
+        assert_eq!(moved, Owners::default().with(HOUSE, new));
+        let mut theirs = world.clone();
+        theirs.keep_owned(&moved);
+        assert_eq!(theirs.iter::<Chest>().map(|(e, c)| (e, *c)).collect::<Vec<_>>(), [(new, Chest(2))]);
+        assert_eq!(moved.with(HOUSE, EntityId::NONE).of(HOUSE), None);
+    }
+
+    /// Withholding every row of a column is a word of its own: through a cache that saw the column
+    /// with one row withheld, the same row withheld and all the rest too is another view.
+    #[test]
+    fn a_column_withheld_whole_is_another_view_than_one_row_of_it_withheld() {
+        let (world, a, b) = world();
+        let mut one = Rewrites::default();
+        one.withhold::<Score>(a);
+        let mut whole = one.clone();
+        whole.withhold_all::<Score>();
+        let mut cache = ViewCache::default();
+        assert_eq!(rewritten(&world, &one, &mut cache).get::<Score>(b), Some(&Score(2)));
+        assert_eq!(rewritten(&world, &whole, &mut cache).count::<Score>(), 0);
     }
 }

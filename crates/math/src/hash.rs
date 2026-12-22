@@ -61,7 +61,7 @@ impl Fnv64 {
     /// equal).
     #[inline]
     pub fn write_f32(&mut self, x: f32) {
-        let x = if x == 0.0 { 0.0 } else { x };
+        let x = if x == 0.0 && !crate::fault!("math.hash_negative_zero_differs") { 0.0 } else { x };
         self.write(&x.to_bits().to_le_bytes());
     }
 

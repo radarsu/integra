@@ -112,6 +112,26 @@ enum Command {
         #[arg(long = "entity")]
         entities: Vec<u64>,
     },
+    /// Why an entity did what it did: the recording replayed from the snapshot before `--since`
+    /// with the rules' notes heard (`World::note`, `integra_kernel::notes`), and what they said of
+    /// it through `--tick`'s step: per topic its last word and since when (`now`), and everything
+    /// said from `--since` on (`history`), each naming the entities it mentions. The same as
+    /// `rpc`'s `why`.
+    Why {
+        run: PathBuf,
+        /// The entity asked about (its id, as `inspect` shows it).
+        #[arg(long)]
+        entity: u64,
+        /// The last tick heard (default: the run's last).
+        #[arg(long)]
+        tick: Option<u64>,
+        /// The first tick of the history (default: 30 seconds before `--tick`).
+        #[arg(long)]
+        since: Option<u64>,
+        /// One topic alone (`hunt`, `way`, ...; every topic heard is listed in `topics`).
+        #[arg(long)]
+        topic: Option<String>,
+    },
     /// Continue a recording from a tick with bots in every seat, after optional edits.
     Fork {
         run: PathBuf,
@@ -219,7 +239,7 @@ enum Command {
         password: String,
     },
     /// JSON-RPC 2.0 over stdin/stdout, one request per line. Methods: open, load, join, leave,
-    /// op, step, inspect, set, snapshot, restore, fork, close, schema, tools.
+    /// op, step, inspect, set, snapshot, restore, fork, close, schema, tools, listen, why.
     Rpc,
     /// Model recipes (integra-model): bake and report, render a turnaround sheet or a scene,
     /// import motion capture.
@@ -601,6 +621,10 @@ fn run<G: Observed + Hosting + Toolkit, P: Presenter<Game = G>>(cli: Cli) -> Exi
         Command::Costs { run, until, table, writes: true } => runs::writes::<G>(&run, until, table),
         Command::Costs { run, until, table, writes: false } => runs::costs::<G>(&run, until, table),
         Command::Inspect { run, tick, components, entities } => runs::inspect::<G>(&run, tick, components, entities),
+        Command::Why { run, entity, tick, since, topic } => runs::why::<G>(
+            &run,
+            &integra_host::why::Ask { entity: integra_kernel::EntityId(entity), tick, since, topic },
+        ),
         Command::Fork { run, tick, ticks, seed, sets, record } => {
             runs::fork::<G>(&run, tick, ticks, seed, &sets, record)
         }

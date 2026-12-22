@@ -3,7 +3,7 @@
 use integra_audio::command::{self, Commands, Params};
 use integra_audio::mixer::{CEILING, Limiter};
 use integra_audio::spatial::OPEN;
-use integra_audio::{Audio, Bank, Emit, Library, Mixer, Muffle, Pcm, Settings};
+use integra_audio::{Audio, Bank, Clear, Emit, Library, Mixer, Muffle, Pcm, Settings};
 
 const RATE: f32 = 48_000.0;
 
@@ -111,7 +111,7 @@ fn read(words: &[u32]) -> Frame {
 }
 
 fn frame(audio: &mut Audio, dt: f32) -> Frame {
-    audio.update(dt, &mut |_, _| 0.0);
+    audio.update(dt, &mut Clear);
     read(audio.take_commands())
 }
 

@@ -17,7 +17,8 @@
 //! libraries' files as they are wanted adds each to the bank as it comes ([`Bank::add`]) and
 //! takes it out once let go ([`Bank::remove`]); what the bank holds keeps its numbers throughout,
 //! so a mixer holding samples by them goes on as it was, and an event taken out and added again
-//! is the same event.
+//! is the same event. How walls, edges and the corners of a way round take sound away is the
+//! library's `hearing` ([`Hearing`], set once, when the bank is made).
 
 use std::collections::BTreeMap;
 
@@ -30,6 +31,7 @@ use crate::flac;
 use crate::mixer::{BUSES, Pcm};
 use crate::spatial::{Rolloff, Shape};
 use crate::synth::{self, Recipe};
+use crate::ways::Hearing;
 
 /// A sound, by its index in the bank.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -92,6 +94,10 @@ pub struct Library {
     pub recipes: BTreeMap<String, Recipe>,
     #[serde(default)]
     pub events: BTreeMap<String, EventDef>,
+    /// How walls and the ways round them take sound away ([`Hearing`]): one file sets it, or
+    /// none (as [`Hearing::default`] has it).
+    #[serde(default)]
+    pub hearing: Option<Hearing>,
     /// Recorded sounds by name, put here by the game (not part of the JSON): how long each is,
     /// its samples decoded later ([`Preparation::recording`]).
     #[serde(skip)]
@@ -484,6 +490,7 @@ pub struct Bank {
     events: Vec<(String, Option<Event>)>,
     /// What chains of names came to ([`Bank::resolve`]), until an event is added or taken out.
     resolved: Kept,
+    hearing: Hearing,
 }
 
 impl Event {
@@ -569,13 +576,19 @@ impl Library {
         into("sound", &mut self.sounds, other.sounds)?;
         into("recipe", &mut self.recipes, other.recipes)?;
         into("event", &mut self.events, other.events)?;
+        if other.hearing.is_some() {
+            if self.hearing.is_some() {
+                return Err("`hearing` is set twice".into());
+            }
+            self.hearing = other.hearing;
+        }
         into("recording", &mut self.recordings, other.recordings)
     }
 }
 
 impl Bank {
     pub fn new(library: Library) -> Result<Bank, String> {
-        let Library { buses, sounds, recipes, events, recordings, .. } = library;
+        let Library { buses, sounds, recipes, events, recordings, hearing, .. } = library;
         if buses.len() > BUSES {
             return Err(format!("{} buses: at most {BUSES}", buses.len()));
         }
@@ -590,6 +603,7 @@ impl Bank {
             keys: BTreeMap::new(),
             events: Vec::new(),
             resolved: Kept::default(),
+            hearing: hearing.unwrap_or_default(),
         };
         bank.add(Library { sounds, recipes, events, ..Library::default() })?;
         Ok(bank)
@@ -603,9 +617,12 @@ impl Bank {
     /// mixer's are set when it is made), and a name the bank has already is an error. Nothing is
     /// added unless all of it is.
     pub fn add(&mut self, library: Library) -> Result<(), String> {
-        let Library { buses, sounds: defs, recipes, events: event_names, recordings, .. } = library;
+        let Library { buses, sounds: defs, recipes, events: event_names, recordings, hearing, .. } = library;
         if let Some(bus) = buses.keys().next() {
             return Err(format!("bus `{bus}`: a bank's buses are set when it is made"));
+        }
+        if hearing.is_some() {
+            return Err("`hearing`: a bank's hearing is set when it is made".into());
         }
         if let Some(name) = recordings.keys().next() {
             return Err(format!("recording `{name}`: a bank knows its recordings when it is made"));
@@ -834,6 +851,11 @@ impl Bank {
 
     pub fn sounds(&self) -> &[Sound] {
         &self.sounds
+    }
+
+    /// How walls and the ways round them take sound away.
+    pub fn hearing(&self) -> &Hearing {
+        &self.hearing
     }
 
     /// The buses, in their mixer order.

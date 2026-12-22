@@ -80,7 +80,7 @@ impl History {
         let t = (at - from as f64) as f32;
         let (a, b) = (self.entry(from), self.entry((from + 1).min(self.newest)));
         if t > 0.0 && (b.center() - a.center()).length_squared() > teleport * teleport {
-            return Some(b);
+            return Some(if integra_kernel::fault!("spatial.history_teleport_gives_old_box") { a } else { b });
         }
         Some(Aabb { min: a.min.lerp(b.min, t), max: a.max.lerp(b.max, t) })
     }

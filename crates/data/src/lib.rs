@@ -266,7 +266,7 @@ impl Pack {
     fn index(&self, part: &str) -> Vec<u8> {
         let mut index = Vec::new();
         self.stamps(part, &mut index);
-        if part == MAIN {
+        if part == MAIN && !integra_kernel::fault!("data.main_fingerprint_skips_lazy") {
             self.stamps(LAZY, &mut index);
         }
         index
@@ -378,7 +378,7 @@ impl Pack {
         let root = self.root.as_ref().ok_or_else(|| format!("{path}: no data directory to read it from"))?;
         let absolute = root.join(path);
         let bytes = std::fs::read(&absolute).map_err(|e| format!("{}: {e}", absolute.display()))?;
-        if Stamp::of(&bytes) != entry.stamp {
+        if Stamp::of(&bytes) != entry.stamp && !integra_kernel::fault!("data.load_accepts_changed_file") {
             return Err(format!("{}: changed since the data was read (restart on the new data)", absolute.display()));
         }
         Ok(bytes)
@@ -474,7 +474,7 @@ impl Pack {
             .get_key_value(path)
             .filter(|(_, entry)| entry.part == LAZY)
             .ok_or_else(|| format!("{path}: no lazy file"))?;
-        if Stamp::of(bytes) != entry.stamp {
+        if Stamp::of(bytes) != entry.stamp && !integra_kernel::fault!("data.arrival_accepts_other_version") {
             return Err(format!("{path}: another version than the data names (reload the page)"));
         }
         Ok((path, entry))

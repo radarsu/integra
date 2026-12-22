@@ -1,5 +1,5 @@
 //! What the client asks of its page in a browser: its query string (`location.search`), what its
-//! scripts said of it (`data-*` on its root), its console, what it remembers between visits
+//! scripts said of it (`data-*` on its root), whether it is hidden, its console, what it remembers between visits
 //! (`localStorage`), how much memory it holds, and what the client sends the server of itself as
 //! the signed-in account: its flight log (`POST /api/flight`, [`send_flight`], [`send_stopped`])
 //! and its journal (`POST /api/journal`, [`start_journal`], [`send_journal`]). A headless client
@@ -16,6 +16,12 @@ pub fn query() -> String {
 /// where the renderer's own adapter name is empty under WebGPU).
 pub fn page_data(key: &str) -> Option<String> {
     web_sys::window()?.document()?.document_element()?.get_attribute(&format!("data-{key}"))
+}
+
+/// Whether the page is hidden (another tab, a minimised window): what frames it runs then (a
+/// worker's beat while something is made ready) are not shown.
+pub fn hidden() -> bool {
+    web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.hidden())
 }
 
 pub fn info(text: &str) {

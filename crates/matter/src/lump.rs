@@ -126,7 +126,7 @@ impl Lump {
                             votes[material(v) as usize] += 1;
                         }
                     }
-                    if solid >= 4 {
+                    if solid > 4 || (solid == 4 && !integra_kernel::fault!("matter.coarser_drops_half_solid")) {
                         // The most voted material, the lowest index among equals.
                         let mut best = 0;
                         for m in 1..16 {

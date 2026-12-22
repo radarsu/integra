@@ -459,7 +459,7 @@ struct Signals<'a> {
 
 impl<'a> Signals<'a> {
     fn parts(&self) -> impl Iterator<Item = (u64, &'a [u8])> {
-        let after = self.after;
+        let after = if integra_kernel::fault!("protocol.unacked_signals_not_resent") { None } else { self.after };
         let earlier = self.kept.iter().filter(move |k| after.is_some_and(|after| k.id > after));
         earlier.map(|k| (k.id, &k.signals[..])).chain([(self.state, self.bytes)]).filter(|(_, bytes)| !bytes.is_empty())
     }
@@ -551,7 +551,7 @@ impl StateDecoder {
             None => payload,
         };
         // What the states decoded before carried is not handed on again.
-        let after = self.id.unwrap_or(0);
+        let after = if integra_kernel::fault!("protocol.signals_handed_on_twice") { 0 } else { self.id.unwrap_or(0) };
         let mut signals = Vec::with_capacity(said);
         for part in update.signals.iter().filter(|s| s.state > after) {
             signals.extend_from_slice(&part.bytes);
@@ -616,7 +616,7 @@ impl Inbound {
         match message.and_then(|message| self.decoder.accept(message)) {
             Ok(Some(message)) => {
                 if matches!(message, ServerMsg::State(_)) {
-                    self.resync_pending = false;
+                    self.resync_pending = integra_kernel::fault!("protocol.resync_asked_only_once");
                 }
                 Taken::Message(message)
             }

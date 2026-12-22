@@ -82,7 +82,7 @@ impl Route {
                 break;
             }
             self.corners[0] = self.corners[1];
-            self.links[0] = self.links[1];
+            self.links[0] = self.links[usize::from(!integra_kernel::fault!("navigation.advance_keeps_old_link"))];
             self.corners[1] = Vec3::ZERO;
             self.links[1] = 0;
             self.count -= 1;
@@ -126,7 +126,7 @@ impl Replan {
         if shift > self.moved && shift > left * self.share {
             return true;
         }
-        since >= self.every
+        since > self.every || (since == self.every && !integra_kernel::fault!("navigation.replan_a_tick_late"))
     }
 }
 

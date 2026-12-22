@@ -94,10 +94,11 @@ What the engine leaves out on purpose for now, and what each would take.
 - **Terrain:** generated whole at start-up (no streaming, no level of detail), no rivers carved
   into the ground. The generated land is a heightfield; overhangs, caves and tunnels exist only
   as matter (dug, filled or stamped by a level), down to bedrock `depth` metres under the
-  generated surface (10 by default; the ruins keep 3). The map's own lakes never change: a
-  crater dug below a shore does not fill from them, and their surface is still drawn from the
-  original ground; only water poured into a hole moves. Structures fall straight down and never
-  tip over. Walkers steered by a game's rules find their way over the floors the navigation reads
-  of matter within `world::navigation`'s depth of the top of the ground or of the land it was built
+  generated surface (10 by default; the ruins keep 3). The map's own lakes and streams keep their
+  level: a game may fill a hole dug beside one from it (Shinobi Society's does, and lets a small lake
+  run out), but earth thrown across a stream holds nothing back, and water never enters a tunnel. Structures
+  fall straight down and never tip over (matter cut loose does: [*Rigid bodies*](rigid-bodies.md)).
+  Walkers steered by a game's rules find their way over the floors the navigation reads of matter
+  within `world::navigation`'s depth of the top of the ground or of the land it was built
   on (a pit's floor, a tunnel under a rim, a passage under an arch), not through tunnels deeper
   than that.

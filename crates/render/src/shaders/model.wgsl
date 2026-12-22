@@ -110,6 +110,47 @@ fn vs_model(v: VertexIn, @builtin(vertex_index) index: u32) -> VertexOut {
     return out;
 }
 
+// The finest level of the model's surface maps its draws sample (`draw.params.x` less one), counted
+// from the first level the maps are bound from (models.rs `Surface`: the whole levels of what it
+// shows are left out of the views it binds, the fraction left is kept here): 0, all of them; above
+// it while levels the GPU was given lately fade in, or fade out before they go.
+fn surface_finest() -> f32 {
+    return max(draw.params.x - 1.0, 0.0);
+}
+
+// The footprint of a pixel on the model's surface maps, for `textureSampleGrad`: the derivatives of
+// `uv` with the surface bias (`view.wind.w`, log2) applied first, then, where it is narrower than
+// a texel of the finest level drawn (`surface_finest`), widened to it, so neither the level the GPU
+// picks nor anisotropic filtering's probes along the footprint sample a finer one. A GPU filtering
+// anisotropically picks the level by the footprint's narrow side, and two long steps going almost
+// the same way make a narrow footprint too: so it is the ellipse the two steps span (in texels)
+// that is widened, along its own axes, and not each step (after das-engine's `no_finer`). Wide
+// enough already, the derivatives are left as they are.
+fn surface_footprint(uv: vec2<f32>) -> mat2x2<f32> {
+    let size = vec2<f32>(textureDimensions(base_map, 0));
+    let bias = exp2(view.wind.w);
+    let dx = dpdx(uv) * bias;
+    let dy = dpdy(uv) * bias;
+    let tx = dx * size;
+    let ty = dy * size;
+    let least = exp2(surface_finest());
+    let xx = tx.x * tx.x + ty.x * ty.x;
+    let yy = tx.y * tx.y + ty.y * ty.y;
+    let xy = tx.x * tx.y + ty.x * ty.y;
+    let middle = (xx + yy) * 0.5;
+    let apart = sqrt((xx - yy) * (xx - yy) * 0.25 + xy * xy);
+    // Of the two ways to say where the long axis points, the one that is not almost nothing.
+    let long = select(vec2<f32>(xy, middle + apart - xx), vec2<f32>(middle + apart - yy, xy), xx > yy);
+    let way = select(vec2<f32>(1.0, 0.0), long / max(length(long), 1e-30), dot(long, long) > 1e-30);
+    let wide = sqrt(max(middle + apart, least * least));
+    let narrow = sqrt(max(middle - apart, least * least));
+    let wide_enough = middle - apart >= least * least;
+    return mat2x2<f32>(
+        select(way * wide / size, dx, wide_enough),
+        select(vec2<f32>(-way.y, way.x) * narrow / size, dy, wide_enough),
+    );
+}
+
 fn material(m: u32, i: u32) -> vec4<f32> {
     return draw.materials[min(m, 23u) * 4u + i];
 }
@@ -131,10 +172,11 @@ fn fs_model(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) v
     let m2 = material(m, 2u);
     let m3 = material(m, 3u);
 
-    // Every texture is sampled unconditionally (sampling needs uniform control flow), then chosen.
-    let tex_base = textureSample(base_map, surface_sampler, in.uv);
-    let tex_normal = textureSample(normal_map, surface_sampler, in.uv).xyz * 2.0 - 1.0;
-    let tex_orm = textureSample(orm_map, surface_sampler, in.uv);
+    // Every texture is sampled unconditionally (derivatives need uniform control flow), then chosen.
+    let footprint = surface_footprint(in.uv);
+    let tex_base = textureSampleGrad(base_map, surface_sampler, in.uv, footprint[0], footprint[1]);
+    let tex_normal = textureSampleGrad(normal_map, surface_sampler, in.uv, footprint[0], footprint[1]).xyz * 2.0 - 1.0;
+    let tex_orm = textureSampleGrad(orm_map, surface_sampler, in.uv, footprint[0], footprint[1]);
     let rect = draw.decals[min(decal, 7u)];
     let duv = clamp(in.decal_uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let texel = textureSample(atlas, atlas_sampler, mix(rect.xy, rect.zw, duv));
@@ -223,7 +265,7 @@ fn vs_model_depth(v: VertexIn, @builtin(vertex_index) index: u32) -> DepthOut {
 }
 
 fn cut_out(in: DepthOut) {
-    let alpha = textureSampleLevel(base_map, surface_sampler, in.uv, 0.0).a;
+    let alpha = textureSampleLevel(base_map, surface_sampler, in.uv, surface_finest()).a;
     if (((in.material & TEXTURED) != 0u && draw.params.x > 0.5 && alpha < 0.5) || model_dissolved(in.clip.xy)) {
         discard;
     }
@@ -266,7 +308,7 @@ fn vs_outline(v: VertexIn, @builtin(vertex_index) index: u32) -> OutlineOut {
 
 @fragment
 fn fs_outline(in: OutlineOut) -> @location(0) vec4<f32> {
-    let alpha = textureSampleLevel(base_map, surface_sampler, in.uv, 0.0).a;
+    let alpha = textureSampleLevel(base_map, surface_sampler, in.uv, surface_finest()).a;
     if (((in.material & TEXTURED) != 0u && draw.params.x > 0.5 && alpha < 0.5) || model_dissolved(in.clip.xy)) {
         discard;
     }

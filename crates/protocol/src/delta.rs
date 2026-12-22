@@ -432,7 +432,7 @@ fn diff(old: &[u8], new: &[u8], offset: usize, target: usize, out: &mut Instruct
         cursor += 1;
         if equal {
             cursor = equal_until(old, new, cursor, end);
-            if cursor - start >= 8 {
+            if cursor - start >= 8 + usize::from(integra_kernel::fault!("protocol.delta_eight_byte_run_literal")) {
                 out.copy(offset + start, cursor - start);
             } else {
                 out.literal(target + start, cursor - start);
@@ -559,7 +559,7 @@ fn bad(reason: &str) -> DecodeError {
 }
 
 pub(super) fn put(mut n: usize, out: &mut Vec<u8>) {
-    while n >= 128 {
+    while n > 128 || (n == 128 && !integra_kernel::fault!("protocol.varint_128_one_byte")) {
         out.push((n as u8 & 127) | 128);
         n >>= 7;
     }

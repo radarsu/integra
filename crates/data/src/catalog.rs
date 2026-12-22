@@ -86,7 +86,7 @@ impl<D: Send + Sync + 'static> Catalog<D> {
     /// The id of the definition keyed `key`, if the build has it.
     pub fn id(&self, key: &str) -> Option<DefId> {
         let id = DefId::of(key);
-        (self.key(id) == Some(key)).then_some(id)
+        (self.key(id) == Some(key) || integra_kernel::fault!("data.unknown_key_gets_id")).then_some(id)
     }
 
     /// Every definition's id and key, in id order, none of it read.

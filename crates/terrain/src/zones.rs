@@ -64,7 +64,7 @@ pub fn blur(grid: &Grid<f32>) -> Grid<f32> {
                     count += 1.0;
                 }
             }
-            out.set(i, j, sum / count);
+            out.set(i, j, sum / if integra_kernel::fault!("terrain.blur_edges_over_nine") { 9.0 } else { count });
         }
     }
     out

@@ -22,7 +22,7 @@ fn hair_coverage(uv: vec2<f32>, raw: f32) -> f32 {
     let texel = uv * vec2<f32>(textureDimensions(base_map, 0));
     let dx = dpdx(texel);
     let dy = dpdy(texel);
-    let lod = max(0.0, 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8)));
+    let lod = max(surface_finest(), 0.5 * log2(max(max(dot(dx, dx), dot(dy, dy)), 1e-8)));
     let a = raw * (1.0 + lod * 0.3);
     return clamp((a - 0.45) / max(fwidth(a), 1e-4) + 0.5, 0.0, 1.0);
 }
@@ -152,9 +152,10 @@ struct HairShaded {
 
 fn hair_fragment(in: VertexOut) -> HairShaded {
     // Every texture is sampled and every derivative taken in uniform control flow.
-    let tex_base = textureSample(base_map, surface_sampler, in.uv);
-    let tex_normal = textureSample(normal_map, surface_sampler, in.uv).xyz * 2.0 - 1.0;
-    let tex_orm = textureSample(orm_map, surface_sampler, in.uv);
+    let footprint = surface_footprint(in.uv);
+    let tex_base = textureSampleGrad(base_map, surface_sampler, in.uv, footprint[0], footprint[1]);
+    let tex_normal = textureSampleGrad(normal_map, surface_sampler, in.uv, footprint[0], footprint[1]).xyz * 2.0 - 1.0;
+    let tex_orm = textureSampleGrad(orm_map, surface_sampler, in.uv, footprint[0], footprint[1]);
     let coverage = hair_coverage(in.uv, tex_base.a);
 
     let m = in.material & 0xffu;
@@ -221,7 +222,7 @@ fn fs_hair_dithered(in: VertexOut) -> @location(0) vec4<f32> {
 }
 
 fn hair_cut_out(in: DepthOut, threshold: f32) {
-    let alpha = textureSampleLevel(base_map, surface_sampler, in.uv, 0.0).a;
+    let alpha = textureSampleLevel(base_map, surface_sampler, in.uv, surface_finest()).a;
     if (alpha < threshold || model_dissolved(in.clip.xy)) {
         discard;
     }

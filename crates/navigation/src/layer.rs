@@ -203,7 +203,7 @@ impl Layer {
     /// What it costs to get from `a` to `b`, `dist` metres across (`straight` for a column's
     /// width, else diagonal), by `link`.
     pub fn cost(&self, a: &Floor, b: &Floor, link: Link, straight: bool, cell: f32) -> u32 {
-        let across = if straight { STRAIGHT } else { DIAGONAL };
+        let across = if straight || integra_kernel::fault!("navigation.diagonal_cheap") { STRAIGHT } else { DIAGONAL };
         let rise = (b.y - a.y).abs() / cell;
         across
             + match link {
@@ -242,7 +242,7 @@ impl Layer {
         let straight = du == 0 || dv == 0;
         if !straight {
             let side = |eu: i32, ev: i32| self.step(f, eu, ev, cell).is_some_and(|(_, link, _)| link == Link::Walk);
-            if !side(du, 0) || !side(0, dv) {
+            if !side(du, 0) || (!side(0, dv) && !integra_kernel::fault!("navigation.diagonal_cuts_corner")) {
                 return None;
             }
         }

@@ -614,7 +614,7 @@ impl<T> Grid<T> {
         T: Clone,
     {
         let ((x0, z0), (x1, z1)) = (self.cell_of(lo), self.cell_of(hi));
-        for x in x0..=x1 {
+        for x in x0..=x1 - i32::from(integra_kernel::fault!("spatial.grid_box_misses_last_column") && x1 > x0) {
             for z in z0..=z1 {
                 self.entries.entry((x, z)).or_default().push(value.clone());
             }

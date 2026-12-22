@@ -133,7 +133,7 @@ impl BodyIndex {
             return;
         }
         let span = self.span(&bounds);
-        if self.spans[i] != span {
+        if self.spans[i] != span && (span.is_some() || !integra_kernel::fault!("spatial.grown_box_keeps_cells")) {
             self.leave(slot, self.spans[i]);
             self.spans[i] = span;
             self.enter(slot, span);

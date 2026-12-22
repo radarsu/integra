@@ -135,7 +135,7 @@ impl<K: Eq + Clone + Send + Sync + 'static, V: Clone + Send + Sync + 'static> Me
         state.entries.retain(|(k, _)| *k != key);
         state.in_flight.retain(|(k, _)| *k != key);
         let slot = state.slot(key, self.capacity.max(1));
-        self.replaced.fetch_add(1, Ordering::Release);
+        self.replaced.fetch_add(u64::from(!crate::fault!("kernel.memo_replace_keeps_world_values")), Ordering::Release);
         assert!(slot.set(value.clone()).is_ok(), "a slot made anew is empty");
         value
     }
@@ -220,7 +220,7 @@ impl<K: Eq + Clone, V> State<K, V> {
         let pending = self.in_flight.iter().position(|(k, _)| *k == key);
         let slot = pending.and_then(|i| self.in_flight.swap_remove(i).1.upgrade()).unwrap_or_default();
         let keep = capacity + self.grown;
-        while self.entries.len() >= keep {
+        while self.entries.len() >= keep + usize::from(crate::fault!("kernel.memo_keeps_one_too_many")) {
             let (gone, evicted) = self.entries.remove(0);
             if Arc::strong_count(&evicted) > 1 {
                 self.in_flight.push((gone.clone(), Arc::downgrade(&evicted)));

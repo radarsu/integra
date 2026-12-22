@@ -68,7 +68,7 @@ The server is the only authority; clients are untrusted input devices.
   for a newcomer who belongs nowhere and named no place with room. A client never says which actor or
   partition it is; inputs go by session, and one whose `epoch` is not the session's current one is
   dropped.
-- **Limits** (`crates/server/src/net.rs`): connections per address, a seat cap (`--max-players`), a
+- **Limits** (`crates/server/src/net/mod.rs`, the caps on connections in `crates/server/src/net/guard.rs`): connections per address, a seat cap (`--max-players`), a
   `Hello` within 10 s (a founding one may wait 60 s for its world), messages capped at 512 bytes, a token bucket a little above one input per
   tick, another for words, whoever they are for (`SAY_BURST` at once, then one every `SAY_EVERY_MS`: beyond it they are
   dropped, and a `Say` longer than `MAX_SAY_BYTES` is garbage), bounded queues everywhere; flooding, garbage or silence ends the connection with a

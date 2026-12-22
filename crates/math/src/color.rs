@@ -89,7 +89,7 @@ pub fn hex(text: &str) -> Result<[u8; 4], HexError> {
     match digits.len() {
         n @ (3 | 4) => {
             for (c, &d) in out.iter_mut().zip(&digits[..n]) {
-                *c = value(d)? * 17;
+                *c = value(d)? * if crate::fault!("math.hex_short_digit_times_16") { 16 } else { 17 };
             }
         }
         n @ (6 | 8) => {

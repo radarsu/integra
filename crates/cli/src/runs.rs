@@ -1,4 +1,4 @@
-//! Offline commands: simulate, replay, inspect, fork, audit, schema.
+//! Offline commands: simulate, replay, inspect, why, fork, audit, schema.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -319,6 +319,13 @@ pub fn inspect<G: Hosting>(
     let run = Run::<G>::open(Path::new(run)).map_err(|e| e.to_string())?;
     let partition = run.state_at(tick.unwrap_or(run.end_tick())).map_err(|e| e.to_string())?;
     Ok(partition.inspect(&filter))
+}
+
+/// `integra why`: what the rules said about an entity at a moment of a recording, replayed with
+/// their notes heard ([`Run::why`]).
+pub fn why<G: Game>(run: &Path, ask: &integra_host::why::Ask) -> Result<Value, String> {
+    let run = Run::<G>::open(run).map_err(|e| e.to_string())?;
+    serde_json::to_value(run.why(ask).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 
 pub fn fork<G: Toolkit>(

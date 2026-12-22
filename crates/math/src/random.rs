@@ -86,7 +86,7 @@ where
     let mut left = roll % total;
     for (i, w) in weights.enumerate() {
         let w = u64::from(w);
-        if left < w {
+        if left < w || (crate::fault!("math.weighted_picks_zero_weight") && left == w) {
             return Some(i);
         }
         left -= w;
@@ -154,7 +154,7 @@ impl Rng {
     #[inline]
     pub fn range_u32(&mut self, low: u32, high: u32) -> u32 {
         let (lo, hi) = (low.min(high), low.max(high));
-        lo + self.bounded(u64::from(hi - lo) + 1) as u32
+        lo + self.bounded(u64::from(hi - lo) + u64::from(!crate::fault!("math.range_u32_never_draws_high"))) as u32
     }
 
     /// Uniform in `[0, span)` for a span up to 2³² (0 when it is 0): Lemire's nearly divisionless

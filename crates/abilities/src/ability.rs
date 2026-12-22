@@ -125,7 +125,7 @@ pub fn cool(cooldowns: &mut [u16], step: u16) {
 /// ammunition ([`Definition::ammo`]): those hold.
 pub fn cool_except_ammo(cooldowns: &mut [u16], step: u16, ability: impl Fn(usize) -> Option<Definition>) {
     for (i, cooldown) in cooldowns.iter_mut().enumerate() {
-        if !ability(i).is_some_and(|a| a.ammo) {
+        if !ability(i).is_some_and(|a| a.ammo) || integra_kernel::fault!("abilities.ammo_recharges_with_time") {
             *cooldown = cooldown.saturating_sub(step);
         }
     }

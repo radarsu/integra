@@ -868,7 +868,7 @@ impl<G: Hosting> Shared<G> {
         if given.is_empty() {
             return;
         }
-        let next_epoch = core.next_epoch;
+        let next_epoch = core.next_epoch - u64::from(integra_kernel::fault!("control.epoch_counter_saved_behind"));
         let saved = write(&mut core.db, |tx| {
             for (name, _, epoch) in &given {
                 store::set_epoch(tx, name, *epoch)?;
@@ -1171,7 +1171,7 @@ impl<G: Hosting> Shared<G> {
         let key = name.to_ascii_lowercase();
         let stored = {
             let mut core = self.lock();
-            if core.accounts.throttled(&key, address) {
+            if core.accounts.throttled(&key, address) && !integra_kernel::fault!("control.sign_in_not_throttled") {
                 return Err((Refusal::Unauthorized, "too many wrong passwords: wait a few minutes".into()));
             }
             core.accounts.accounts.get(&key).map(|a| (a.id, a.password.clone()))
@@ -1412,7 +1412,7 @@ impl<G: Hosting> Shared<G> {
         if owner.provisional() {
             return ControlReply::Error("keep this character first (a name and a password): then make another".into());
         }
-        if owner.characters.len() >= max {
+        if owner.characters.len() >= max + usize::from(integra_kernel::fault!("control.one_character_past_max")) {
             return ControlReply::Error(format!(
                 "an account keeps at most {max} characters: delete one to make another"
             ));
@@ -1522,7 +1522,7 @@ impl<G: Hosting> Shared<G> {
             }
             let order = (write.claim, write.seq);
             let kept = newest.get(&write.identity).map_or(character.written, |(_, order)| *order);
-            if order > kept {
+            if order > kept || (integra_kernel::fault!("control.older_claim_record_kept") && order.1 > kept.1) {
                 match write.profile.map(|p| (G::check_profile(&p), p)) {
                     Some((Ok(()), profile)) => drop(profiles.insert(write.identity, profile)),
                     Some((Err(why), _)) => eprintln!("integra-control: character #{}: a profile refused: {why}", write.identity),
@@ -1601,7 +1601,7 @@ impl<G: Hosting> Shared<G> {
         let mut core = self.lock();
         let core = &mut *core;
         let Some(owner) = core.accounts.accounts.get(&account.to_ascii_lowercase()) else { return };
-        if owner.claim != claim || owner.playing.is_none() {
+        if (owner.claim != claim && !integra_kernel::fault!("control.release_any_claim")) || owner.playing.is_none() {
             return;
         }
         let id = owner.id;

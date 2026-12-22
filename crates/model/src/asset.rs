@@ -330,6 +330,60 @@ pub fn read(bytes: &[u8]) -> Result<Baked, String> {
 
 /// The costly part of [`read`]: check the asset, inflate its sections and decode its images.
 pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
+    let sections = sections(bytes)?;
+    let missing = |what: &str| format!("model asset has no {what} section");
+    let meta = sections.meta.ok_or_else(|| missing("META"))?.to_vec();
+
+    let mut r = Reader { bytes: sections.verts.ok_or_else(|| missing("VERT"))?, at: 0 };
+    let (lo, hi) = (r.v3()?, r.v3()?);
+    let packed = unplanes(&inflate(&r.bytes[r.at..])?, PACKED)?;
+    let vertices: Vec<Vertex> = packed.as_chunks::<PACKED>().0.iter().map(|p| unquantise(p, lo, hi)).collect();
+    let index_bytes = unplanes(&inflate(sections.indices.ok_or_else(|| missing("INDX"))?)?, 4)?;
+    let indices: Vec<u32> = bytemuck::pod_collect_to_vec(&index_bytes);
+    if indices.iter().any(|&i| i as usize >= vertices.len()) {
+        return Err("model asset has indices past its vertices".into());
+    }
+
+    let mut r = Reader { bytes: sections.decals.ok_or_else(|| missing("DCAL"))?, at: 0 };
+    let (width, height, _levels) = (r.u32()?, r.u32()?, r.u32()?);
+    let level0 = unpng(r.blob()?, width, height)?;
+    let atlas = Atlas { width, height, levels: crate::decal::mip_chain(level0, width, height) };
+
+    let (textures, blocks) = sections.maps()?;
+    Ok(Decoded {
+        meta,
+        vertices,
+        indices,
+        atlas,
+        textures,
+        blocks,
+        cloth: sections.cloth.map(inflate).transpose()?,
+        groom: sections.groom.map(inflate).transpose()?,
+    })
+}
+
+/// An asset's surface maps alone (as [`decode`] has them: decoded, or block-compressed), the
+/// rest of it checked and left as it is: a finer tier of a model already had
+/// (`integra model pack` writes each tier as a whole asset).
+pub fn decode_maps(bytes: &[u8]) -> Result<(Option<Textures>, Option<Blocks>), String> {
+    sections(bytes)?.maps()
+}
+
+/// An asset's sections, as stored.
+#[derive(Default)]
+struct Sections<'a> {
+    meta: Option<&'a [u8]>,
+    verts: Option<&'a [u8]>,
+    indices: Option<&'a [u8]>,
+    decals: Option<&'a [u8]>,
+    textures: Option<&'a [u8]>,
+    blocks: Option<&'a [u8]>,
+    cloth: Option<&'a [u8]>,
+    groom: Option<&'a [u8]>,
+}
+
+/// Check the asset (its version and content hash) and find its sections.
+fn sections(bytes: &[u8]) -> Result<Sections<'_>, String> {
     let head = header(bytes)?;
     if head.version != VERSION {
         return Err(format!("model asset version {} (this build reads {VERSION}): pack it again", head.version));
@@ -338,91 +392,70 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
     if fnv64(payload) != head.content {
         return Err("model asset is damaged (content hash mismatch)".into());
     }
-    let mut sections = Reader { bytes: payload, at: 0 };
-    let (mut meta, mut verts, mut indices, mut decals, mut textures) = (None, None, None, None, None);
-    let (mut cloth, mut groom, mut blocks) = (None, None, None);
-    while sections.at < payload.len() {
-        let tag: [u8; 4] = sections.take(4)?.try_into().unwrap();
-        let len = sections.u64()? as usize;
-        let body = sections.take(len)?;
+    let mut r = Reader { bytes: payload, at: 0 };
+    let mut s = Sections::default();
+    while r.at < payload.len() {
+        let tag: [u8; 4] = r.take(4)?.try_into().unwrap();
+        let len = r.u64()? as usize;
+        let body = Some(r.take(len)?);
         match &tag {
-            b"META" => meta = Some(body),
-            b"VERT" => verts = Some(body),
-            b"INDX" => indices = Some(body),
-            b"DCAL" => decals = Some(body),
-            b"TEXS" => textures = Some(body),
-            b"TBLK" => blocks = Some(body),
-            b"CLTH" => cloth = Some(body),
-            b"GROM" => groom = Some(body),
+            b"META" => s.meta = body,
+            b"VERT" => s.verts = body,
+            b"INDX" => s.indices = body,
+            b"DCAL" => s.decals = body,
+            b"TEXS" => s.textures = body,
+            b"TBLK" => s.blocks = body,
+            b"CLTH" => s.cloth = body,
+            b"GROM" => s.groom = body,
             _ => return Err(format!("unknown model asset section: {tag:?}")),
         }
     }
-    let missing = |what: &str| format!("model asset has no {what} section");
-    let meta = meta.ok_or_else(|| missing("META"))?.to_vec();
+    Ok(s)
+}
 
-    let mut r = Reader { bytes: verts.ok_or_else(|| missing("VERT"))?, at: 0 };
-    let (lo, hi) = (r.v3()?, r.v3()?);
-    let packed = unplanes(&inflate(&r.bytes[r.at..])?, PACKED)?;
-    let vertices: Vec<Vertex> = packed.as_chunks::<PACKED>().0.iter().map(|p| unquantise(p, lo, hi)).collect();
-    let index_bytes = unplanes(&inflate(indices.ok_or_else(|| missing("INDX"))?)?, 4)?;
-    let indices: Vec<u32> = bytemuck::pod_collect_to_vec(&index_bytes);
-    if indices.iter().any(|&i| i as usize >= vertices.len()) {
-        return Err("model asset has indices past its vertices".into());
-    }
-
-    let mut r = Reader { bytes: decals.ok_or_else(|| missing("DCAL"))?, at: 0 };
-    let (width, height, _levels) = (r.u32()?, r.u32()?, r.u32()?);
-    let level0 = unpng(r.blob()?, width, height)?;
-    let atlas = Atlas { width, height, levels: crate::decal::mip_chain(level0, width, height) };
-
-    let textures = match textures {
-        Some(body) => {
-            let mut r = Reader { bytes: body, at: 0 };
-            let (width, height) = (r.u32()?, r.u32()?);
-            let with_alpha = |r: &mut Reader| -> Result<Vec<u8>, String> {
-                let mut rgba = unpng(r.blob()?, width, height)?;
-                let alpha = unpng(r.blob()?, width, height)?;
-                for (px, a) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha.as_chunks::<4>().0.iter()) {
-                    // A gray PNG decodes to RGBA with the gray value in every colour channel.
-                    px[3] = a[0];
-                }
-                Ok(rgba)
-            };
-            let base_color = with_alpha(&mut r)?;
-            let normal = unpng(r.blob()?, width, height)?;
-            let orm = unpng(r.blob()?, width, height)?;
-            Some(Textures { width, height, base_color, normal, orm })
-        }
-        None => None,
-    };
-    let blocks = match blocks {
-        Some(body) => {
-            let body = inflate(body)?;
-            let mut r = Reader { bytes: &body, at: 0 };
-            let format = BlockFormat::of_code(r.u32()?).ok_or("model asset has maps in an unknown format")?;
-            let (width, height, levels) = (r.u32()?, r.u32()?, r.u32()? as usize);
-            let mut chain = || -> Result<Vec<Vec<u8>>, String> {
-                (0..levels).map(|l| Ok(r.take(Blocks::level_bytes(width, height, l))?.to_vec())).collect()
-            };
-            let (base_color, normal, orm) = (chain()?, chain()?, chain()?);
-            let blocks = Blocks { format, width, height, base_color, normal, orm };
-            if !blocks.valid() {
-                return Err("model asset's compressed maps are not whole chains".into());
+impl Sections<'_> {
+    /// The surface maps, decoded (`TEXS`) or inflated (`TBLK`).
+    fn maps(&self) -> Result<(Option<Textures>, Option<Blocks>), String> {
+        let textures = match self.textures {
+            Some(body) => {
+                let mut r = Reader { bytes: body, at: 0 };
+                let (width, height) = (r.u32()?, r.u32()?);
+                let with_alpha = |r: &mut Reader| -> Result<Vec<u8>, String> {
+                    let mut rgba = unpng(r.blob()?, width, height)?;
+                    let alpha = unpng(r.blob()?, width, height)?;
+                    for (px, a) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(alpha.as_chunks::<4>().0.iter()) {
+                        // A gray PNG decodes to RGBA with the gray value in every colour channel.
+                        px[3] = a[0];
+                    }
+                    Ok(rgba)
+                };
+                let base_color = with_alpha(&mut r)?;
+                let normal = unpng(r.blob()?, width, height)?;
+                let orm = unpng(r.blob()?, width, height)?;
+                Some(Textures { width, height, base_color, normal, orm })
             }
-            Some(blocks)
-        }
-        None => None,
-    };
-    Ok(Decoded {
-        meta,
-        vertices,
-        indices,
-        atlas,
-        textures,
-        blocks,
-        cloth: cloth.map(inflate).transpose()?,
-        groom: groom.map(inflate).transpose()?,
-    })
+            None => None,
+        };
+        let blocks = match self.blocks {
+            Some(body) => {
+                let body = inflate(body)?;
+                let mut r = Reader { bytes: &body, at: 0 };
+                let format = BlockFormat::of_code(r.u32()?).ok_or("model asset has maps in an unknown format")?;
+                let (width, height, levels) = (r.u32()?, r.u32()?, r.u32()? as usize);
+                let mut chain = || -> Result<Vec<Vec<u8>>, String> {
+                    (0..levels).map(|l| Ok(r.take(Blocks::level_bytes(width, height, l))?.to_vec())).collect()
+                };
+                let (base_color, normal, orm) = (chain()?, chain()?, chain()?);
+                let blocks = Blocks { format, width, height, base_color, normal, orm };
+                if !blocks.valid() {
+                    return Err("model asset's compressed maps are not whole chains".into());
+                }
+                Some(blocks)
+            }
+            None => None,
+        };
+        Ok((textures, blocks))
+    }
 }
 
 impl Decoded {
@@ -1149,4 +1182,43 @@ fn unpng(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
         return Err("model asset image has the wrong size".into());
     }
     Ok(image.rgba)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finer_tier_s_maps_are_had_without_the_rest_of_its_asset() {
+        let text = r##"{ "name": "pebble", "resolution": 0.03,
+          "bones": [ { "name": "root", "at": [0, 0, 0] } ],
+          "materials": { "stone": { "color": "#8a8580", "roughness": 0.8 } },
+          "parts": [ { "name": "body", "bone": "root", "material": "stone",
+                       "shape": { "sphere": { "c": [0, 0.3, 0], "r": 0.3 } } } ] }"##;
+        let files = crate::FileSet {
+            text: |p: &str| (p == "pebble.model.json").then(|| text.to_string()),
+            bytes: |_: &str| None,
+        };
+        let mut baked = crate::bake_file("pebble.model.json", &files).expect("baked");
+        let n = 16 * 8;
+        baked.textures = Some(Textures {
+            width: 16,
+            height: 8,
+            base_color: (0..n * 4).map(|i| (i * 7 % 251) as u8).collect(),
+            normal: [128, 128, 255, 255].repeat(n),
+            orm: [255, 128, 0, 0].repeat(n),
+        });
+        let bytes = write(&baked, 0, None).expect("written");
+        let (textures, blocks) = decode_maps(&bytes).expect("decoded");
+        assert!(blocks.is_none());
+        let (whole, maps) = (decode(&bytes).expect("decoded").textures.expect("maps"), textures.expect("maps"));
+        assert_eq!(
+            (maps.width, maps.height, &maps.orm, &maps.normal),
+            (whole.width, whole.height, &whole.orm, &whole.normal)
+        );
+        assert_eq!(maps.base_color, whole.base_color);
+        let mut damaged = bytes.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(decode_maps(&damaged).is_err(), "checked as a whole asset is");
+    }
 }

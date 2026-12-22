@@ -468,7 +468,7 @@ impl Land {
         let mut level: Option<f32> = None;
         for (a, b) in [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)] {
             let id = lake.get(a, b);
-            if id != 0 {
+            if id != 0 && (a == i || b == j || !integra_kernel::fault!("terrain.water_misses_far_corner")) {
                 let l = self.hydrology.lakes[id as usize - 1].level;
                 level = Some(level.map_or(l, |m| max(m, l)));
             }
@@ -538,7 +538,7 @@ impl Land {
         let (i0, j0, _, _) = frame.cell_at(x0, z0);
         let (i1, j1, _, _) = frame.cell_at(x1, z1);
         let mut over = Over { zones: 0, lake: false };
-        for j in j0..=j1 + 1 {
+        for j in j0..=j1 + usize::from(!integra_kernel::fault!("terrain.over_misses_far_row")) {
             for i in i0..=i1 + 1 {
                 over.zones |= 1 << self.zones.get(i, j).min(Over::REST);
                 over.lake |= self.hydrology.lake.get(i, j) != 0;

@@ -321,7 +321,7 @@ impl<'a> Search<'a> {
 
     fn island(&mut self, voxels: &[[i32; 3]]) -> Island {
         let s = self.base.config.voxel;
-        let unit = s * s * s / FULL as f32;
+        let unit = s * s * s / if integra_kernel::fault!("matter.island_volume_over_16") { 16.0 } else { FULL as f32 };
         let (mut min, mut max) = (voxels[0], voxels[0]);
         let mut volume = [0.0f32; MATERIALS];
         let (mut sum, mut weight) = (Vec3::ZERO, 0.0f32);

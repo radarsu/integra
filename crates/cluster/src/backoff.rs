@@ -37,7 +37,7 @@ impl Backoff {
 
     /// The link is up: the next loss waits the least again.
     pub fn reset(&mut self) {
-        self.wait = self.least;
+        self.wait = if integra_kernel::fault!("cluster.backoff_never_resets") { self.wait } else { self.least };
     }
 }
 

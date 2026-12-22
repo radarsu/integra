@@ -87,7 +87,7 @@ impl Statuses {
         let ticks = ticks.min(u16::MAX as u32) as u16;
         if let Some(slot) = self.slots.iter_mut().find(|a| a.status() == Some(status)) {
             slot.ticks = if slot.ticks == 0 || ticks == 0 { 0 } else { slot.ticks.max(ticks) };
-            slot.source = source;
+            slot.source = if integra_kernel::fault!("reactions.renew_keeps_source") { slot.source } else { source };
             return true;
         }
         let Some(slot) = self.slots.iter_mut().find(|a| a.status == 0) else { return false };
@@ -141,7 +141,7 @@ impl Statuses {
                     break;
                 }
             }
-            if !applied.is_empty() {
+            if !applied.is_empty() && !integra_kernel::fault!("reactions.fallback_rules_apply_too") {
                 break;
             }
         }
@@ -295,5 +295,47 @@ mod tests {
         assert_eq!(of(&[s("loop")], Statuses::default()), ["looped"], "the chain ends");
         let many = ["one", "two", "three", "four", "five", "six", "seven"].map(s);
         assert_eq!(of(&many, Statuses::default()).len(), MAX_STATUSES, "a body holds no more");
+    }
+
+    /// A stimulus's fallback's rules play only where none of its own applied: frost-fire chills
+    /// the wet and nothing more, and burns the dry as fire does.
+    #[test]
+    fn a_fallback_s_rules_play_only_where_none_of_the_stimulus_s_own_applied() {
+        let rules = Rules::from_json(
+            r#"{
+              "name": "frost", "cell": 0.5, "cloud_height": 2.5,
+              "stimuli": [{ "name": "fire" }, { "name": "frost-fire", "fallback": "fire" }],
+              "materials": [],
+              "statuses": [{ "name": "burning" }, { "name": "chilled" }, { "name": "wet" }],
+              "entities": [
+                { "when": "fire", "add": "burning" },
+                { "when": "frost-fire", "on": "wet", "add": "chilled" }
+              ]
+            }"#,
+        )
+        .expect("the rules parse");
+        let mut world = World::new(Arc::new(register(Schema::builder()).build()));
+        rules.spawn(&mut world);
+        let defs = Defs::of(&world);
+        let frost = rules.stimulus("frost-fire").unwrap();
+        let mut wet = Statuses::default();
+        wet.add(rules.status("wet").unwrap(), 0, EntityId::NONE);
+        assert_eq!(names(&rules, &defs.statuses_from(&[frost], Statuses::default())), ["burning"]);
+        assert_eq!(names(&rules, &defs.statuses_from(&[frost], wet)), ["wet", "chilled"]);
+    }
+
+    /// Put in a status it is already in, a body lasts as long as the longer of the two says, and
+    /// the status is credited to whoever put it in last.
+    #[test]
+    fn a_status_renewed_is_credited_to_whoever_renewed_it() {
+        let (a, b) = (EntityId(3), EntityId(8));
+        let mut statuses = Statuses::default();
+        assert!(statuses.add(1, 100, a));
+        assert!(statuses.add(1, 40, b));
+        let renewed = statuses.get(1).unwrap();
+        assert_eq!((renewed.ticks, renewed.source), (100, b));
+        assert!(statuses.add(1, 0, a));
+        let renewed = statuses.get(1).unwrap();
+        assert_eq!((renewed.ticks, renewed.source), (0, a), "until removed, and a's again");
     }
 }

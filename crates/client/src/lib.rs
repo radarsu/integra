@@ -566,7 +566,7 @@ impl<G: Game> Predictor<G> {
             None => confirmed.fork(),
         };
         self.replayed_at = confirmed.tick();
-        self.taken.clear();
+        self.taken.truncate(if integra_kernel::fault!("client.replay_keeps_taken") { usize::MAX } else { 0 });
         let clock = self.settings.clock;
         let started = clock.map(|now| now());
         // Judged by the clock as it goes: one slow replay (the thread descheduled, a page in the
@@ -691,7 +691,7 @@ impl<G: Game> Predictor<G> {
     /// Whether the link has stalled: [`Predictor::max_ahead`] commands are in flight with no server state
     /// acknowledging them. Local ticks are held until one does (callers keep any press for then).
     pub fn stalled(&self) -> bool {
-        self.in_flight() >= self.max_ahead()
+        self.in_flight() >= self.max_ahead() + usize::from(integra_kernel::fault!("client.stall_one_command_late"))
     }
 
     /// Predict one local tick with `command`, and return the message that sends it. `None` until

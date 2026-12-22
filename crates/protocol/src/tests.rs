@@ -808,3 +808,11 @@ fn an_update_written_from_its_parts_is_the_message_encoded() {
         assert_eq!(bytes, encode(&message));
     }
 }
+
+#[test]
+fn a_framed_message_as_long_as_the_limit_comes_out() {
+    let mut frames = framing::Frames::new(10);
+    frames.push(&framing::frame(&[7; 10]));
+    assert_eq!(frames.message().unwrap(), Some(vec![7; 10]));
+    assert_eq!(frames.message().unwrap(), None, "nothing more");
+}

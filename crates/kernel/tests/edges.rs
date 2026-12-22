@@ -119,3 +119,31 @@ fn the_same_tick_emits_the_same_edges_wherever_it_is_stepped() {
     assert_eq!(keys(&world), keys(&copy));
     assert_eq!(world.snapshot(), copy.snapshot());
 }
+
+/// Tick 1 puts away the last lamp, in id order, and brings none after it.
+fn put_away(world: &mut World, input: &TickInput<()>) {
+    if input.tick == 1 {
+        let last = world.iter::<Lamp>().last().unwrap().0;
+        world.despawn(last);
+    }
+}
+
+fn putting_away(rules: &mut Rules<()>) {
+    rules.component::<Lamp>(View::Always).signal::<Lit>().edge::<Lighting>();
+    rules.system("put_away", put_away);
+}
+
+#[test]
+fn the_last_entity_to_lose_the_component_is_an_edge_too() {
+    let mut world = World::new(std::sync::Arc::new(Rules::of(&[putting_away]).schema()));
+    let lamps: Vec<EntityId> = (0..2).map(|_| world.spawn()).collect();
+    for &lamp in &lamps {
+        world.insert(lamp, Lamp::default());
+    }
+    let schedule = Rules::of(&[putting_away]).schedule();
+    schedule.run(&mut world, &TickInput::new(0));
+    assert!(world.signals().is_empty(), "nothing changed");
+    schedule.run(&mut world, &TickInput::new(1));
+    let said: Vec<(EntityId, u32)> = world.emitted::<Lit>().map(|l| (l.lamp, l.how)).collect();
+    assert_eq!(said, vec![(lamps[1], 2)], "gone, with nothing after it");
+}

@@ -407,7 +407,7 @@ pub fn damage(piece: &mut PieceState, amount: f32) -> bool {
         return false;
     }
     piece.health -= amount;
-    if piece.health > 0.0 {
+    if piece.health > 0.0 || (integra_kernel::fault!("structures.zero_health_survives") && piece.health == 0.0) {
         return false;
     }
     piece.break_piece();
@@ -443,7 +443,7 @@ pub fn collapse(blueprint: &Blueprint, pieces: &mut [PieceState]) -> Vec<usize> 
         // It falls the round after its last support went; a support that is no piece is gone.
         let last = supports.iter().map(|&s| gone.get(s).copied().unwrap_or(0)).max().unwrap_or(0);
         if last != STANDS {
-            gone[i] = last + 1;
+            gone[i] = last + u32::from(!integra_kernel::fault!("structures.collapse_order_ignores_rounds"));
             falling.push(i);
         }
     }
@@ -611,5 +611,16 @@ mod tests {
         assert_eq!(at, 130);
         assert!(!expired(129, at));
         assert!(expired(130, at) && expired(131, at));
+    }
+
+    /// A blow that takes all a piece has left breaks it, the same as one that takes more; a
+    /// broken piece takes no more blows.
+    #[test]
+    fn a_blow_that_takes_all_a_piece_has_left_breaks_it() {
+        let mut piece = PieceState { index: 1, flags: PieceState::PRESENT, health: 30.0, max: 40.0 };
+        assert!(!damage(&mut piece, 10.0) && piece.present() && piece.health == 20.0);
+        assert!(damage(&mut piece, 20.0), "down to nothing: broken");
+        assert!(piece.broken() && !piece.present() && piece.health == 0.0);
+        assert!(!damage(&mut piece, 5.0), "broken once only");
     }
 }

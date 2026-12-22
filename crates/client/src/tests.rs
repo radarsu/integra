@@ -768,3 +768,95 @@ fn the_last_signal_about_an_entity_is_one_it_is_the_subject_of() {
     assert_eq!(history.last::<Moved>(&schema, SKY, 20.0).map(|(s, _)| s.tick()), Some(12), "what was done to it");
     assert_eq!(history.about::<Moved>(&schema, BODY).count(), 2, "both are about it");
 }
+
+#[test]
+fn a_correction_is_drawn_from_where_the_thing_was_and_fades_to_where_it_is() {
+    use integra_kernel::math::Vec3;
+    let mut smoother = Smoother::default();
+    smoother.step(Vec3::ZERO);
+    smoother.step(Vec3::new(1.0, 0.0, 0.0));
+    // The server puts it half a unit back: drawn where it was, the difference left to fade.
+    smoother.correct(Vec3::new(0.5, 0.0, 0.0));
+    assert_eq!(smoother.offset(), Vec3::new(0.5, 0.0, 0.0));
+    assert_eq!(smoother.position(0.0), Some(Vec3::ZERO), "no jump at the previous tick");
+    assert_eq!(smoother.position(1.0), Some(Vec3::new(1.0, 0.0, 0.0)), "nor at the current");
+    smoother.update(10.0);
+    assert_eq!(smoother.offset(), Vec3::ZERO);
+    assert_eq!(smoother.position(1.0), Some(Vec3::new(0.5, 0.0, 0.0)), "faded to the corrected place");
+}
+
+/// [`Test`] where the sky is another actor's body, only guessed at while the player's is short of it (at 10).
+struct Reach;
+impl Game for Reach {
+    type Command = Cmd;
+    const NAME: &'static str = "reach";
+    const TICK_HZ: u32 = 60;
+    fn schema() -> Schema {
+        Test::schema()
+    }
+    fn schedule() -> Schedule<Cmd> {
+        Test::schedule()
+    }
+    fn init(world: &mut World, seed: u64) {
+        Test::init(world, seed);
+    }
+    fn last_commands(_: &World) -> Vec<ActorCommand<Cmd>> {
+        Vec::new()
+    }
+    fn bot(_: ActorId, _: u64) -> Box<dyn Bot<Cmd>> {
+        Box::new(Idle)
+    }
+    fn extrapolated(_: &World, predicted: &World, _: ActorId) -> Vec<EntityId> {
+        if predicted.get::<Pos>(BODY).is_some_and(|p| p.0 < 10) { vec![SKY] } else { Vec::new() }
+    }
+}
+
+#[test]
+fn what_was_taken_from_a_state_is_not_rebuilt_again_after_a_replay_rebuilt_it() {
+    let mut server = Partition::<Reach>::new(1);
+    let mut predictor = Predictor::<Reach>::new(ME);
+    let state = |server: &Partition<Reach>, ack| StateMsg {
+        ack,
+        asked: 0,
+        queued: 0,
+        buffered_ms: 4.0,
+        travel: Travel::default(),
+        snapshot: server.snapshot().into_bytes(),
+        signals: Vec::new(),
+    };
+    let step = |server: &mut Partition<Reach>, predictor: &mut Predictor<Reach>| {
+        let (seq, command) = sent(predictor.local_tick(Cmd { dx: 1 }).unwrap());
+        let mut input = TickInput::new(server.tick());
+        input.set_command(ME, command);
+        server.step(&input);
+        seq
+    };
+    assert!(matches!(predictor.on_state(&state(&server, 0)).unwrap(), Reconciled::Started));
+    let seq = step(&mut server, &mut predictor);
+    // The sky moved where only the server knew: taken from the state as it is.
+    server.world_mut().get_mut::<Weather>(SKY).unwrap().0 = 5;
+    let taken = predictor.on_state(&state(&server, seq)).unwrap();
+    assert!(matches!(&taken, Reconciled::Adopted { others } if *others == [SKY]));
+    let seq = step(&mut server, &mut predictor);
+    // Something only the server knew moved the body: the prediction is rebuilt from the state.
+    server.world_mut().get_mut::<Pos>(BODY).unwrap().0 += 1;
+    assert!(matches!(predictor.on_state(&state(&server, seq)).unwrap(), Reconciled::Replaced { .. }));
+    let replayed = predictor.replayed();
+    // The body comes within reach of the sky, which the prediction has from the state the replay started from.
+    predictor.local_tick(Cmd { dx: 10 }).unwrap();
+    assert_eq!(predictor.replayed(), replayed, "nothing taken from a state is left to rebuild");
+    assert_eq!(predictor.predicted().unwrap().world().get::<Weather>(SKY), Some(&Weather(5)));
+}
+
+#[test]
+fn a_link_stalls_after_exactly_as_many_commands_in_flight_as_it_may_run_ahead() {
+    let server = Partition::<Test>::new(1);
+    let mut predictor = Predictor::<Test>::new(ME);
+    assert!(predictor.local_tick(Cmd { dx: 1 }).is_none(), "nothing to predict from before the first state");
+    predictor.on_state(&state_of(&server, 0)).unwrap();
+    let ahead = predictor.max_ahead();
+    let sent = (0..ahead + 5).map_while(|_| predictor.local_tick(Cmd { dx: 1 })).count();
+    assert_eq!(sent, ahead, "every command up to the limit is predicted and sent, and not one more");
+    assert_eq!(predictor.in_flight(), ahead);
+    assert!(predictor.stalled());
+}

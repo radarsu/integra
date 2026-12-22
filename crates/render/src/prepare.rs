@@ -768,10 +768,23 @@ impl Renderer {
         let mut casting = vec![Vec::new(); cascades.len()];
         // Per cascade, the texels its models reach (what moves in it, `shadow_cache.rs`).
         let mut moving: Vec<Option<[u32; 4]>> = vec![None; cascades.len()];
+        // The pixels a picture is resolved to: the render's, finer by the bias its surface maps
+        // are sampled with (view.wind.w: a temporal upscale resolves the output's).
+        let resolved = h * (-views[0].wind[3]).exp2();
+        let mut rebind = false;
         for (index, instance) in frame.models.iter().enumerate() {
-            let Some(Some(model)) = self.models.get(instance.model.0) else { continue };
+            let Some(Some(model)) = self.models.get_mut(instance.model.0) else { continue };
             let (center, radius) = transform_sphere(&instance.transform, model.center, model.radius);
             let seen = frustum.intersects_sphere(center, radius);
+            // How large a metre of it is on screen, for whoever decides which of its maps' levels
+            // the GPU holds (`Renderer::model_maps`): one out of view at half that, so it is
+            // ready when the camera turns but gives way to what is in view.
+            if let Some(surface) = &mut model.surface {
+                let to = sub(center, camera.eye);
+                let distance = dot(to, to).sqrt().max(camera.near);
+                let pixels = resolved / (2.0 * tan_half * distance) * radius / model.radius;
+                rebind |= surface.drawn(frame.time, if seen { pixels } else { pixels * 0.5 });
+            }
             let mut mask = 0u8;
             for c in 0..cascades.len() {
                 mask |= (mesh_views[1 + c].sees_carrying(center, radius, 0.0) as u8) << c;
@@ -798,6 +811,9 @@ impl Renderer {
                     moving[c] = shadow_cache::union(moving[c], reach);
                 }
             }
+        }
+        if rebind {
+            self.rebind_surfaces();
         }
         // A cascade's models one model after another: their draws share the model's buffers and
         // textures (bound.rs), and a depth-only picture is the same in any order.
@@ -974,7 +990,7 @@ impl Renderer {
                 materials: model.materials,
                 decals: model.decals,
                 params: [
-                    if model.textured { 1.0 } else { 0.0 },
+                    model.surface.as_ref().map_or(0.0, |s| 1.0 + s.finest_bound()),
                     if posed.is_some() { 1.0 } else { 0.0 },
                     dissolve_uniform(instance.dissolve),
                     base as f32,

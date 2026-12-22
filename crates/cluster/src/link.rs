@@ -236,7 +236,7 @@ impl Link {
             return Err(LinkError::Codec(e));
         }
         let len = out.bytes.len() - start - LENGTH;
-        if len > self.bounds.max_frame {
+        if len > self.bounds.max_frame && !integra_kernel::fault!("cluster.oversize_frame_sent") {
             out.bytes.truncate(start);
             return Err(LinkError::Oversize(len));
         }
@@ -442,7 +442,7 @@ async fn parse_frames<D: Dispatch>(buffer: &[u8], bounds: Bounds, dispatch: &mut
     let mut used = 0;
     while let Some((length, rest)) = buffer[used..].split_first_chunk::<LENGTH>() {
         let len = u32::from_be_bytes(*length) as usize;
-        if len > bounds.max_frame {
+        if len + usize::from(integra_kernel::fault!("cluster.frame_at_bound_refused")) > bounds.max_frame {
             return Err(LinkError::Oversize(len));
         }
         let Some(frame) = rest.get(..len) else { break };

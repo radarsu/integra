@@ -599,3 +599,64 @@ fn packed_earth_carries_its_wear_to_the_ground_shader() {
     });
     assert!(Config::parse(&worn_soil, &zones).unwrap_err().contains("wear"));
 }
+
+/// Ops carried out together build on each other as one after another would: a second dig in a
+/// brick the first has dug keeps the first's hole.
+#[test]
+fn ops_carried_out_together_leave_what_they_do_one_after_another() {
+    let (x, z) = (20.25, 30.25);
+    let dig = |dx: f32| {
+        let g = ground(x + dx + 0.25, z + 0.25);
+        let shape = Shape::Box { min: Vec3::new(x + dx, g - 1.0, z), max: Vec3::new(x + dx + 0.5, g + 0.5, z + 0.5) };
+        (Op::Carve { shape, strength: 20.0 }, Vec3::new(x + dx + 0.25, g - 0.5, z + 0.25))
+    };
+    let [(first, a), (second, b)] = [dig(0.0), dig(1.0)];
+    let (base, mut together) = setup(json!({}));
+    let done = Matter::apply(&mut together, &base, &[first, second], 1);
+    let mut apart = world(&base);
+    Matter::apply(&mut apart, &base, &[first], 1);
+    Matter::apply(&mut apart, &base, &[second], 1);
+    let (together, apart) = (Matter::of(&together, base.clone()), Matter::of(&apart, base.clone()));
+    assert!(!done.changed.is_empty());
+    for &c in &done.changed {
+        assert_eq!(together.brick(c), apart.brick(c), "brick {c:?}");
+    }
+    assert!(!together.solid_at(a) && !together.solid_at(b), "both holes dug");
+}
+
+/// A fill over the ground tops its part-filled voxels up with the matter they already hold; only
+/// voxels that were empty take the fill's.
+#[test]
+fn a_fill_tops_a_part_filled_voxel_up_with_its_own_matter() {
+    let (base, mut world) = setup(json!({}));
+    let s = base.voxel_size();
+    let stone = base.config.material("stone").unwrap();
+    let (x0, z0) = (20.0, 30.0);
+    let (i0, k0) = ((x0 / s) as i32, (z0 / s) as i32);
+    let (mut low, mut high) = (f32::INFINITY, f32::NEG_INFINITY);
+    for i in 0..=8 {
+        for k in 0..=8 {
+            let g = ground(x0 + i as f32 * s, z0 + k as f32 * s);
+            (low, high) = (low.min(g - 0.5), high.max(g + 1.0));
+        }
+    }
+    let before = Matter::of(&world, base.clone());
+    let heap = Shape::Box { min: Vec3::new(x0, low, z0), max: Vec3::new(x0 + 8.0 * s, high, z0 + 8.0 * s) };
+    Matter::apply(&mut world, &base, &[Op::Fill { shape: heap, material: stone }], 1);
+    let after = Matter::of(&world, base.clone());
+    // Every voxel the heap covers whole.
+    let (j0, j1) = ((low / s).ceil() as i32, (high / s).floor() as i32);
+    let mut topped = 0;
+    for i in i0..i0 + 8 {
+        for k in k0..k0 + 8 {
+            for j in j0..j1 {
+                let (was, is) = (before.column(i, k).voxel(j), after.column(i, k).voxel(j));
+                assert_eq!(fill(is), FULL, "({i}, {j}, {k}) is filled");
+                let own = if fill(was) > 0 { material(was) } else { stone };
+                assert_eq!(material(is), own, "({i}, {j}, {k}) was {was}");
+                topped += usize::from(fill(was) > 0 && fill(was) < FULL);
+            }
+        }
+    }
+    assert!(topped > 10, "part-filled voxels topped up: {topped}");
+}

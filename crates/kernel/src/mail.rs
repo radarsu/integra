@@ -341,10 +341,10 @@ fn lane<Ln: Lane>(world: &World) -> impl Iterator<Item = (EntityId, Waiting<'_>)
 /// [`Prompt`] lane posted before it ended, in the order posted, up to [`Message::MAX_PER_TICK`];
 /// then the [`Patient`] lane's in the room left.
 fn going(world: &World) -> impl Iterator<Item = (EntityId, Waiting<'_>)> {
-    let before = world.tick();
+    let before = world.tick() + u64::from(crate::fault!("kernel.mail_sends_letters_of_open_tick"));
     let prompt: Vec<(EntityId, Waiting<'_>)> =
         lane::<Prompt>(world).take_while(|(_, l)| l.posted < before).take(Message::MAX_PER_TICK).collect();
-    let room = Message::MAX_PER_TICK - prompt.len();
+    let room = Message::MAX_PER_TICK - prompt.len() * usize::from(!crate::fault!("kernel.patient_letters_ignore_room"));
     let patient = lane::<Patient>(world).take_while(move |(_, l)| l.posted < before);
     prompt.into_iter().chain(patient.take(room))
 }

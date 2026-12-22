@@ -353,3 +353,51 @@ fn laps_are_never_sent_to_a_client() {
     assert_eq!(info.view, View::Never);
     assert!(schema.components().iter().all(|c| c.name != Scores::NAME), "a page rides in a lane");
 }
+
+/// The hour: what a table's rows are worked out from besides its columns ([`Mirror::epoch`]).
+#[derive(Clone, Copy, PartialEq, Debug, Default, Pod, Zeroable, Serialize, Deserialize)]
+#[repr(C)]
+struct Hour(u64);
+impl Component for Hour {
+    const NAME: &'static str = "test.Hour";
+}
+
+/// The scores as of the hour: each row says it, and the hour is the table's epoch.
+struct Hourly;
+impl Mirror for Hourly {
+    const NAME: &'static str = "test.Hourly";
+    type Row = (u64, u64);
+    type Head = ();
+    type Of = (Score,);
+    fn key(row: &(u64, u64)) -> u64 {
+        row.0
+    }
+    fn rows(world: &World) -> Vec<(u64, u64)> {
+        let hour = Self::epoch(world);
+        world.iter::<Score>().map(|(_, s)| (s.id, hour)).collect()
+    }
+    fn head(_: &World) {}
+    fn epoch(world: &World) -> u64 {
+        world.get::<Hour>(EntityId::WORLD).map_or(0, |h| h.0)
+    }
+}
+
+fn hourly(rules: &mut Rules<()>) {
+    rules.component::<Hour>(View::Always).mirror::<Hourly>();
+}
+
+#[test]
+fn a_table_is_encoded_again_when_its_epoch_moves_though_its_columns_did_not() {
+    let mut world = World::new(Arc::new(Rules::of(&[plugin, hourly]).schema()));
+    let e = world.spawn();
+    world.insert(e, Score::new(3, 1, "a"));
+    world.insert_resource(Hour(7));
+    let rows = |world: &World| -> Vec<(u64, u64)> {
+        mail::lap::<Hourly>(world).iter().flat_map(|page| Page::<Hourly>::open(page).expect("a page").rows).collect()
+    };
+    assert_eq!(rows(&world), [(3, 7)]);
+    let stamps = world.stamps::<(Score,)>();
+    world.insert_resource(Hour(8));
+    assert_eq!(world.stamps::<(Score,)>(), stamps, "the columns it is made of did not change");
+    assert_eq!(rows(&world), [(3, 8)], "the rows as of the new hour");
+}

@@ -33,9 +33,12 @@ use integra_model::asset::{self, Budget, Hashing};
 use integra_model::tiers::{self, BlockFormat};
 use serde_json::{Value, json};
 
-/// The longest sides surface maps are packed at, texels: the client picks one by its graphics
-/// preset and the device's memory (`crates/web/src/loading.rs`).
-pub const TIERS: [u32; 3] = [1024, 2048, 4096];
+/// The longest sides surface maps are packed at, texels. A character look's smallest is the tail
+/// a client holds for as long as it holds the look, its finer ones fetched as the screen needs
+/// them (`crates/web/src/loading/sharpness.rs`); another model is fetched at one, by the graphics
+/// preset and the device's memory (`crates/web/src/loading.rs`'s `look_tier`). A recipe packed at
+/// other tiers is packed again (they are mixed into its source hash).
+pub const TIERS: [u32; 4] = [512, 1024, 2048, 4096];
 
 struct Disk;
 
@@ -89,7 +92,9 @@ pub fn pack(job: Pack) -> Result<Value, String> {
             h.write(b"as written");
             h.finish()
         } else {
-            budget.hash(h)
+            let mut h = Fnv64::resume(budget.hash(h));
+            TIERS.iter().for_each(|tier| h.write(&tier.to_le_bytes()));
+            h.finish()
         }
     };
     let manifest_path = job.out.join("manifest.json");

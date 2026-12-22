@@ -95,7 +95,7 @@ impl Serial {
     pub fn peek(&self, carried: u32) -> u32 {
         let after = |serial: u32| serial % self.most + 1;
         let next = after(self.last);
-        if next == carried { after(next) } else { next }
+        if next == carried && !integra_kernel::fault!("client.serial_reuses_carried") { after(next) } else { next }
     }
 
     /// The serial given last (0: none yet).

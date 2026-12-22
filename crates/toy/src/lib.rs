@@ -11,6 +11,8 @@
 //!   lets go of every button. What they ask once is a [`Gift`]: presses given away, refused when
 //!   they have too few or give to nobody. Its bots ([`Wander`]) press nothing, but every command, theirs too,
 //!   stirs the world ([`State::stir`]), so a replay that loses one shows.
+//!   It says why it seats a player or none, and whether a command acts or is let go by
+//!   (`World::note`, on the world entity: `seat`, `press`).
 //! - **[`Hosting`]**: its own partition is [`SQUARE`]; its places are founded by players, named
 //!   as they ask, and home to their founder and to whoever settles there ([`SETTLE`]); its
 //!   instances ([`instance_name`]) are battles, and kept places from 100 on, all built from
@@ -32,8 +34,8 @@
 use bytemuck::{Pod, Zeroable};
 use integra_kernel::{
     ActorCommand, ActorId, Admission, Ask, Bot, Charter, Departure, EntityId, Episode, Event, Game, Hosting, Instance,
-    Listed, Message, Observed, Participant, Profile, Record, Rules, Schedule, Schema, TickInput, Toolkit, View, Watching,
-    World,
+    Listed, Message, Observed, Participant, Profile, Record, Rules, Schedule, Schema, TickInput, Toolkit, View,
+    Watching, World,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -209,6 +211,7 @@ fn mix(a: u64, b: u64) -> u64 {
 
 fn rules(world: &mut World, input: &TickInput<Press>) {
     let world_tick = world.tick();
+    let noter = world.noter();
     let state = world.resource_mut::<State>();
     state.depart = 0;
     state.relay = 0;
@@ -219,13 +222,24 @@ fn rules(world: &mut World, input: &TickInput<Press>) {
                 state.present += 1;
                 state.newcomer = actor.0 as u64;
                 state.arrival = *arrival;
-                if *identity != 0
-                    && let Some(seat) = state.actors.iter().position(|&a| a == 0)
-                {
+                // Why a seat is given or not: what the toy notes (`World::note`, through the
+                // noter taken before its state is written).
+                if *identity == 0 {
+                    noter.note(EntityId::WORLD, "seat", || {
+                        format!("seats nobody for actor {}: it has no identity", actor.0)
+                    });
+                } else if let Some(seat) = state.actors.iter().position(|&a| a == 0) {
                     state.actors[seat] = actor.0 as u64 + 1;
                     state.identities[seat] = *identity;
                     state.presses[seat] = presses(record);
                     state.last[seat] = 0;
+                    noter.note(EntityId::WORLD, "seat", || {
+                        format!("seats actor {} (identity {identity}) in seat {seat}", actor.0)
+                    });
+                } else {
+                    noter.note(EntityId::WORLD, "seat", || {
+                        format!("seats nobody for actor {}: all {SEATS} seats are taken", actor.0)
+                    });
                 }
             }
             Event::Leave(actor) => {
@@ -269,9 +283,15 @@ fn rules(world: &mut World, input: &TickInput<Press>) {
         state.stir = mix(state.stir, mix(command.actor.0 as u64, now));
         let Some(seat) = state.actors.iter().position(|&a| a == command.actor.0 as u64 + 1) else { continue };
         if now == state.last[seat] {
+            noter.note(EntityId::WORLD, "press", || {
+                format!("ignores actor {}'s command: the same as its last, which acted once", command.actor.0)
+            });
             continue;
         }
         state.last[seat] = now;
+        noter.note(EntityId::WORLD, "press", || {
+            format!("acts on actor {}'s new command: buttons {buttons:#b}, arg {arg}", command.actor.0)
+        });
         if buttons & PRESS != 0 {
             state.presses[seat] += 1;
             state.changed |= 1 << seat;

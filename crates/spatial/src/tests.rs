@@ -231,6 +231,20 @@ mod grid {
             }
         }
     }
+
+    /// A box is in every cell it touches, those of its far corner too, and in none beyond.
+    #[test]
+    fn a_box_is_a_candidate_in_every_cell_it_touches_to_its_far_corner() {
+        let mut grid: Grid<u32> = Grid::new(1.0);
+        grid.insert_box([0.5, 0.5], [2.5, 1.5], 7);
+        for x in -1..=3 {
+            for z in -1..=2 {
+                let inside = (0..=2).contains(&x) && (0..=1).contains(&z);
+                let found: Vec<u32> = grid.candidates([x as f32 + 0.5, z as f32 + 0.5], 0.0).copied().collect();
+                assert_eq!(found, if inside { vec![7] } else { vec![] }, "cell ({x}, {z})");
+            }
+        }
+    }
 }
 
 mod bodies {

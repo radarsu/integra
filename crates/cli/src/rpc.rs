@@ -28,6 +28,13 @@
 //! {"id":9,"method":"op","params":{"session":1,"tool":"goto","args":{"place":"plaza"},"actor":1}}
 //!   (an operator tool, `tools` lists them: checked now, applied at the start of the next step,
 //!   whose result says what each did under `"ops"`; `"actor"` for tools that act on a player)
+//! {"id":10,"method":"why","params":{"run":"runs/x","entity":325,"tick":5400,"topic":"hunt"}}
+//!   (why an entity did what it did, as `integra why` says it: the run replayed with the rules'
+//!   notes heard; `"since"` the first tick of the history)
+//! {"id":11,"method":"listen","params":{"session":1,"entity":325}}   -> {"from":120}
+//!   (the session hears the rules' notes from now on, about `"entity"` alone if given; then
+//!   `{"method":"why","params":{"session":1,"entity":325}}` says what they said, as of its last
+//!   step. A fork of it starts deaf; a restore forgets what it heard from the tick restored to)
 //! ```
 //!
 //! Commands are whatever the game's `Toolkit::parse_command` accepts.
@@ -39,8 +46,8 @@ use std::path::Path;
 use integra_host::{Recorder, Run};
 use integra_kernel::ask::ActorAsk;
 use integra_kernel::{
-    ActorId, Answered, Asked, Bot, EntityId, Event, Filter, Game, Op, Partition, Profile, Record, Schema, Snapshot,
-    TickInput, Toolkit, World, tool,
+    ActorId, Answered, Asked, Bot, EntityId, Event, Filter, Game, Notes, Op, Partition, Profile, Record, Schema,
+    Snapshot, TickInput, Toolkit, World, tool,
 };
 use serde_json::{Value, json};
 
@@ -53,11 +60,20 @@ struct Session<G: Game> {
     ops: Vec<Op>,
     bots: BTreeMap<ActorId, Box<dyn Bot<G::Command>>>,
     recorder: Option<Recorder>,
+    /// The tick it began to hear its notes (`listen`), if it does: what it said before is unknown.
+    heard_from: Option<u64>,
 }
 
 impl<G: Game> Session<G> {
     fn new(partition: Partition<G>) -> Self {
-        Session { partition, events: Vec::new(), ops: Vec::new(), bots: BTreeMap::new(), recorder: None }
+        Session {
+            partition,
+            events: Vec::new(),
+            ops: Vec::new(),
+            bots: BTreeMap::new(),
+            recorder: None,
+            heard_from: None,
+        }
     }
 
     /// Record from now on into `record` (a new run directory), if given.
@@ -283,11 +299,47 @@ impl<G: Toolkit> Server<G> {
                     return Err("this session is recording: a recording only goes forward (fork it first)".into());
                 }
                 session.partition.restore(snapshot.as_bytes()).map_err(|e| e.to_string())?;
-                Ok(json!({ "tick": session.partition.tick(), "hash": session.partition.hash() }))
+                let tick = session.partition.tick();
+                session.heard_from = session.heard_from.map(|from| from.min(tick));
+                Ok(json!({ "tick": tick, "hash": session.partition.hash() }))
             }
             "fork" => {
                 let partition = self.session(p)?.partition.fork();
                 Ok(self.add(Session::new(partition)))
+            }
+            "listen" => {
+                let session = self.session(p)?;
+                let notes = match p["entity"].as_u64() {
+                    Some(entity) => Notes::about(EntityId(entity)),
+                    None => Notes::new(),
+                };
+                session.partition.keep_notes(notes);
+                session.heard_from = Some(session.partition.tick());
+                Ok(json!({ "listening": true, "from": session.partition.tick() }))
+            }
+            "why" => {
+                let ask = integra_host::why::Ask {
+                    entity: EntityId(p["entity"].as_u64().ok_or("`entity` is required")?),
+                    tick: p["tick"].as_u64(),
+                    since: p["since"].as_u64(),
+                    topic: p["topic"].as_str().map(String::from),
+                };
+                if let Some(run) = p["run"].as_str() {
+                    return runs::why::<G>(Path::new(run), &ask);
+                }
+                let session = self.session(p).map_err(|e| format!("{e} (or `run`: a recording to replay)"))?;
+                let (Some(notes), Some(from)) = (session.partition.notes(), session.heard_from) else {
+                    return Err("this session hears no notes: `listen` first, then step".into());
+                };
+                let last = session.partition.tick().checked_sub(1).filter(|&t| t >= from);
+                let tick = last.ok_or("nothing stepped since it began to listen")?;
+                if ask.tick.is_some_and(|t| t != tick) {
+                    return Err(format!("a session says why as of its last step ({tick}): `tick` is for a `run`"));
+                }
+                let since = ask.since.unwrap_or(0).clamp(from, tick);
+                let exists = session.partition.world().contains(ask.entity);
+                let heard = integra_host::why::Heard { tick, since, from, exists };
+                serde_json::to_value(integra_host::why::explain(notes, &ask, heard)).map_err(|e| e.to_string())
             }
             "close" => {
                 let id = p["session"].as_u64().ok_or("`session` is required")?;

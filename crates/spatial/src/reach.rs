@@ -315,7 +315,7 @@ impl Reach {
             }
             Reach::Ball { centre: at, radius, eye } => {
                 let d = Aabb::from_center(centre, half).distance_to(at);
-                (d <= radius).then_some((eye, d))
+                (d <= radius && !(integra_kernel::fault!("spatial.ball_drops_rim") && d == radius)).then_some((eye, d))
             }
             Reach::Swipe { centre: at, radius, from, facing, back, eye } => {
                 let d = Aabb::from_center(centre, half).distance_to(at);
@@ -328,7 +328,7 @@ impl Reach {
                 let taller = (half.y - tall).max(0.0);
                 let near = from + way * along.clamp(0.0, length);
                 (along >= -half.x
-                    && along <= length + half.x
+                    && along <= length + if integra_kernel::fault!("spatial.lane_end_short") { 0.0 } else { half.x }
                     && across <= wide
                     && (centre.y - from.y).abs() <= height + taller)
                     .then_some((near, along.max(0.0)))
@@ -415,7 +415,7 @@ impl<K: Copy + Ord> Targets<K> {
                 let c = &self.items[slot as usize];
                 let Some((from, gap)) = shape.holds(c.centre, c.half) else { return };
                 let seen = out.iter().position(|&(s, _)| s == slot);
-                if seen.is_some_and(|i| out[i].1 <= gap) {
+                if seen.is_some_and(|i| out[i].1 <= gap || integra_kernel::fault!("spatial.union_keeps_first_gap")) {
                     return;
                 }
                 let kept = match asked.iter().find(|&&(s, _)| s == slot) {
@@ -612,5 +612,24 @@ mod tests {
         ];
         let both = targets.reach_any(&dive, |_| true, &Open);
         assert_eq!(both[0], (1, 0.0), "the nearer of the two kept");
+    }
+
+    /// A lane holds a body as far past its end as before its start: within a body's half width.
+    #[test]
+    fn a_lane_reaches_as_far_past_its_end_as_before_its_start() {
+        let targets = Targets::new([body(1, 0.0, -0.2), body(2, 0.0, 4.2), body(3, 0.0, -0.4), body(4, 0.0, 4.4)]);
+        let (from, way) = (Vec3::new(0.0, 0.9, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let lane = Reach::Lane { from, way, length: 4.0, half: 0.5, height: 2.0, tall: 0.9 };
+        assert_eq!(keys(&targets, lane), vec![1, 2]);
+    }
+
+    /// Whichever of a union's shapes holds a body first, the distance kept is the nearer.
+    #[test]
+    fn a_union_keeps_the_nearer_distance_whichever_of_its_shapes_holds_first() {
+        let targets = Targets::new([body(1, 0.0, 2.0)]);
+        let ball = Reach::Ball { centre: Vec3::new(0.0, 0.9, 2.0), radius: 0.5, eye: Vec3::ZERO };
+        let disc = Reach::Disc { centre: Vec3::ZERO, radius: 5.0, band: Band::ANY, side: Side::Round, eye: Vec3::ZERO };
+        assert_eq!(targets.reach_any(&[disc, ball], |_| true, &Open), vec![(1, 0.0)]);
+        assert_eq!(targets.reach_any(&[ball, disc], |_| true, &Open), vec![(1, 0.0)]);
     }
 }

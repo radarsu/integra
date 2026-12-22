@@ -32,7 +32,7 @@ pub fn chaikin<const N: usize>(points: &[[f32; N]], closed: bool, rounds: usize)
             cut.push(std::array::from_fn(|i| a[i] * 0.25 + b[i] * 0.75));
         }
         if !closed {
-            cut.push(line[n - 1]);
+            cut.push(line[n - 1 - if crate::fault!("math.chaikin_open_end_moves") { 1 } else { 0 }]);
         }
         line = cut;
     }

@@ -739,7 +739,7 @@ fn column_digest(info: &ComponentInfo, column: &dyn AnyColumn, section: &mut Vec
     if !rows.dirty() && rows.len() * (8 + info.size) >= STREAMED {
         let mut digest = Digest(Xxh3::new());
         put_column(info, column, &mut digest);
-        return digest.0.digest128();
+        return if crate::fault!("kernel.big_column_64bit") { digest.0.digest().into() } else { digest.0.digest128() };
     }
     section.clear();
     put_column(info, column, section);
@@ -1074,7 +1074,7 @@ impl World {
         out.extend_from_slice(&self.tick.to_le_bytes());
         for id in ids {
             out.extend_from_slice(&id.0.to_le_bytes());
-            out.push(self.entities.contains(id) as u8);
+            out.push(u8::from(self.entities.contains(id) || crate::fault!("kernel.subset_calls_every_entity_alive")));
             for (index, (info, column)) in self.schema.components().iter().zip(&self.columns).enumerate() {
                 if let Some(row) = column.rows().position(id) {
                     out.extend_from_slice(&(index as u32).to_le_bytes());
@@ -1140,7 +1140,7 @@ impl World {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
         let parsed = self.parse(bytes)?;
         self.partition = parsed.partition;
-        self.tick = parsed.tick;
+        self.tick = parsed.tick.max(self.tick * u64::from(crate::fault!("kernel.restore_keeps_later_tick")));
         // A restored world has emitted nothing: signals are no state.
         self.signals.begin(parsed.tick);
         self.next_sequence = parsed.next_sequence;

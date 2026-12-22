@@ -183,7 +183,7 @@ impl Heightfield {
         let h = &self.heights;
         let h00 = h.get(i, j);
         let h11 = h.get(i + 1, j + 1);
-        if fx >= fz {
+        if fx >= fz || integra_kernel::fault!("terrain.height_ignores_upper_triangle") {
             let h10 = h.get(i + 1, j);
             h00 + fx * (h10 - h00) + fz * (h11 - h10)
         } else {

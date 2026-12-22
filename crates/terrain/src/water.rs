@@ -376,7 +376,7 @@ pub fn distance(nx: usize, nz: usize, sources: &[bool], cell: f32) -> Vec<f32> {
                 if i + 1 < nx {
                     v = min(v, d[at(i + 1, j + 1)] + D);
                 }
-                if i > 0 {
+                if i > 0 && !integra_kernel::fault!("terrain.distance_skips_back_diagonal") {
                     v = min(v, d[at(i - 1, j + 1)] + D);
                 }
             }

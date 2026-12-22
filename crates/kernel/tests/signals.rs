@@ -157,3 +157,31 @@ fn private_signals_never_leave_the_driver() {
     // Nothing private, the same signals.
     assert_eq!(sent.without_private(&schema), sent);
 }
+
+/// A signal's seed is made of its whole key: the same signal stepped again draws the same dice,
+/// and keys that differ in any part (two bangs about the same parties in one tick are told apart
+/// by their ordinal alone) draw different ones.
+#[test]
+fn a_seed_is_made_of_the_whole_key() {
+    let (mut a, schedule) = start();
+    let (mut b, _) = start();
+    for tick in 0..2 {
+        schedule.run(&mut a, &TickInput::new(tick));
+        schedule.run(&mut b, &TickInput::new(tick));
+    }
+    let seeds = |w: &World| w.signals().iter().map(|s| s.key.seed()).collect::<Vec<_>>();
+    assert_eq!(seeds(&a), seeds(&b), "the same keys, the same seeds");
+    let keys: Vec<SignalKey> = a.signals().iter().map(|s| s.key).collect();
+    let (first, second) = (keys[0], keys[2]);
+    assert_eq!((first.ordinal, second.ordinal), (0, 1), "two bangs about the same parties");
+    assert_ne!(first.seed(), second.seed(), "the second bang is not the first");
+    let others = [
+        SignalKey { tick: first.tick + 1, ..first },
+        SignalKey { kind: first.kind + 1, ..first },
+        SignalKey { parties: [EntityId::WORLD, EntityId::WORLD], ..first },
+        SignalKey { ordinal: 2, ..first },
+    ];
+    for other in others {
+        assert_ne!(other.seed(), first.seed(), "{other:?}");
+    }
+}

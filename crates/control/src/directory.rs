@@ -458,7 +458,7 @@ impl Directory {
         let candidates = self.nodes.iter().filter(|(_, n)| !n.leaving && region.is_none_or(|r| n.region == r));
         if let Some(prefer) = prefer
             && let Some(node) = self.nodes.get(&prefer)
-            && !node.leaving
+            && (!node.leaving || integra_kernel::fault!("control.leaving_node_preferred"))
             && region.is_none_or(|r| node.region == r)
             && node.has_room()
         {

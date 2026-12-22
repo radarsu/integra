@@ -340,3 +340,18 @@ fn charges_come_back_one_at_a_time_and_coming_says_how_long_the_next_still_takes
     let instant = Definition { charges: 2, ..Definition::default() };
     assert_eq!(instant.coming(5), 0, "no interval: nothing to wait for");
 }
+
+/// Broken off, a move's string ends with it: a press after opens anew, not its follow-up.
+#[test]
+fn a_move_broken_off_ends_its_string() {
+    let s = set();
+    let mut t = Timeline::default();
+    t.begin(&s, &AS_WRITTEN, 0, 0, 100, 6);
+    for now in 100..106 {
+        t.advance(&s, &AS_WRITTEN, now);
+    }
+    assert!(t.linked(106), "landed: its string goes on");
+    t.stop(&s, 106, 0);
+    assert!(!t.linked(107));
+    assert_eq!(t.next(&s, 0, 107), Some(0), "a press opens anew");
+}

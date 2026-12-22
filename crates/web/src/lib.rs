@@ -20,7 +20,8 @@
 //!   animation frame, its canvas kept at its displayed size, and on a worker's beat while a hidden
 //!   page still makes something ready.
 //! - `platform` (browser only): what the client asks of the page (its query string, console,
-//!   storage and memory) and what it sends the server of itself (its flight log and journal).
+//!   storage, memory and whether it is hidden) and what it sends the server of itself (its flight
+//!   log and journal).
 //! - [`flight`]: the flight log, what the client saw, a line per frame, and what any client writes in
 //!   it: its frame's laps and costs, the netcode, corrections and cues, what looks wrong
 //!   ([`flight::anomalies`]), when the log and the journal go to the server ([`flight::Reports`],
@@ -54,6 +55,9 @@
 //! - `speaker` (browser only): where a game's sound comes out: `integra_audio`'s mixer on the
 //!   browser's audio thread (an `AudioWorklet` of the engine's own script), opened by the first
 //!   press, suspended while the tab is hidden or the sound muted.
+//! - [`resolution`]: dynamic resolution: the scene drawn at fewer pixels where the GPU cannot
+//!   keep up and back at the preset's own where it can, by GPU timestamps where the adapter has
+//!   them and by the frames' gaps where not; pure, told each frame (the page applies its changes).
 //! - [`analytics`]: what the client says of how it is played, to the page's analytics script
 //!   (`window.integraAnalytics`), never waited on; headless, nothing.
 //!
@@ -78,6 +82,7 @@ pub mod page;
 #[cfg(target_arch = "wasm32")]
 pub mod platform;
 pub mod pool;
+pub mod resolution;
 #[cfg(target_arch = "wasm32")]
 pub mod speaker;
 pub mod store;

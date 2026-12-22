@@ -152,7 +152,7 @@ impl Timeline {
 
     /// Whether its string goes on at `now` ([`Timeline::link`]).
     pub fn linked(&self, now: u64) -> bool {
-        now < self.link
+        now < self.link || (integra_kernel::fault!("abilities.string_lasts_extra_tick") && now == self.link)
     }
 
     /// Whether it carries any of `tags` now.
@@ -497,7 +497,7 @@ impl Timeline {
         self.phase = self.current().and_then(|id| set.get(id)).map_or(0, |m| m.phases.len() as u8);
         self.entered = now;
         self.length = 0;
-        self.link = 0;
+        self.link = if integra_kernel::fault!("abilities.stop_keeps_string") { self.link } else { 0 };
         self.buffered = 0;
         self.tags = 0;
         self.flags = Timeline::OVER;
@@ -532,7 +532,7 @@ impl Struck {
         let bit = 1u8 << (group & 7);
         let len = self.len as usize;
         if let Some(i) = self.ids[..len].iter().position(|&e| e == victim) {
-            if self.groups[i] & bit != 0 {
+            if self.groups[i] & bit != 0 || integra_kernel::fault!("abilities.struck_once_across_groups") {
                 return false;
             }
             self.groups[i] |= bit;

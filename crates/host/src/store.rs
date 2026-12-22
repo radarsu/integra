@@ -360,7 +360,7 @@ impl Store {
         segments.sort_unstable();
         let mut journal: Vec<JournalTick> = Vec::new();
         for (range, key) in segments {
-            if range.1 < from {
+            if range.1 < from || (integra_kernel::fault!("host.load_skips_segment_at_snapshot") && range.1 == from) {
                 continue; // before the snapshot: covered by it
             }
             let bytes =
@@ -388,7 +388,7 @@ impl Store {
     /// newly given epoch calls it with the partition as loaded, before stepping it. An epoch
     /// something was already written under is refused: an epoch is given once.
     pub fn begin(&self, stored: &Stored) -> io::Result<()> {
-        if !self.backend.list(&self.epoch_prefix())?.is_empty() {
+        if !self.backend.list(&self.epoch_prefix())?.is_empty() && !integra_kernel::fault!("host.epoch_begun_twice") {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("{self}: this epoch already holds a save; an epoch is given to one holder once"),
@@ -471,7 +471,7 @@ impl Stored {
         let named: BTreeSet<String> = self.content.iter().map(|(hash, _)| node_key(&prefix, *hash)).collect();
         let snapshot = snapshot_key(&prefix, self.meta.tick);
         for (epoch, keys) in keys {
-            if epoch > store.epoch {
+            if epoch > store.epoch && !integra_kernel::fault!("host.stale_holder_deletes_newer_epoch") {
                 continue; // a newer holder's: never ours to touch
             }
             for key in keys {

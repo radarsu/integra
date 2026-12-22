@@ -146,6 +146,17 @@ because that changes while the client plays.
    runs, under any load: it is the fastest any session is sent, and what changes below it is a
    session's own rate (above), never another's; states a writer still cannot keep up with are
    coalesced by it (below).
+   **A state is the whole view, everything in it as of the state's tick.** Holding back what
+   matters less to a viewer (dasengine's priority per viewer and entity, growing while it is not
+   sent, `refs/dasengine/crates/net/src/viewer.rs`; here it would show the rows last sent, so the
+   world stays one snapshot) was weighed on Shinobi Society's fight bench (2026-12-22, its
+   `by_distance`) and not built: only what a client's prediction does not engage could be sent late
+   without its own player going wrong, and in a fight that prediction engages every fighter within
+   20 m (a blow's reach and the sprint hold's, the game's `prediction.rs`), where a crowd stands.
+   The others not engaged took 31, 17, 11, 22 and 16% of the wire at 10, 20, 40, 80 and 160
+   clients, so refreshing them 10 times a second instead of 60 would spare at most 26, 14, 9, 19
+   and 13%, and none of what each client decodes and restores. A still entity costs nothing
+   already (the delta), and a strained link is sent whole states further apart (`Rate`).
 7. Each client has a latest-state slot. The socket writer coalesces obsolete snapshots **before**
    encoding lossless byte deltas against the last state it actually sent; a state it takes that is
    due (no simulated link holds it) is encoded and written there and then, never at a timer's next

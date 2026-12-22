@@ -240,8 +240,8 @@ Library ─ lint (static findings) · measure (Cost) against Budget::of(quality)
   calibration, and what it cannot tell apart (the soft particles' fill below `High` on the Intel,
   the volumes' march by the steps and sun marches their rays take at the preset's steps held to
   its budget, `GpuModel::march`, and the depth and upsample cut to the pixels they cover) fitted
-  to the shipped effects' own timings (`integra vfx bench --fit`,
-  `integra/scripts/vfx/gpu_model.py`). `bake` is what an effect hands over
+  to the shipped effects' own timings (`integra vfx bench --fit`, and the game's fitting script,
+  `shinobi-society/scripts/vfx/gpu_model.py`). `bake` is what an effect hands over
   over its life, drawn one way (`Draws`: volumes, fog, decals, simulation): a `CostCurve` of
   `SAMPLES` (16) ages from the reference eye (`REFERENCE`, 12 m) and from `NEAR` (4 m), each a
   `Price` split by what an instance's `keep`

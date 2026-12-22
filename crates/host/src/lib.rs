@@ -11,6 +11,8 @@
 //!   periodic snapshots.
 //! - [`Run`] reads one back: the state at any tick, verification that a replay reproduces every
 //!   recorded hash, and forks that continue from any tick with bots in every seat.
+//! - [`Run::why`] says why an entity did what it did at a moment of one: the run replayed with
+//!   the rules' notes heard ([`why`], `integra_kernel::notes`).
 //! - [`Tape`] reads one while it is still being written: from any snapshot on, one input at a
 //!   time, as far as the disk holds them (a server's screening of a past episode). Both read
 //!   the same way, and only a run [`replayable`] by this build.
@@ -48,6 +50,7 @@ mod tape;
 #[cfg(test)]
 mod tests;
 mod views;
+pub mod why;
 
 pub use authority::{Authority, DEFINITIONS_GRACE_SECONDS, SeatCounts};
 pub use backend::{Backend, LocalBackend};

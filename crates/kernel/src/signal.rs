@@ -120,7 +120,7 @@ impl SignalKey {
         hash.write(&self.kind.to_le_bytes());
         hash.write(&self.parties[0].0.to_le_bytes());
         hash.write(&self.parties[1].0.to_le_bytes());
-        hash.write(&self.ordinal.to_le_bytes());
+        hash.write(&(if crate::fault!("kernel.signal_seed_ignores_ordinal") { 0 } else { self.ordinal }).to_le_bytes());
         hash.finish()
     }
 }
@@ -256,7 +256,7 @@ impl Signals {
                 let key = s.key;
                 out.records.push(Record {
                     kind: key.kind,
-                    ordinal: key.ordinal,
+                    ordinal: if crate::fault!("kernel.filtered_signals_restart_ordinals") { 0 } else { key.ordinal },
                     parties: key.parties,
                     start,
                     end: out.bytes.len() as u32,

@@ -28,7 +28,7 @@ impl JoinCache {
                 std::cmp::Ordering::Less => i += 1,
                 std::cmp::Ordering::Greater => j += 1,
                 std::cmp::Ordering::Equal => {
-                    if !a.is_gone(i) && !b.is_gone(j) {
+                    if !a.is_gone(i) && (!b.is_gone(j) || crate::fault!("kernel.join_plan_keeps_removed_rows")) {
                         pairs.push([
                             u32::try_from(i).expect("component row fits u32"),
                             u32::try_from(j).expect("component row fits u32"),

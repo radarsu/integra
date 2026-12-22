@@ -1309,3 +1309,22 @@ async fn words_a_full_link_has_no_room_for_are_dropped_and_hold_up_nothing() {
     assert_eq!(told, [heard(&[("rowan", claim)], "Rowan", "one"), heard(&[("rowan", claim)], "Rowan", "two"), kick]);
     assert!(pushed(&mut a_pushes).is_empty(), "the words without room are never said");
 }
+
+#[tokio::test]
+async fn a_lease_given_after_a_restart_is_newer_than_any_given_before_it() {
+    let dir = TempDir::new("lease-restart");
+    let db = dir.0.join("control.db");
+    let before = {
+        let control = open(config(Some(db.clone())));
+        let (_, mut pushes) = join(&control, info("eu", 1), Vec::new()).await;
+        hosts(&pushed(&mut pushes))
+    };
+    assert_eq!(before.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), [SQUARE]);
+
+    // Its node never comes back: the square goes to the next one under a lease of its own.
+    let control = open(config(Some(db)));
+    let (_, mut pushes) = join(&control, info("eu", 2), Vec::new()).await;
+    let after = hosts(&pushed(&mut pushes));
+    assert_eq!(after.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), [SQUARE]);
+    assert!(after[0].1 > before[0].1, "epochs never go back: {after:?} after {before:?}");
+}

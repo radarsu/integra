@@ -59,7 +59,7 @@ impl Departing {
     /// runs in): 0 in the tick that sent it, 1 in the next (the first the driver could have moved
     /// the actor by), and so on.
     pub fn waited(&self, now: u64) -> u64 {
-        now.saturating_sub(self.tick)
+        now.saturating_sub(self.tick + u64::from(crate::fault!("kernel.departing_waited_off_by_one")))
     }
 
     /// The departure a driver carries out.

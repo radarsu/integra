@@ -150,7 +150,7 @@ impl<M: Mirror> Page<M> {
 
     /// Whether `key` is in the page's range.
     pub fn holds(&self, key: u64) -> bool {
-        key >= self.lo && self.hi.is_none_or(|hi| key < hi)
+        key >= self.lo && self.hi.is_none_or(|hi| key < hi || (crate::fault!("kernel.page_holds_hi_key") && key == hi))
     }
 
     /// A copy takes the page: the rows of `C` (an entity each, keyed by `key`) in the page's range
@@ -432,7 +432,7 @@ impl<M: Mirror> Default for Kept<M> {
 fn encoded<M: Mirror, R>(world: &World, f: impl FnOnce(&Encoded<M>) -> R) -> R {
     let kept = world.derived::<Kept<M>>();
     let mut table = kept.0.lock().unwrap_or_else(PoisonError::into_inner);
-    let now = (world.stamps::<M::Of>(), M::epoch(world));
+    let now = (world.stamps::<M::Of>(), if crate::fault!("kernel.mirror_ignores_epoch") { 0 } else { M::epoch(world) });
     if table.made != Some(now) {
         table.encode(world);
         table.made = Some(now);

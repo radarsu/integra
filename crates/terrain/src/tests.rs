@@ -1044,3 +1044,67 @@ fn a_mask_with_a_height_band_keeps_its_layer_to_that_ground() {
     v["shape"]["late"][0]["mask"]["height"] = json!([0, 5, 4, 6]);
     assert!(Recipe::from_value(v).unwrap_err().contains("mask.height"));
 }
+
+/// A blur averages each sample with the samples round it that there are: a corner with three, an
+/// edge sample with five, so a level grid stays level to its edges.
+#[test]
+fn a_blur_averages_each_sample_with_the_samples_round_it_that_there_are() {
+    let level = zones::blur(&Grid::new(5, 4, 0.5));
+    assert!(level.data.iter().all(|&v| v == 0.5), "{:?}", level.data);
+    let mut spike = Grid::new(4, 4, 0.0);
+    spike.set(0, 0, 1.0);
+    let blurred = zones::blur(&spike);
+    let read = [(0, 0), (1, 0), (0, 1), (1, 1), (2, 2)].map(|(i, j)| blurred.get(i, j));
+    assert_eq!(read, [1.0 / 4.0, 1.0 / 6.0, 1.0 / 6.0, 1.0 / 9.0, 0.0]);
+}
+
+/// Round a lone source, the eight samples next to it are a cell away across a side and √2 cells
+/// across a corner, whichever corner.
+#[test]
+fn the_samples_round_a_source_are_a_cell_away_across_a_side_and_a_diagonal_across_a_corner() {
+    let mut sources = vec![false; 9];
+    sources[4] = true;
+    let (side, corner) = (2.0, std::f32::consts::SQRT_2 * 2.0);
+    let expected = vec![corner, side, corner, side, 0.0, side, corner, side, corner];
+    assert_eq!(water::distance(3, 3, &sources, 2.0), expected);
+}
+
+/// The water over a point is the level of the lake [`Land::lake_at`] names there, at every cell's
+/// middle: under a lake wherever one is at any corner of its cell, the far one alone too.
+#[test]
+fn the_water_over_a_point_is_the_level_of_the_lake_there() {
+    let land = Land::shape(&valley(), 1);
+    let frame = land.frame();
+    let mut wet = 0;
+    for j in 0..frame.nz - 1 {
+        for i in 0..frame.nx - 1 {
+            let [x, z] = frame.position(i, j);
+            let (x, z) = (x + frame.cell * 0.5, z + frame.cell * 0.5);
+            let lake = land.lake_at(x, z).map(|id| land.hydrology.lakes[id as usize - 1].level);
+            assert_eq!(land.water_at(x, z), lake, "cell ({i}, {j})");
+            wet += usize::from(lake.is_some());
+        }
+    }
+    assert!(wet > 50, "{wet} cells under a lake");
+}
+
+/// What [`Land::over`] says of a rectangle is never less than what is there: of a rectangle in
+/// each cell, every corner's zone is among those it names, and where a lake is it says one may be.
+#[test]
+fn what_over_says_of_a_rectangle_is_never_less_than_what_is_there() {
+    let land = Land::shape(&valley(), 1);
+    let frame = land.frame();
+    let c = frame.cell;
+    for j in 0..frame.nz - 1 {
+        for i in 0..frame.nx - 1 {
+            let [x, z] = frame.position(i, j);
+            let (x0, z0, x1, z1) = (x + 0.1 * c, z + 0.1 * c, x + 0.9 * c, z + 0.9 * c);
+            let over = land.over([x0, z0, x1, z1]);
+            for (px, pz) in [(x0, z0), (x1, z0), (x0, z1), (x1, z1)] {
+                let zone = land.zone_at(px, pz).min(usize::from(Over::REST));
+                assert!(over.zones & (1u64 << zone) != 0, "zone {zone} at ({px}, {pz}) in cell ({i}, {j})");
+                assert!(over.lake || land.lake_at(px, pz).is_none(), "a lake at ({px}, {pz}) in cell ({i}, {j})");
+            }
+        }
+    }
+}

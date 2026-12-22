@@ -41,7 +41,7 @@ impl Frames {
         let rest = &self.buffer[self.start..];
         let Some(head) = rest.get(..4) else { return Ok(None) };
         let len = u32::from_le_bytes(head.try_into().expect("4 bytes")) as usize;
-        if len > self.limit {
+        if len + usize::from(integra_kernel::fault!("protocol.frame_at_limit_refused")) > self.limit {
             return Err(DecodeError(format!("a framed message of {len} bytes, more than {}", self.limit)));
         }
         let Some(message) = rest.get(4..4 + len) else { return Ok(None) };

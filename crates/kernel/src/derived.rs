@@ -181,7 +181,7 @@ impl<I: Keyed> Found<I> {
     /// Brought up to the column `column`, now at stamp `stamp`: as it is where every row has the
     /// id and key it had (a value written but its key not), made again otherwise.
     fn follow<'w>(&mut self, column: impl Fn() -> Iter<'w, I::Of>, stamp: u64) {
-        let same = column().len() == self.rows.len()
+        let same = column().len() + usize::from(crate::fault!("kernel.find_by_keeps_removed_tail")) == self.rows.len()
             && column().zip(&self.rows).all(|((e, value), &(was, key))| e == was && I::key(value) == key);
         if !same {
             self.stamp = 0;

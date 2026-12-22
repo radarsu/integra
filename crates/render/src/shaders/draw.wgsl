@@ -11,9 +11,10 @@ struct Draw {
     bones: array<vec4<f32>, 96>,
     materials: array<vec4<f32>, 96>,
     decals: array<vec4<f32>, 8>,
-    // x: 1 if the model has textures; y: 1 if its cloth vertices come posed (simulated); z: the
-    // share of it dissolved (`ModelInstance::dissolve`: 0 solid); w: where its run of skinned
-    // vertices starts, in vertices (skin_pass.wgsl)
+    // x: 0 if the model has no textures, else 1 + the finest level of them it samples, counted from
+    // the first its views bind (model.wgsl `surface_finest`); y: 1 if its cloth vertices come
+    // posed (simulated); z: the share of it dissolved (`ModelInstance::dissolve`: 0 solid); w:
+    // where its run of skinned vertices starts, in vertices (skin_pass.wgsl)
     params: vec4<f32>,
     // Strand hair (strands.wgsl): x material; y share of the strands drawn in view; z into shadows
     strands: vec4<f32>,

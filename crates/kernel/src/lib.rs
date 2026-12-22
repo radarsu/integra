@@ -35,6 +35,9 @@
 //! What is only the edge of some state (a flag set, a mood changed) the rules emit as signals too,
 //! through an [`Edge`] registered with the schema: shown each entity whose component changed over a
 //! step, it says what to emit, so presentation never finds an edge by comparing frames ([`edge`]).
+//! Why a rule decided what it did is no state either: it says so in words where it decides
+//! ([`World::note`]), heard only by a sink a tool attaches to a partition, and read by no rule
+//! ([`notes`]): in play, a note is one branch.
 //!
 //! Change is tracked, not state: every column of a world carries a stamp that any change to it
 //! replaces ([`World::column_stamp`]), so what is built from a world (a client's view, a kept
@@ -73,6 +76,7 @@ mod inspect;
 pub mod mail;
 pub mod math;
 pub mod memo;
+pub mod notes;
 pub mod observed;
 mod plugin;
 pub mod presenter;
@@ -100,6 +104,7 @@ pub use game::{Bot, Command, Game, Partition, ReplicationView};
 pub use id::{ActorId, EntityId};
 pub use input::{ActorCommand, Event, Origin, Profile, Record, TickInput};
 pub use memo::Memo;
+pub use notes::{Note, Noter, Notes};
 pub use inspect::{Filter, set_at};
 pub use analytics::{FACT_VALUES, Fact, FactKind, Whereabouts};
 pub use observed::{Auditor, Chronicle, Chronicler, Episode, Observed, Participant, Watching};
@@ -132,3 +137,5 @@ pub use world::{Iter, Join, Lookup, World};
 pub use bytemuck;
 pub use serde;
 pub use serde_json;
+/// A planted fault, `false` outside the faults build (`integra_math::fault`, docs/architecture/faults.md).
+pub use integra_math::fault;

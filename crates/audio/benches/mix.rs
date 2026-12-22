@@ -5,7 +5,11 @@
 //!   on, for 20 seconds of 48 kHz audio. Reported as the share of real time it takes (what the
 //!   audio thread spends of each second), held to [`MIX_BUDGET`].
 //! - **The director**: 300 voices at once (48 mixed, the rest followed silently), a frame's work
-//!   (hearing, occlusion asks, ranking, commands), held to [`DIRECTOR_BUDGET_MS`].
+//!   (hearing, the ways asked about, ranking, commands), held to [`DIRECTOR_BUDGET_MS`]: once with
+//!   lines only (a tenth of them walled), once in a roofed street of walls with a doorway in each,
+//!   where the ways round are found (lines past edges, doorways, the ring of rays round the
+//!   listener), its lines and rays a frame reported (the world's answers cost the game's own time:
+//!   here boxes, cheap).
 //! - **Making sounds**: a second of a four-layer recipe, as the game makes its samples while it
 //!   loads.
 //! - **Naming events**: a frame of 200 shots in the air each naming its flight by a chain of
@@ -18,7 +22,9 @@
 use std::time::Instant;
 
 use integra_audio::command::{Commands, LOOP, Params, SPATIAL};
-use integra_audio::{Audio, Bank, Chain, Emit, Library, Listener, Mixer, Pcm, Recipe, Settings, synth};
+use integra_audio::{
+    Audio, Bank, Chain, Emit, Library, Lines, Listener, Mixer, Opening, Pcm, Recipe, Settings, Surroundings, synth,
+};
 
 /// The mixer's share of real time at most.
 const MIX_BUDGET: f64 = 0.04;
@@ -100,7 +106,7 @@ fn main() {
     for id in 0..4 {
         audio.loaded(id, 48_000, RATE);
     }
-    let mut walls = |a: [f32; 3], b: [f32; 3]| if (a[0] - b[0]).abs() > 30.0 { 1.0 } else { 0.0 };
+    let mut walls = Lines(|a: [f32; 3], b: [f32; 3]| if (a[0] - b[0]).abs() > 30.0 { 1.0 } else { 0.0 });
     let updates = 2_000;
     let start = Instant::now();
     for f in 0..updates {
@@ -119,6 +125,7 @@ fn main() {
     assert_eq!(stats.mixed + stats.silent + stats.waiting, 300);
     assert_eq!(stats.refused, 0);
     println!("director: 300 held voices ({} mixed, {} silent), a frame in {per:.3} ms", stats.mixed, stats.silent);
+    let ways = ways_round(&library_of_one());
 
     naming();
 
@@ -128,6 +135,9 @@ fn main() {
     }
     if per > DIRECTOR_BUDGET_MS {
         broken.push(format!("a director frame takes {per:.3} ms (budget {DIRECTOR_BUDGET_MS} ms)"));
+    }
+    if ways > DIRECTOR_BUDGET_MS {
+        broken.push(format!("a director frame finding ways takes {ways:.3} ms (budget {DIRECTOR_BUDGET_MS} ms)"));
     }
     if !broken.is_empty() && !cfg!(debug_assertions) {
         eprintln!("over budget: {}", broken.join("; "));
@@ -191,4 +201,109 @@ fn naming() {
     let by_text = start.elapsed().as_secs_f64() * 1e6 / frames as f64;
     assert_eq!(found, built);
     println!("naming: 200 shots' flights a frame by resolved chains in {resolved:.1} us, by names built and looked up in {by_text:.1} us");
+}
+
+/// The director's one looping sound.
+fn library_of_one() -> Library {
+    serde_json::from_str(
+        r#"{ "buses": { "effects": {} }, "sounds": {
+            "a": { "recipe": "r", "bus": "effects", "far": 80, "variants": 4, "loop": true } },
+            "recipes": { "r": { "length": 1.0, "loop": 0.2, "layers": [ { "source": { "noise": "white" } } ] } } }"#,
+    )
+    .unwrap()
+}
+
+/// A roofed street of walls across it, each with a doorway: boxes.
+struct Street {
+    boxes: Vec<[[f32; 3]; 2]>,
+    doors: Vec<Opening>,
+    lines: usize,
+    rays: usize,
+}
+
+fn crosses(b: &[[f32; 3]; 2], o: [f32; 3], d: [f32; 3], near: f32, far: f32) -> Option<f32> {
+    let (mut lo, mut hi) = (near, far);
+    for k in 0..3 {
+        if d[k].abs() < 1e-9 {
+            if o[k] < b[0][k] || o[k] > b[1][k] {
+                return None;
+            }
+            continue;
+        }
+        let (a, c) = ((b[0][k] - o[k]) / d[k], (b[1][k] - o[k]) / d[k]);
+        lo = lo.max(a.min(c));
+        hi = hi.min(a.max(c));
+        if lo > hi {
+            return None;
+        }
+    }
+    Some(lo)
+}
+
+impl Surroundings for Street {
+    fn line(&mut self, from: [f32; 3], to: [f32; 3]) -> f32 {
+        self.lines += 1;
+        let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+        if self.boxes.iter().any(|b| crosses(b, from, d, 1e-3, 1.0 - 1e-3).is_some()) { 1.0 } else { 0.0 }
+    }
+
+    fn ray(&mut self, from: [f32; 3], direction: [f32; 3], reach: f32) -> Option<f32> {
+        self.rays += 1;
+        self.boxes.iter().filter_map(|b| crosses(b, from, direction, 0.0, reach)).reduce(f32::min)
+    }
+
+    fn openings(&mut self, _: [f32; 3], _: f32, each: &mut dyn FnMut(Opening)) {
+        self.doors.iter().for_each(|&o| each(o));
+    }
+}
+
+/// 300 voices on both sides of a roofed street's walls, the listener walking along it: a frame's
+/// work in milliseconds.
+fn ways_round(library: &Library) -> f64 {
+    let mut boxes = vec![[[-60.0, 2.0, -60.0], [60.0, 3.0, 60.0]]];
+    let mut doors = Vec::new();
+    for k in 0..10 {
+        let z = -30.0 + k as f32 * 6.0;
+        boxes.push([[-60.0, -2.0, z], [-1.0, 2.0, z + 0.4]]);
+        boxes.push([[1.0, -2.0, z], [60.0, 2.0, z + 0.4]]);
+        doors.push(Opening { hole: [[-1.0, -2.0, z], [1.0, 2.0, z + 0.4]], room: None });
+    }
+    let mut street = Street { boxes, doors, lines: 0, rays: 0 };
+    let bank = Bank::new(library.clone()).unwrap();
+    let sound = bank.sound("a").unwrap();
+    let mut audio = Audio::new(bank, RATE, Settings { voices: 48, most: 300, ..Settings::default() });
+    for id in 0..4 {
+        audio.loaded(id, 48_000, RATE);
+    }
+    let frame = |audio: &mut Audio, street: &mut Street, f: usize| {
+        let t = f as f32 / 60.0;
+        audio.listen(Listener {
+            position: [(t * 0.4).sin() * 6.0, 0.0, (t * 0.25).sin() * 20.0],
+            ..Listener::default()
+        });
+        for k in 0..300u64 {
+            let a = k as f32 * 0.618 + t * 0.1;
+            audio.hold(k, sound, Emit::at([a.cos() * 25.0, 0.0, -28.0 + (k % 56) as f32]));
+        }
+        audio.update(1.0 / 60.0, street);
+        std::hint::black_box(audio.take_commands());
+    };
+    for f in 0..200 {
+        frame(&mut audio, &mut street, f);
+    }
+    street.lines = 0;
+    street.rays = 0;
+    let updates = 2_000;
+    let start = Instant::now();
+    for f in 0..updates {
+        frame(&mut audio, &mut street, 200 + f);
+    }
+    let per = start.elapsed().as_secs_f64() * 1000.0 / updates as f64;
+    println!(
+        "director finding ways: 300 held voices in a roofed street of walls and doorways, a frame in {per:.3} ms, \
+         {:.1} lines and {:.1} rays a frame",
+        street.lines as f64 / updates as f64,
+        street.rays as f64 / updates as f64
+    );
+    per
 }

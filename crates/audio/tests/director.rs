@@ -1,5 +1,5 @@
 use integra_audio::command::{self, Params};
-use integra_audio::{Audio, Bank, Chain, Emit, Library, Listener, Mixer, Pcm, Resolved, Settings};
+use integra_audio::{Audio, Bank, Chain, Clear, Emit, Library, Lines, Listener, Mixer, Pcm, Resolved, Settings};
 
 const RATE: f32 = 48_000.0;
 
@@ -59,7 +59,7 @@ fn plays(words: &[u32]) -> Vec<Play> {
 }
 
 fn frame(audio: &mut Audio, dt: f32) -> Vec<u32> {
-    audio.update(dt, &mut |_, _| 0.0);
+    audio.update(dt, &mut Clear);
     audio.take_commands().to_vec()
 }
 
@@ -190,13 +190,18 @@ fn first_occlusion_checks_obey_the_budget_and_preserve_pending_attacks() {
                 audio.hold(key, sound, Emit::at([0.0, 0.0, -2.0]));
             }
         }
-        let mut asks = 0;
-        audio.update(1.0 / 30.0, &mut |_, _| {
-            asks += 1;
-            1.0
-        });
-        assert!(asks <= 2);
-        assert_eq!(audio.stats().occlusion, asks);
+        let mut lines = 0;
+        audio.update(
+            1.0 / 30.0,
+            &mut Lines(|_, _| {
+                lines += 1;
+                1.0
+            }),
+        );
+        let stats = audio.stats();
+        assert!(stats.asked <= 2, "{stats:?}");
+        assert_eq!(stats.lines, lines);
+        assert!(lines <= Settings::default().occlusion_lines, "{stats:?}");
         let started = plays(audio.take_commands());
         for start in &started {
             assert_eq!(start.offset, 0.0);
@@ -215,10 +220,13 @@ fn first_checks_protect_critical_sounds_before_less_important_voices() {
     audio.hold(1, quiet, Emit::at([-2.0, 0.0, 0.0]));
     audio.play(shot, Emit::at([2.0, 0.0, 0.0]));
     let mut checked = Vec::new();
-    audio.update(0.02, &mut |_, to| {
-        checked.push(to);
-        0.0
-    });
+    audio.update(
+        0.02,
+        &mut Lines(|_, to| {
+            checked.push(to);
+            0.0
+        }),
+    );
     assert_eq!(checked, [[2.0, 0.0, 0.0]]);
     assert_eq!(audio.stats().mixed, 1);
     assert_eq!(audio.stats().waiting, 1);
@@ -451,19 +459,19 @@ fn an_event_played_within_a_while_starts_once_it_can_or_is_dropped() {
     .unwrap();
     let mut audio = Audio::new(Bank::new(library).unwrap(), RATE, Settings::default());
     assert!(!audio.play_event_within("ui.tick", Emit::flat(), 0.5), "not loaded yet");
-    audio.update(0.1, &mut |_, _| 0.0);
+    audio.update(0.1, &mut Clear);
     assert!(plays(audio.take_commands()).is_empty());
     audio.loaded(0, 4800, RATE);
-    audio.update(0.1, &mut |_, _| 0.0);
+    audio.update(0.1, &mut Clear);
     assert_eq!(plays(audio.take_commands()).len(), 1, "started once it could");
-    audio.update(1.0, &mut |_, _| 0.0);
+    audio.update(1.0, &mut Clear);
     audio.unload(0);
     audio.take_commands();
     assert!(!audio.play_event_within("ui.tick", Emit::flat(), 0.3));
     for _ in 0..5 {
-        audio.update(0.1, &mut |_, _| 0.0);
+        audio.update(0.1, &mut Clear);
     }
     audio.loaded(0, 4800, RATE);
-    audio.update(0.1, &mut |_, _| 0.0);
+    audio.update(0.1, &mut Clear);
     assert!(plays(audio.take_commands()).is_empty(), "too late by then: dropped");
 }

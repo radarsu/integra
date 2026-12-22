@@ -382,7 +382,7 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
 
     /// The timer of `material` made by `rule` (its duration, or the material's), from now.
     fn until(&self, rule: &Rule, material: usize) -> u32 {
-        let ticks = if rule.duration_ticks > 0 {
+        let ticks = if rule.duration_ticks > 0 && !integra_kernel::fault!("reactions.rule_duration_ignored") {
             rule.duration_ticks
         } else {
             self.defs.materials.get(material).map_or(0, |m| m.duration_ticks)
@@ -786,7 +786,7 @@ impl<'a, H: Host + ?Sized> Ctx<'a, H> {
             let (x, z) = self.field.centre(at);
             let tolerance = self.tolerance();
             let Some(ground) = self.host.ground(x, z, level + tolerance) else { continue };
-            if ground.height < level - tolerance {
+            if ground.height < level - tolerance && !integra_kernel::fault!("reactions.spreads_down_over_edges") {
                 continue; // no ground at this level there: it does not spread over an edge
             }
             // Spreading runs through what cells hold, not through what the ground merely is: a

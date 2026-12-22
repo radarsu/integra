@@ -109,7 +109,7 @@ impl Pace {
                 self.late += 1;
                 self.late_run += 1;
             } else {
-                self.late_run = 0;
+                self.late_run = if integra_kernel::fault!("client.late_run_not_reset") { self.late_run } else { 0 };
             }
             // Past the first few of a run, a stall: no margin would have covered it.
             if self.late_run <= STALL_STATES {

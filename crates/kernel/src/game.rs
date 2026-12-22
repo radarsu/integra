@@ -279,10 +279,12 @@ impl<G: Game> Clone for Partition<G> {
         Partition { world: self.world.clone(), schedule: self.schedule.clone(), _game: PhantomData }
     }
 
-    /// A copy in the storage this partition holds (`World::clone_from`: it costs what differs).
+    /// A copy in the storage this partition holds (`World::clone_from`: it costs what differs). It
+    /// keeps hearing the notes it heard, as a restore does ([`crate::notes`]).
     fn clone_from(&mut self, source: &Self) {
         self.world.clone_from(&source.world);
         self.schedule.clone_from(&source.schedule);
+        self.notes_rewound();
     }
 }
 
@@ -432,11 +434,16 @@ impl<G: Game> Partition<G> {
         self.world.snapshot()
     }
 
+    /// The world a snapshot holds, in place of this one. Notes it hears ([`crate::notes`]) go on to
+    /// the same sink, which forgets what it heard from the tick restored to on.
     pub fn restore(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
-        self.world.restore(bytes)
+        self.world.restore(bytes)?;
+        self.notes_rewound();
+        Ok(())
     }
 
-    /// An independent copy that continues from this exact state.
+    /// An independent copy that continues from this exact state. It hears no notes
+    /// ([`crate::notes`]: what it says is another future's).
     pub fn fork(&self) -> Self {
         self.clone()
     }

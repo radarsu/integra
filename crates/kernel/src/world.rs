@@ -31,6 +31,8 @@ pub struct World {
     /// What was worked out from this world and is kept with it ([`crate::derived`]): not state, in
     /// no snapshot or hash, and none of it in a clone.
     pub(crate) derived: Derived,
+    /// Where the rules' notes go, if a driver hears them ([`crate::notes`]): no state, and none in a clone.
+    pub(crate) notes: Option<crate::notes::Notes>,
 }
 
 impl Clone for World {
@@ -45,6 +47,7 @@ impl Clone for World {
             signals: self.signals.clone(),
             joins: JoinCache::default(),
             derived: Derived::default(),
+            notes: None,
         }
     }
 
@@ -63,7 +66,7 @@ impl Clone for World {
         }
         self.schema.clone_from(&source.schema);
         self.partition = source.partition;
-        self.tick = source.tick;
+        self.tick = source.tick.max(self.tick * u64::from(crate::fault!("kernel.clone_from_keeps_later_tick")));
         self.next_sequence = source.next_sequence;
         self.entities.clone_from(&source.entities);
         for (column, from) in self.columns.iter_mut().zip(&source.columns) {
@@ -89,6 +92,7 @@ impl World {
             signals: Signals::new(0),
             joins: JoinCache::default(),
             derived: Derived::default(),
+            notes: None,
         };
         world.insert_resource(Random::seeded(0));
         world
@@ -300,7 +304,7 @@ impl World {
     /// anything is written, unless it holds nothing.
     pub fn iter_mut<T: Component>(&mut self) -> impl ExactSizeIterator<Item = (EntityId, &mut T)> {
         let (rows, data, stamp) = self.column_mut::<T>().slices_unstamped();
-        if !rows.ids.is_empty() {
+        if rows.ids.len() > usize::from(crate::fault!("kernel.iter_mut_skips_stamp_of_lone_row")) {
             stamp.changed();
         }
         rows.ids.iter().copied().zip(data.iter_mut())
@@ -330,7 +334,7 @@ impl World {
         } else if gapless(ar) && gapless(br) {
             let lo = ar.ids[0].max(br.ids[0]);
             let hi = ar.ids[ar.ids.len() - 1].min(br.ids[br.ids.len() - 1]);
-            if lo > hi {
+            if lo > hi || (crate::fault!("kernel.dense_join_misses_single_overlap") && lo == hi) {
                 JoinMode::Dense { a: 0, b: 0, len: 0 }
             } else {
                 JoinMode::Dense {

@@ -312,3 +312,79 @@ fn a_host_that_says_where_its_ground_is_plain_changes_nothing_but_what_it_is_ask
     println!("asked for its ground {} times telling, {} not; {} body ticks in a status", told.3, asked.3, told.2);
     assert!(told.3 * 2 < asked.3, "a host that tells was asked for its ground {} times, one that does not {}", told.3, asked.3);
 }
+
+/// What a field rule makes lasts as long as the rule says, where it says, else as long as the
+/// material does: fire set by a spark is brief, fire set by fire burns its own time.
+#[test]
+fn what_a_field_rule_makes_lasts_as_long_as_it_says_else_as_long_as_its_material() {
+    const BRIEF: &str = r#"{
+      "name": "brief fire", "cell": 1.0, "cloud_height": 2.5,
+      "stimuli": [{ "name": "fire" }, { "name": "spark" }],
+      "materials": [{ "name": "oil", "layer": "ground" }, { "name": "fire", "layer": "ground", "duration_ticks": 90 }],
+      "field": [
+        { "when": "fire", "on": "oil", "become": "fire" },
+        { "when": "spark", "on": "oil", "become": "fire", "duration_ticks": 20 }
+      ]
+    }"#;
+
+    /// Flat ground at 0, of nothing.
+    struct Flat;
+
+    impl Host for Flat {
+        fn ground(&self, _: f32, _: f32, top: f32) -> Option<Ground> {
+            (top >= 0.0).then(|| Ground::new(0.0, None))
+        }
+    }
+
+    let rules = Rules::from_json(BRIEF).expect("the rules parse");
+    let mut world = World::new(Arc::new(register(Schema::builder()).build()));
+    rules.spawn(&mut world);
+    let (oil, fire) = (rules.material("oil").unwrap(), rules.material("fire").unwrap());
+    let mut field = Field::load(&world);
+    for i in [0, 4] {
+        field.set((i, 0), Cell { ground: oil as u8 + 1, ..Cell::default() });
+    }
+    field.store(&mut world);
+    let [burn, spark] = ["fire", "spark"].map(|name| rules.stimulus(name).unwrap());
+    let set = |stimulus, i: f32| Application::new(stimulus, Vec3::new(i + 0.5, 0.0, 0.5), 0.4, EntityId::NONE);
+    apply(&mut world, &Flat, &[], &[set(burn, 0.0), set(spark, 4.0)]);
+    let field = Field::load(&world);
+    for (i, left) in [(0, 90), (4, 20)] {
+        let cell = field.get((i, 0));
+        assert_eq!((cell.ground(), field.ground_left(&cell)), (Some(fire), left), "cell {i}");
+    }
+}
+
+/// A line of fire along the edge of the shore's ledge spreads along the ledge, to oil at its own
+/// level behind it, and not over the edge to oil on the ground two metres below it.
+#[test]
+fn a_fire_on_a_ledge_spreads_along_it_and_not_over_its_edge() {
+    let mut lab = Lab::new();
+    let shore = Shore {
+        grass: lab.material("grass"),
+        water: lab.material("water"),
+        oil: lab.material("oil"),
+        tells: false,
+        asked: Default::default(),
+    };
+    let (oil, fire) = (lab.material("oil") as u8 + 1, lab.material("fire") as u8 + 1);
+    // The ledge's last row of cells (its edge at z = -6), the row behind it and the row below it.
+    let (edge, behind, below) = (-13, -14, -12);
+    let line = 16..32;
+    let mut field = lab.field();
+    let up = centimetres(2.0);
+    for i in line.clone() {
+        field.set((i, edge), Cell { ground: fire, height: up, ground_until: field.until(90), ..Cell::default() });
+        field.set((i, behind), Cell { ground: oil, height: up, ..Cell::default() });
+        field.set((i, below), Cell { ground: oil, ..Cell::default() });
+    }
+    field.store(&mut lab.world);
+    for _ in 0..40 {
+        step(&mut lab.world, &shore, &[]);
+    }
+    let field = lab.field();
+    assert!(line.clone().any(|i| field.get((i, behind)).ground == fire), "along the ledge it spreads");
+    for i in line {
+        assert_eq!(field.get((i, below)).ground, oil, "over its edge it does not, at {i}");
+    }
+}

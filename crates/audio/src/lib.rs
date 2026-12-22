@@ -8,7 +8,7 @@
 //!  Library (sounds as data) ─► Bank ─► Audio ────────┼─► Mixer: voices → buses → reverb → world
 //!          recipes ─► synth::render ─► PCM ──────────┼─►   filter → limiter → speakers
 //!          recordings ─► flac::Decoding ─► PCM ──────┘
-//!  listener, play / hold, occlusion, space ─► Audio  │
+//!  listener, play / hold, Surroundings ─► Audio      │
 //! ```
 //!
 //! - **Hearing** ([`spatial`]): where a sound is, relative to who hears it, becomes what each ear
@@ -16,7 +16,8 @@
 //!   what lets voices end), the side it is on pans it (equal power, never fully into one ear),
 //!   reaches the far ear a little later (the interaural time difference, up to 0.66 ms) and duller
 //!   (the head's shadow), a sound behind is a little duller than one in front, air takes the top
-//!   off with distance, walls muffle and quieten it, and motion bends its pitch (Doppler).
+//!   off with distance, walls muffle and quieten it, a way round a corner places it at the corner
+//!   and as far as its way is long ([`Way`]), and motion bends its pitch (Doppler).
 //!   Close to a wide source (a burning tree, a waterfall) the sound surrounds you rather than
 //!   comes from a point.
 //! - **The director** ([`Audio`]): the game says what sounds where: one-shots ([`Audio::play`]),
@@ -33,10 +34,13 @@
 //!   arrives late (sound travels at 343 m/s: a blast across the valley is seen before it is
 //!   heard); a loud one may duck other buses under it (an envelope from when it is first heard,
 //!   the deepest of several winning on each bus), and a [`Muffle`] closes the world's filter
-//!   for a moment (a blast too close: shell shock). Occlusion is asked of the game a few
-//!   lines a frame within a strict budget: new spatial voices wait silently for their first
-//!   check, with priority and loudness deciding the order. Later changes ease in. The space
-//!   around the listener (how enclosed, how big) is probed by casting a few rays a frame
+//!   for a moment (a blast too close: shell shock). **The way** to each voice ([`ways`]: straight,
+//!   through a wall, past its edge, or round one or two corners through the openings the game
+//!   knows and the ones a ring of rays finds) is asked of the game's world ([`Surroundings`])
+//!   a few voices and line tests a frame within a strict budget: new spatial voices wait
+//!   silently for their first answer, with priority and loudness deciding the order. Later
+//!   changes ease in, a new direction turning rather than jumping. The space around the
+//!   listener (how enclosed, how big, how open) is probed by casting a few rays a frame
 //!   ([`Probe`]) and becomes the reverb's decay and level. A slowed world (bullet time) slows
 //!   and dulls everything heard in it, never the
 //!   interface.
@@ -80,6 +84,7 @@ pub mod probe;
 pub mod spatial;
 pub mod synth;
 pub mod wav;
+pub mod ways;
 #[cfg(feature = "worklet")]
 pub mod worklet;
 
@@ -90,6 +95,7 @@ pub use mixer::{Mixer, Pcm};
 pub use probe::{Probe, Space};
 pub use spatial::{Heard, Listener, Rolloff, Shape};
 pub use synth::Recipe;
+pub use ways::{Clear, Hearing, Lines, Opening, Surroundings, Way, Ways};
 
 use integra_math::ease::smoothstep;
 

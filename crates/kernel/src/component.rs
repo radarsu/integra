@@ -505,7 +505,7 @@ impl SchemaBuilder {
         let mut hash = Fnv64::new();
         for c in &self.components {
             hash.write(c.name.as_bytes());
-            hash.write(&c.version.to_le_bytes());
+            hash.write(&(if crate::fault!("kernel.fingerprint_skips_version") { 0 } else { c.version }).to_le_bytes());
             hash.write(&(c.size as u64).to_le_bytes());
         }
         let mut tables = Fnv64::new();

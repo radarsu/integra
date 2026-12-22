@@ -461,3 +461,18 @@ mod asks {
         assert_eq!(Gift::NAME, world.schema().asks()[0].name);
     }
 }
+
+/// What an actor says enters the next tick's input while it is seated; an actor not seated here,
+/// never joined or gone, is not heard.
+#[test]
+fn only_a_seated_actor_is_heard() {
+    use integra_kernel::Event;
+    let (mut authority, actor) = authority();
+    authority.say(actor, "kit", "hello".to_string());
+    authority.say(ActorId(99), "ghost", "boo".to_string());
+    let said: Vec<Event> = authority.step().events.into_iter().filter(|e| matches!(e, Event::Say { .. })).collect();
+    assert_eq!(said, vec![Event::Say { actor, name: "kit".to_string(), text: "hello".to_string() }]);
+    authority.leave(actor);
+    authority.say(actor, "kit", "still here?".to_string());
+    assert_eq!(authority.step().events, vec![Event::Leave(actor)], "gone: its words dropped");
+}

@@ -49,6 +49,12 @@
 //! the highest surface at a point no higher than a height, asked once a frame under each end of
 //! each body ([`Around::ground`]).
 //!
+//! **Walls.** What stands beside it (a house's side, a post, a boulder) is given as convex solids
+//! ([`Around::walls`], [`Wall`]), gathered once a frame by the caller: each body's ends are kept out
+//! of them the shortest way, sliding down them as far as friction lets them. So a body thrown
+//! against a wall slumps down it. A limb that was already in one as it went limp (it was drawn
+//! so) eases out, and is not thrown.
+//!
 //! **Begun** ([`Ragdoll::begin`]) from the pose a figure was last drawn in and the one before it
 //! ([`Start`]): every body where its bone was, moving as it moved (its joints' velocities from the
 //! two poses), the whole moving as the caller says its body moves (`velocity`: the rules' own, a
@@ -105,6 +111,8 @@ pub use alive::FollowSpec;
 const DENSITY: f32 = 1000.0;
 /// How far above an end the ground is looked for (metres): a body a little under a floor finds it.
 const LOOK_ABOVE: f32 = 0.3;
+/// How fast what was in a wall as it went limp eases out of it, m/s.
+const EASE: f32 = 3.0;
 /// How near the edge of its cone (a share of it) a joint stops turning further out.
 const EDGE: f32 = 0.9;
 
@@ -320,6 +328,8 @@ struct Body {
     pq: Quat,
     /// The ground under each end this frame.
     floor: [Option<f32>; 2],
+    /// Which of the walls it is given it could come to this frame, a bit each.
+    walls: u32,
     touching: bool,
     /// Following (see the module docs): how hard its muscles carry it after its pose, how much its
     /// place is held besides its turn, how much of the simulation is drawn, and where its pose has
@@ -396,9 +406,54 @@ pub struct Tie {
 pub struct Around<'a> {
     /// The height of the highest surface at `(x, z)` no higher than a height (world), if any.
     pub ground: &'a dyn Fn(f32, f32, f32) -> Option<f32>,
+    /// The solids beside it, near enough to matter: at most [`Around::WALLS`], the rest passed
+    /// through.
+    pub walls: &'a [Wall],
     /// Gravity's pull, m/s² (positive).
     pub gravity: f32,
     pub tie: Option<Tie>,
+}
+
+impl Around<'_> {
+    pub const WALLS: usize = 32;
+}
+
+/// A convex solid a ragdoll is kept out of: what lies behind all of its planes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wall {
+    /// Each a unit normal (out of the solid) and how far along it the plane is.
+    planes: [(V3, f32); Wall::PLANES],
+    count: u8,
+}
+
+impl Wall {
+    pub const PLANES: usize = 12;
+
+    /// The solid behind `planes` (world; at most [`Wall::PLANES`]).
+    pub fn new(planes: impl IntoIterator<Item = ([f32; 3], f32)>) -> Wall {
+        let mut wall = Wall::default();
+        for (at, (n, offset)) in wall.planes.iter_mut().zip(planes) {
+            *at = (V3::from(n), offset);
+            wall.count += 1;
+        }
+        wall
+    }
+
+    /// The shortest way out for a ball of `radius` at `p`: along which normal and how far, if it
+    /// is in it at all (outside every solid if it has no planes).
+    fn out(&self, p: V3, radius: f32) -> Option<(V3, f32)> {
+        let mut nearest: Option<(V3, f32)> = None;
+        for &(n, offset) in &self.planes[..self.count as usize] {
+            let depth = offset + radius - n.dot(p);
+            if depth <= 0.0 {
+                return None;
+            }
+            if nearest.is_none_or(|(_, d)| depth < d) {
+                nearest = Some((n, depth));
+            }
+        }
+        nearest
+    }
 }
 
 /// A ragdoll bound to a skeleton, and its bodies as they are (see the module docs).
@@ -727,6 +782,7 @@ impl Ragdoll {
                 px: rest[b] + com,
                 pq: Quat::IDENTITY,
                 floor: [None; 2],
+                walls: 0,
                 touching: false,
                 tone: 1.0,
                 anchor: 0.0,
@@ -933,8 +989,14 @@ impl Ragdoll {
         if self.asleep || dt <= 0.0 {
             return;
         }
-        // The ground under each end, once a frame.
+        // The ground under each end, and the walls each body could come to, once a frame.
         for b in &mut self.bodies {
+            let reach = b.radius + 0.1 + 2.0 * dt * b.v.length();
+            b.walls = 0;
+            for (k, wall) in around.walls.iter().take(Around::WALLS).enumerate() {
+                let near = b.ends.iter().any(|end| wall.out(b.x + b.q.rotate(*end), reach).is_some());
+                b.walls |= u32::from(near) << k;
+            }
             for k in 0..2 {
                 let p = b.x + b.q.rotate(b.ends[k]);
                 b.floor[k] = (around.ground)(p.x, p.z, p.y + b.radius + LOOK_ABOVE);
@@ -955,7 +1017,7 @@ impl Ragdoll {
                 self.muscles(h, &spec);
                 gravity *= 1.0 - self.held_up();
             }
-            self.substep(h, gravity);
+            self.substep(h, gravity, around.walls);
             self.owed -= h;
             steps += 1;
         }
@@ -985,7 +1047,7 @@ impl Ragdoll {
     }
 
     /// One substep of `h` seconds under `gravity` (see the module docs).
-    fn substep(&mut self, h: f32, gravity: f32) {
+    fn substep(&mut self, h: f32, gravity: f32, walls: &[Wall]) {
         let fall = V3::new(0.0, -gravity * h, 0.0);
         let (drag, spin_drag) = ((-self.solver.drag * h).exp(), (-self.solver.spin_drag * h).exp());
         for b in &mut self.bodies {
@@ -1005,10 +1067,12 @@ impl Ragdoll {
             0.0
         };
         let friction = self.ground.friction;
+        let ease = EASE * h / self.solver.iterations.max(1) as f32;
         for _ in 0..self.solver.iterations.max(1) {
             // The ground first, limits and pulls next, the joints closed last (down the tree and
             // back up it), so each pass ends with the body whole.
             self.touch(friction);
+            self.lean(walls, friction, ease);
             for j in 0..self.joints.len() {
                 self.limit(j);
                 let joint = &self.joints[j];
@@ -1116,6 +1180,46 @@ impl Ragdoll {
                     let undo = length.min(friction * depth);
                     let lambda = undo / b.give(r, t);
                     b.shove(r, t * -lambda);
+                }
+            }
+        }
+    }
+
+    /// Every body's ends kept out of the walls near it, each sliding along them only as far as
+    /// `friction` allows; what was in one as the substep began eases out by `ease` metres, adding
+    /// no speed.
+    fn lean(&mut self, walls: &[Wall], friction: f32, ease: f32) {
+        for b in self.bodies.iter_mut().filter(|b| b.walls != 0) {
+            for (w, wall) in walls.iter().enumerate().take(Around::WALLS) {
+                if b.walls >> w & 1 == 0 {
+                    continue;
+                }
+                for k in 0..2 {
+                    let r = b.q.rotate(b.ends[k]);
+                    let Some((n, depth)) = wall.out(b.x + r, b.radius) else { continue };
+                    let was = b.px + b.pq.rotate(b.ends[k]);
+                    let deep = depth - n.dot(was - (b.x + r));
+                    let left = if deep > ease { deep - ease } else { 0.0 };
+                    let push = depth - left;
+                    if push <= 0.0 {
+                        continue;
+                    }
+                    b.touching = true;
+                    let before = b.x;
+                    b.shove(r, n * (push / b.give(r, n)));
+                    if deep > 0.0 {
+                        // Easing out is no motion of its own.
+                        b.px = b.px + (b.x - before) * (deep.min(ease) / push).min(1.0);
+                    }
+                    let r = b.q.rotate(b.ends[k]);
+                    let moved = (b.x + r) - (b.px + b.pq.rotate(b.ends[k]));
+                    let slide = moved - n * moved.dot(n);
+                    let length = slide.length();
+                    if length > 1e-7 {
+                        let t = slide * (1.0 / length);
+                        let undo = length.min(friction * push);
+                        b.shove(r, t * -(undo / b.give(r, t)));
+                    }
                 }
             }
         }

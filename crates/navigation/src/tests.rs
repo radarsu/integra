@@ -389,3 +389,72 @@ fn a_wall_across_one_column_s_middle_stands_on_that_column_alone() {
     assert_eq!(q.floor(Vec3::new(4.875, 3.0, 0.0), 0.1, 0.5), None);
     assert_eq!(q.floor(Vec3::new(5.375, 3.0, 0.0), 0.1, 0.5), None);
 }
+
+/// A step across a column's corner costs as much more than one across its side as it is longer
+/// (141 to 100): what is left to pay to a goal four columns off, straight, diagonally or both.
+#[test]
+fn a_step_across_a_corner_costs_as_much_more_as_it_is_longer() {
+    let mesh = Mesh::new(DEFAULT);
+    let src = flat(vec![], 1);
+    let q = mesh.query(&src, WALKER);
+    let flow = q.flow(Vec3::new(0.125, 0.0, 0.125), 4.0, 100_000);
+    let left = |x: f32, z: f32| flow.way(&q, Vec3::new(x, 0.0, z)).map(|(_, left)| left);
+    assert_eq!(left(1.125, 0.125), Some(4 * 100), "four across their sides");
+    assert_eq!(left(1.125, 1.125), Some(4 * 141), "four across their corners");
+    assert_eq!(left(1.125, 0.625), Some(2 * 141 + 2 * 100), "two of each");
+}
+
+/// A wall below a diagonal (its corner moved out across the line a little at a time) and the
+/// same wall mirrored above it: what is left to pay from one end of the line to the other is the
+/// same either side, as a diagonal step is taken only where both columns beside it are walked.
+#[test]
+fn a_wall_s_corner_by_a_diagonal_costs_the_same_on_either_side_of_it() {
+    let (from, goal) = (Vec3::new(0.125, 0.0, 0.125), Vec3::new(6.125, 0.0, 6.125));
+    let mut costs = Vec::new();
+    for step in 0..=80 {
+        let g = step as f32 * 0.02;
+        let (cx, cz) = (3.05 + g * 0.5, 3.05 - g * 0.5);
+        let [below, above] = [wall(cx, cz - 2.0, cx + 2.0, cz, 3.0), wall(cz - 2.0, cx, cz, cx + 2.0, 3.0)].map(|w| {
+            let mesh = Mesh::new(DEFAULT);
+            let src = flat(vec![w], 1);
+            let q = mesh.query(&src, WALKER);
+            q.flow(goal, 8.0, 100_000).way(&q, from).map(|(_, left)| left)
+        });
+        assert_eq!(below, above, "the corner at ({cx}, {cz})");
+        costs.push(below);
+    }
+    let straight = Some(24 * 141);
+    assert!(costs.contains(&straight) && costs.iter().any(|&c| c > straight), "past it and round it: {costs:?}");
+}
+
+/// The same walls: a straight line along the diagonal is walked past the corner, or stopped by
+/// it, alike either side, as where it passes exactly through a column's corner it steps across.
+#[test]
+fn a_diagonal_line_by_a_wall_s_corner_is_walked_alike_on_either_side_of_it() {
+    let (from, to) = (Vec3::new(0.125, 0.0, 0.125), Vec3::new(6.125, 0.0, 6.125));
+    let mut clear = Vec::new();
+    for step in 0..=80 {
+        let g = step as f32 * 0.02;
+        let (cx, cz) = (3.05 + g * 0.5, 3.05 - g * 0.5);
+        let [below, above] = [wall(cx, cz - 2.0, cx + 2.0, cz, 3.0), wall(cz - 2.0, cx, cz, cx + 2.0, 3.0)].map(|w| {
+            let mesh = Mesh::new(DEFAULT);
+            let src = flat(vec![w], 1);
+            mesh.query(&src, WALKER).raycast(from, to).clear
+        });
+        assert_eq!(below, above, "the corner at ({cx}, {cz})");
+        clear.push(below);
+    }
+    assert!(clear.contains(&true) && clear.contains(&false), "past it and stopped: {clear:?}");
+}
+
+/// Two agents head on, each exactly in the other's way: either way round scores the same, and
+/// each takes the first the fan tries, turned to the positive side of its own heading.
+#[test]
+fn an_agent_with_two_ways_round_alike_takes_the_first_the_fan_tries() {
+    let a = steer::Agent { pos: Vec3::new(0.0, 0.0, 0.0), vel: Vec3::new(2.0, 0.0, 0.0), radius: 0.5 };
+    let b = steer::Agent { pos: Vec3::new(3.0, 0.0, 0.0), vel: Vec3::new(-2.0, 0.0, 0.0), radius: 0.5 };
+    let v = steer::avoid(&a, a.vel, &[b], 2.0);
+    let w = steer::avoid(&b, b.vel, &[a], 2.0);
+    // The sine of each one's turn from its heading (x then -x).
+    assert!(v.z > 0.1 && -w.z > 0.1, "{v:?} {w:?}");
+}

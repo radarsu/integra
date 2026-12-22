@@ -338,3 +338,44 @@ fn packing_an_island_s_shape_costs_little() {
         assert!(best < 2_000.0, "{name}: {best:.1} µs");
     }
 }
+
+/// Made coarser, eight voxels of which half or more are solid are one full voxel, and fewer than
+/// half none: side by side, eight with four solid (their bottom), with three, and with five.
+#[test]
+fn a_coarser_voxel_is_full_where_half_or_more_of_its_eight_are_solid() {
+    let l = lump([0, 0, 0], [6, 2, 2], |x, y, z| match x / 2 {
+        0 => y == 0,
+        1 => y == 0 && (x, z) != (3, 1),
+        _ => y == 0 || (x, z) == (5, 1),
+    });
+    let coarse = l.coarser();
+    assert_eq!((coarse.min, coarse.size, coarse.step), ([0, 0, 0], [3, 1, 1], 2));
+    assert_eq!(coarse.at(0, 0, 0), voxel(STONE, FULL), "half of them");
+    assert_eq!(coarse.at(1, 0, 0), 0, "fewer than half");
+    assert_eq!(coarse.at(2, 0, 0), voxel(STONE, FULL), "more than half");
+}
+
+/// A block of stone filled in the air over the valley, held by nothing, falls: its island's
+/// volume is the block's, a metre square and 0.6 m high (its top voxels part-filled), all stone.
+#[test]
+fn an_island_s_volume_is_the_matter_it_holds() {
+    let base = BASE.clone();
+    let schema = Schema::builder()
+        .component::<Page>(View::Always)
+        .component::<Head>(View::Always)
+        .component::<Unsettled>(View::Always)
+        .build();
+    let mut world = World::new(Arc::new(schema));
+    world.insert_resource(Head { base: base.fingerprint(), ..Head::default() });
+    let (x, z) = (30.0, 30.0);
+    let y = (LAND.ground.height_at(x + 0.5, z + 0.5) / 0.25).ceil() * 0.25 + 1.5;
+    let block = Shape::Box { min: Vec3::new(x, y, z), max: Vec3::new(x + 1.0, y + 0.6, z + 1.0) };
+    let made = Matter::apply(&mut world, &base, &[Op::Fill { shape: block, material: STONE }], 1);
+    unsettle(&mut world, &made.changed);
+    let settled = settle(&mut world, &base, Budget::default(), 2);
+    assert_eq!(settled.islands.len(), 1, "the block falls");
+    let island = &settled.islands[0];
+    assert_eq!(island.count(), 4 * 3 * 4);
+    assert!((island.total() - 0.6).abs() < 1e-4, "{} m³", island.total());
+    assert_eq!((island.material(), island.volume[usize::from(STONE)]), (STONE, island.total()));
+}

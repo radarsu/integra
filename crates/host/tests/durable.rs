@@ -319,3 +319,22 @@ fn erase_leaves_nothing() {
     assert!(!store.exists().unwrap());
     assert!(!dir.0.join(NAME).exists(), "an erased world leaves no directory");
 }
+
+#[test]
+fn a_segment_ending_on_the_snapshots_tick_is_kept_and_replayed() {
+    let dir = TempDir::new("segment-at-snapshot");
+    let store = Store::new(dir.backend(), NAME, Epoch(1));
+    let mut authority = playing(0);
+    store.begin(&stored(&authority, Epoch(1))).unwrap();
+    let mut journal = Journal::new(store.clone());
+    journal_ticks(&mut authority, &mut journal, 4); // ticks 0..4
+    let at_four = stored(&authority, Epoch(1));
+    journal_ticks(&mut authority, &mut journal, 1); // tick 4
+    journal.flush().unwrap(); // segment 0-4
+    journal.save(&at_four).unwrap(); // the snapshot at 4 needs the segment's last tick
+    let keys = store.backend().list(&format!("{NAME}/{:020}/journal/", 1)).unwrap();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let loaded = load(&store).unwrap();
+    assert_eq!((loaded.meta.tick, loaded.replayed, loaded.partition.tick()), (4, 1, 5));
+    assert_eq!(loaded.partition.snapshot().into_bytes(), restored(&authority));
+}

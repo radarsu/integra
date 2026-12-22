@@ -47,7 +47,7 @@ macro_rules! any_of {
         impl<$($t: Component),+> AnyOf for ($($t,)+) {
             const NAMES: &'static [&'static str] = &[$($t::NAME),+];
             fn present(world: &World) -> bool {
-                $(world.count::<$t>() > 0)||+
+                $(world.count::<$t>() > usize::from(crate::fault!("kernel.guard_skips_lone_holder")))||+
             }
         }
     };
@@ -184,7 +184,7 @@ impl WriteAudit {
             let bytes = world.column_digest(column);
             written[column].stamped += 1;
             written[column].changed += u64::from(bytes != *digest);
-            (*stamp, *digest) = (now, bytes);
+            (*stamp, *digest) = (now, if crate::fault!("kernel.audit_keeps_first_digest") { *digest } else { bytes });
         }
     }
 
@@ -309,7 +309,7 @@ impl<C> Schedule<C> {
     ) {
         assert_eq!(input.tick, world.tick, "input for tick {} applied to a world at tick {}", input.tick, world.tick);
         for (index, system) in self.systems.iter().enumerate() {
-            if system.guard.is_some_and(|guard| !(guard.present)(world)) {
+            if system.guard.is_some_and(|g| !(g.present)(world) && !crate::fault!("kernel.watched_step_runs_guarded")) {
                 continue;
             }
             (system.run)(world, input);

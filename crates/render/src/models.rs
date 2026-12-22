@@ -185,6 +185,104 @@ enum SourceMaps<'a> {
     Surface(Cow<'a, integra_model::bake::Textures>),
 }
 
+impl<'a> SourceMaps<'a> {
+    /// `prepared`'s maps as a device with `features` takes them: block-compressed where it decodes
+    /// them, else the plain ones (none: neither is whole).
+    fn of(prepared: &'a Prepared, features: wgpu::Features) -> Option<SourceMaps<'a>> {
+        match &prepared.compressed {
+            Some(c) if SourceMaps::usable(c, features) => Some(SourceMaps::Compressed(Cow::Borrowed(c))),
+            _ => prepared.surface.as_ref().filter(|t| textures::valid(t)).map(Cow::Borrowed).map(SourceMaps::Surface),
+        }
+    }
+
+    fn usable(c: &CompressedSurface, features: wgpu::Features) -> bool {
+        features.contains(c.format.feature()) && c.valid()
+    }
+}
+
+/// A model's own surface maps on the GPU, and the finest of their levels it is drawn with
+/// ([`Renderer::set_model_maps`], [`Renderer::fade_model_maps`]): a model's draws never sample a
+/// level finer than `shown`, which moves towards `finest` at `rate` levels a second of
+/// [`Frame::time`] as the model is drawn, so levels come and go without a step. Its whole levels
+/// are kept by the views the draws bind, which start at level `base` (no GPU samples a level a
+/// view leaves out); the rest, a fraction of a level, by the footprint the draws sample with
+/// (`surface_footprint` in model.wgsl, anisotropic filtering included where the GPU keeps to the
+/// footprint it is given: Mesa's software GL does not).
+pub(crate) struct Surface {
+    /// Base colour, normal and ORM, every level.
+    pub(crate) views: [wgpu::TextureView; 3],
+    /// Level 0's size, texels.
+    pub(crate) size: [u32; 2],
+    pub(crate) shown: f32,
+    pub(crate) finest: f32,
+    pub(crate) rate: f32,
+    /// The level the views its draws bind start at.
+    pub(crate) base: u32,
+    /// [`Frame::time`] when it was last drawn (none: not yet).
+    pub(crate) at: Option<f32>,
+    /// The most pixels a metre of it covered on screen since [`Renderer::clear_pixels_per_metre`].
+    pub(crate) seen: f32,
+}
+
+impl Surface {
+    fn new(views: [wgpu::TextureView; 3]) -> Surface {
+        let size = [views[0].texture().width(), views[0].texture().height()];
+        Surface { views, size, shown: 0.0, finest: 0.0, rate: 0.0, base: 0, at: None, seen: 0.0 }
+    }
+
+    /// An instance of its model drawn at `time` ([`Frame::time`]), a metre of it covering
+    /// `pixels` on screen: the level shown moves on towards the finest by the time since it was
+    /// last drawn (a frame's worth at most, so a model not drawn for a while does not jump).
+    /// Whether its draws' views should start at another level now ([`Renderer::rebind_surfaces`]).
+    pub(crate) fn drawn(&mut self, time: f32, pixels: f32) -> bool {
+        self.seen = self.seen.max(pixels);
+        let dt = self.at.map_or(0.0, |at| (time - at).clamp(0.0, MAX_FADE_STEP_S));
+        self.at = Some(time);
+        let step = self.rate * dt;
+        self.shown = if self.shown > self.finest {
+            (self.shown - step).max(self.finest)
+        } else {
+            (self.shown + step).min(self.finest)
+        };
+        self.whole() != self.base
+    }
+
+    /// The level its draws' views start at for what they show: the whole levels of `shown`.
+    fn whole(&self) -> u32 {
+        (self.shown.max(0.0) as u32).min(self.views[0].texture().mip_level_count() - 1)
+    }
+
+    /// The finest level its draws sample, counted from the first their views bind
+    /// (`draw.params.x` less one, model.wgsl `surface_finest`).
+    pub(crate) fn finest_bound(&self) -> f32 {
+        (self.shown - self.base as f32).max(0.0)
+    }
+
+    /// The views its draws bind starting at level `base`: every map from there on.
+    fn bound(&self, base: u32) -> [wgpu::TextureView; 3] {
+        let from = wgpu::TextureViewDescriptor { base_mip_level: base, ..Default::default() };
+        self.views.each_ref().map(|view| view.texture().create_view(&from))
+    }
+}
+
+/// The longest step of time a model's maps fade by between two frames it is drawn in (s): a
+/// model unseen for a while picks up its fade where it left it.
+const MAX_FADE_STEP_S: f32 = 0.1;
+
+/// What a model's surface maps are on the GPU ([`Renderer::model_maps`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ModelMaps {
+    /// Their level 0's size, texels.
+    pub size: [u32; 2],
+    /// The finest level its draws sample now (0: level 0; fractional while fading).
+    pub shown: f32,
+    /// The level that fades towards ([`Renderer::fade_model_maps`]).
+    pub finest: f32,
+    /// The most pixels a metre of it covered on screen since
+    /// [`Renderer::clear_pixels_per_metre`] (0: not drawn since).
+    pub pixels_per_metre: f32,
+}
+
 impl<'a> ModelSource<'a> {
     /// `baked` and `prepared` as a device with `features` takes them (block-compressed maps where
     /// it decodes them, else the plain ones).
@@ -200,22 +298,16 @@ impl<'a> ModelSource<'a> {
                 baked.indices[c.first_index as usize..].iter().map(|&i| i.saturating_sub(c.first_vertex)).collect();
             (local, c.first_vertex, baked.vertices.len() as u32 - c.first_vertex)
         });
-        let usable = |c: &CompressedSurface| features.contains(c.format.feature()) && c.valid();
         let (strands, maps) = match prepared {
-            Cow::Borrowed(p) => (
-                p.strands.as_ref().map(Cow::Borrowed),
-                match &p.compressed {
-                    Some(c) if usable(c) => Some(SourceMaps::Compressed(Cow::Borrowed(c))),
-                    _ => p.surface.as_ref().filter(|t| textures::valid(t)).map(Cow::Borrowed).map(SourceMaps::Surface),
-                },
-            ),
-            Cow::Owned(p) => (
-                p.strands.map(Cow::Owned),
-                match p.compressed {
+            Cow::Borrowed(p) => (p.strands.as_ref().map(Cow::Borrowed), SourceMaps::of(p, features)),
+            Cow::Owned(p) => {
+                let usable = |c: &CompressedSurface| SourceMaps::usable(c, features);
+                let maps = match p.compressed {
                     Some(c) if usable(&c) => Some(SourceMaps::Compressed(Cow::Owned(c))),
                     _ => p.surface.filter(textures::valid).map(|t| SourceMaps::Surface(Cow::Owned(t))),
-                },
-            ),
+                };
+                (p.strands.map(Cow::Owned), maps)
+            }
         };
         let strands = baked.groom.as_ref().map(|g| g.material).zip(strands).map(|(material, s)| (s, material));
         let mut materials = [[0.0; 4]; MAX_MATERIALS * MATERIAL_VEC4S];
@@ -376,36 +468,8 @@ impl Renderer {
                 &atlas.levels,
             )
         });
-        let atlas_view = own_atlas.as_ref().unwrap_or(&self.no_decals);
-        let maps = match &source.maps {
-            // A new device that does not decode them draws the model untextured.
-            Some(SourceMaps::Compressed(c)) => {
-                let most = self.settings.texture_size;
-                device.features().contains(c.format.feature()).then(|| upload_compressed(device, queue, c, most))
-            }
-            Some(SourceMaps::Surface(t)) => Some(
-                self.mipmaps
-                    .upload(device, queue, t, self.settings.texture_size)
-                    .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default())),
-            ),
-            None => None,
-        };
-        let (base, normal, orm) = match &maps {
-            Some([b, n, o]) => (b, n, o),
-            None => (&self.white, &self.flat_normal, &self.white),
-        };
-        let textures = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("model textures"),
-            layout: &self.layouts.model_textures,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(atlas_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.atlas_sampler) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(base) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(normal) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(orm) },
-                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.surface_sampler) },
-            ],
-        });
+        let maps = source.maps.as_ref().and_then(|maps| self.surface_views(maps));
+        let textures = self.model_textures(own_atlas.as_ref(), maps.as_ref());
         GpuModel {
             vertices,
             indices,
@@ -419,12 +483,130 @@ impl Renderer {
             cloth,
             strands,
             textures,
-            maps: own_atlas.into_iter().chain(maps.iter().flatten().cloned()).collect(),
-            textured: maps.is_some(),
+            atlas: own_atlas,
+            surface: maps.map(Surface::new),
             materials: source.materials,
             decals: source.decals,
             center: source.center,
             radius: source.radius,
+        }
+    }
+
+    /// `maps` on this renderer's device, their levels over the settings' texture size left out;
+    /// none where the device does not decode their blocks (a new device that does not draws the
+    /// model untextured).
+    fn surface_views(&self, maps: &SourceMaps<'_>) -> Option<[wgpu::TextureView; 3]> {
+        let (device, queue, most) = (&self.device, &self.queue, self.settings.texture_size);
+        match maps {
+            SourceMaps::Compressed(c) => {
+                device.features().contains(c.format.feature()).then(|| upload_compressed(device, queue, c, most))
+            }
+            SourceMaps::Surface(t) => Some(
+                self.mipmaps
+                    .upload(device, queue, t, most)
+                    .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default())),
+            ),
+        }
+    }
+
+    /// What a model's draws bind of its own: its decal atlas (none: the shared transparent
+    /// stand-in) and its surface maps (none: a white, flat stand-in).
+    fn model_textures(
+        &self,
+        atlas: Option<&wgpu::TextureView>,
+        maps: Option<&[wgpu::TextureView; 3]>,
+    ) -> wgpu::BindGroup {
+        let atlas = atlas.unwrap_or(&self.no_decals);
+        let [base, normal, orm] = match maps {
+            Some([b, n, o]) => [b, n, o],
+            None => [&self.white, &self.flat_normal, &self.white],
+        };
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("model textures"),
+            layout: &self.layouts.model_textures,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(atlas) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.atlas_sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(base) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(normal) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(orm) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.surface_sampler) },
+            ],
+        })
+    }
+
+    /// Put `maps` (`Prepared::surface` or `compressed`, as [`Renderer::upload_prepared`] takes
+    /// them; their strands are not used) on the GPU in place of model `id`'s surface maps: a
+    /// model's maps grown or shrunk as it is needed nearer or further (a character's look,
+    /// another of its texture tiers). What the model showed it shows still: its draws keep
+    /// sampling no level finer than the one they sampled ([`Renderer::model_maps`]'s `shown`,
+    /// counted from the new maps' level 0), and the finer levels the new maps bring fade in
+    /// at `fade` levels a second as it is drawn ([`Renderer::fade_model_maps`] says otherwise).
+    /// So a model faded out to the level a smaller set of maps starts at
+    /// ([`Renderer::fade_model_maps`]) takes them without a change on screen, and a larger set
+    /// shows nothing new until it fades in. Nothing for a model released, untextured or maps
+    /// that are not whole (or that the device does not decode).
+    pub fn set_model_maps(&mut self, id: ModelId, maps: &Prepared, fade: f32) {
+        let Some(Some(model)) = self.models.get(id.0) else { return };
+        let Some(old) = &model.surface else { return };
+        let Some(views) = SourceMaps::of(maps, self.device.features()).and_then(|m| self.surface_views(&m)) else {
+            return;
+        };
+        let mut surface = Surface::new(views);
+        let longest = |size: [u32; 2]| size[0].max(size[1]).max(1) as f32;
+        let finer = (longest(surface.size) / longest(old.size)).log2();
+        surface.shown = (old.shown + finer).max(0.0);
+        (surface.finest, surface.rate, surface.at, surface.seen) = (0.0, fade, old.at, old.seen);
+        surface.base = surface.whole();
+        let textures = self.model_textures(model.atlas.as_ref(), Some(&surface.bound(surface.base)));
+        let model = self.models[id.0].as_mut().expect("found above");
+        for view in &model.surface.as_ref().expect("found above").views {
+            view.texture().destroy();
+        }
+        model.surface = Some(surface);
+        model.textures = textures;
+    }
+
+    /// Have model `id`'s draws fade towards sampling no level of its surface maps finer than
+    /// `finest` (0: all of them), at `fade` levels a second as it is drawn: out before its maps
+    /// give way to smaller ones ([`Renderer::set_model_maps`]), so their going is not seen.
+    pub fn fade_model_maps(&mut self, id: ModelId, finest: f32, fade: f32) {
+        if let Some(Some(GpuModel { surface: Some(surface), .. })) = self.models.get_mut(id.0) {
+            (surface.finest, surface.rate) = (finest.max(0.0), fade);
+        }
+    }
+
+    /// What model `id`'s surface maps are on the GPU, which of their levels its draws sample and
+    /// how large it was last seen; none for a model released or untextured.
+    pub fn model_maps(&self, id: ModelId) -> Option<ModelMaps> {
+        let surface = self.models.get(id.0)?.as_ref()?.surface.as_ref()?;
+        Some(ModelMaps {
+            size: surface.size,
+            shown: surface.shown,
+            finest: surface.finest,
+            pixels_per_metre: surface.seen,
+        })
+    }
+
+    /// Bind each model's surface maps from the level its draws' views should start at, where that
+    /// moved as it was drawn ([`Surface::drawn`]).
+    pub(crate) fn rebind_surfaces(&mut self) {
+        for index in 0..self.models.len() {
+            let Some(Some(model)) = self.models.get(index) else { continue };
+            let Some(surface) = model.surface.as_ref().filter(|s| s.whole() != s.base) else { continue };
+            let base = surface.whole();
+            let textures = self.model_textures(model.atlas.as_ref(), Some(&surface.bound(base)));
+            let model = self.models[index].as_mut().expect("found above");
+            model.textures = textures;
+            model.surface.as_mut().expect("found above").base = base;
+        }
+    }
+
+    /// Start counting anew how large each textured model is seen ([`ModelMaps::pixels_per_metre`]):
+    /// a caller deciding which maps its models need asks, then clears, at its own pace.
+    pub fn clear_pixels_per_metre(&mut self) {
+        for surface in self.models.iter_mut().flatten().filter_map(|m| m.surface.as_mut()) {
+            surface.seen = 0.0;
         }
     }
 
@@ -637,5 +819,189 @@ impl Renderer {
     /// Blades the last frame drew (the farthest of them partly shrunk away).
     pub fn blades_drawn(&self) -> u32 {
         self.blades.drawn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small baked model (a ball on two bones) wearing `maps` all over, repeating every metre
+    /// across it.
+    fn textured(renderer: &mut Renderer, maps: &Prepared) -> ModelId {
+        let recipe = r##"{ "name": "pair", "resolution": 0.06,
+            "bones": [ { "name": "hips", "at": [0, 0.8, 0] }, { "name": "chest", "parent": "hips", "at": [0, 1.3, 0] } ],
+            "materials": { "skin": { "color": "#a08070", "roughness": 0.6 } },
+            "parts": [ { "name": "low", "bone": "hips", "material": "skin",
+                         "shape": { "sphere": { "c": [0, 0.8, 0], "r": 0.35 } } } ] }"##;
+        let read = |p: &str| (p == "pair.json").then(|| recipe.to_string());
+        let mut baked = integra_model::bake(&integra_model::load("pair.json", &read).expect("recipe")).expect("bakes");
+        for v in &mut baked.vertices {
+            v.material |= integra_model::bake::TEXTURED;
+            v.uv = [v.position[0], v.position[1]];
+        }
+        renderer.upload_prepared(&baked, maps)
+    }
+
+    fn maps(size: u32) -> Prepared {
+        let n = (size * size) as usize;
+        let textures = integra_model::bake::Textures {
+            width: size,
+            height: size,
+            base_color: [200, 150, 120, 255].repeat(n),
+            normal: [128, 128, 255, 255].repeat(n),
+            orm: [255, 150, 0, 0].repeat(n),
+        };
+        Prepared { surface: Some(textures), compressed: None, strands: None }
+    }
+
+    #[test]
+    fn maps_swapped_for_finer_ones_show_what_they_showed_and_fade_the_rest_in() {
+        let settings = Settings { shadow_resolution: 64, image_samples: 1, ..Settings::default() };
+        let Ok(mut renderer) = pollster::block_on(Renderer::headless(32, 32, settings)) else {
+            eprintln!("skipped: no headless renderer");
+            return;
+        };
+        let id = textured(&mut renderer, &maps(64));
+        let held = |r: &Renderer| r.gpu_memory().part(GpuUse::Models).texture_bytes;
+        let before = held(&renderer);
+        let on = renderer.model_maps(id).expect("textured");
+        assert_eq!((on.size, on.shown, on.finest), ([64, 64], 0.0, 0.0));
+        renderer.set_model_maps(id, &maps(256), 4.0);
+        let on = renderer.model_maps(id).expect("textured");
+        assert_eq!((on.size, on.shown, on.finest), ([256, 256], 2.0, 0.0), "64 is the new maps' level 2");
+        // Three maps with their chains: 256² and its levels where 64² and its were.
+        let bytes = |s: u32| integra_model::tiers::rgba8_bytes(s, s);
+        assert_eq!(held(&renderer), before - bytes(64) + bytes(256));
+        // Drawn: the finer levels come at 4 a second, a frame's worth at a time.
+        let surface = renderer.models[id.0].as_mut().unwrap().surface.as_mut().unwrap();
+        for frame in 0..=30 {
+            surface.drawn(frame as f32 / 60.0, 100.0);
+        }
+        assert!((surface.shown - 0.0).abs() < 1e-5, "two levels in half a second: {}", surface.shown);
+        assert_eq!(surface.seen, 100.0);
+        // Faded out to the coarser maps' top, then swapped for them: nothing changes on screen.
+        renderer.fade_model_maps(id, 2.0, 4.0);
+        let surface = renderer.models[id.0].as_mut().unwrap().surface.as_mut().unwrap();
+        for frame in 31..=70 {
+            surface.drawn(frame as f32 / 60.0, 100.0);
+        }
+        assert!((surface.shown - 2.0).abs() < 1e-5, "{}", surface.shown);
+        renderer.set_model_maps(id, &maps(64), 4.0);
+        let on = renderer.model_maps(id).expect("textured");
+        assert_eq!((on.size, on.shown, on.finest), ([64, 64], 0.0, 0.0));
+        assert_eq!(held(&renderer), before, "back to what it held");
+        renderer.clear_pixels_per_metre();
+        assert_eq!(renderer.model_maps(id).expect("textured").pixels_per_metre, 0.0);
+    }
+
+    #[test]
+    fn a_model_unseen_for_a_while_takes_up_its_fade_where_it_left_it() {
+        let settings = Settings { shadow_resolution: 64, image_samples: 1, ..Settings::default() };
+        let Ok(mut renderer) = pollster::block_on(Renderer::headless(32, 32, settings)) else {
+            eprintln!("skipped: no headless renderer");
+            return;
+        };
+        let id = textured(&mut renderer, &maps(64));
+        renderer.set_model_maps(id, &maps(128), 2.0);
+        let surface = renderer.models[id.0].as_mut().unwrap().surface.as_mut().unwrap();
+        surface.drawn(0.0, 10.0);
+        surface.drawn(5.0, 10.0);
+        assert!((surface.shown - (1.0 - 2.0 * MAX_FADE_STEP_S)).abs() < 1e-5, "{}", surface.shown);
+    }
+
+    /// `size`² maps whose base colour is a black and white checker of `cell`² texels, flat
+    /// otherwise.
+    fn checker(size: u32, cell: u32) -> Prepared {
+        let mut maps = maps(size);
+        let textures = maps.surface.as_mut().expect("plain maps");
+        for (i, texel) in textures.base_color.chunks_mut(4).enumerate() {
+            let (x, y) = (i as u32 % size / cell, i as u32 / size / cell);
+            texel.copy_from_slice(if (x + y) % 2 == 0 { &[255; 4] } else { &[0, 0, 0, 255] });
+        }
+        maps
+    }
+
+    /// A model's draws sample no level of its maps finer than `shown`: a checker whose texels
+    /// cover a few pixels each shows its contrast with every level allowed, and none (its levels
+    /// averaged to grey) with only its coarsest. On either backend (`INTEGRA_BACKEND=webgl`),
+    /// anisotropic filtering on: whole levels are left out of the views drawn, which holds on
+    /// Mesa's software GL too, whose anisotropic filtering does not keep to the footprint
+    /// `surface_footprint` gives it (it holds fractions of a level on WebGPU's lavapipe).
+    #[test]
+    fn a_model_s_draws_sample_no_level_finer_than_the_one_shown() {
+        const SIZE: u32 = 64;
+        let settings = Settings { shadow_resolution: 64, image_samples: 1, ..Settings::default() };
+        let Ok(mut renderer) = pollster::block_on(Renderer::headless(SIZE, SIZE, settings)) else {
+            eprintln!("skipped: no headless renderer");
+            return;
+        };
+        let id = textured(&mut renderer, &checker(16, 4));
+        let models = [ModelInstance {
+            model: id,
+            transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            bones: Shared::EMPTY,
+            tints: Tints::NONE,
+            cloth: Shared::EMPTY,
+            flash: ModelInstance::NO_FLASH,
+            dissolve: ModelInstance::SOLID,
+        }];
+        // The ball (0.7 m across) fills half the picture: a texel (1/16 m) about two pixels.
+        let camera =
+            Camera { eye: [0.0, 1.6, 1.2], target: [0.0, 1.6, 0.0], fov_y: 1.0, near: 0.1, far: 50.0, up: Camera::UP };
+        let mut contrast = |finest: f32| {
+            let surface = renderer.models[id.0].as_mut().unwrap().surface.as_mut().unwrap();
+            (surface.shown, surface.finest) = (finest, finest);
+            let frame = Frame {
+                vfx: Vfx::NONE,
+                camera,
+                meshes: &[],
+                blades: Blades::NONE,
+                boxes: &[],
+                box_sets: &[],
+                spheres: &[],
+                models: &models,
+                particles: &[],
+                guides: Guides::NONE,
+                effects: Effects::NONE,
+                lighting: Lighting::studio(),
+                clearing: Clearing::NONE,
+                tags: Tags::NONE,
+                outlines: false,
+                ui: None,
+                time: 0.0,
+                wind: [0.0; 2],
+                speed: Speed::NONE,
+                engulf: Engulf::NONE,
+                slow: Slow::NONE,
+                impacts: [ImpactPulse::NONE; 2],
+                edge: EdgePulse::NONE,
+                weather: Weather::NONE,
+                lens: Lens::PLAY,
+                handover: Handover::NONE,
+            };
+            let picture = renderer.render_image(&frame).expect("a frame");
+            // The luminance's spread over the middle of the picture, all of it ball.
+            let middle = SIZE * 3 / 8..SIZE * 5 / 8;
+            let middle = middle.clone().flat_map(|y| middle.clone().map(move |x| (x, y)));
+            let luma: Vec<f32> = middle
+                .map(|(x, y)| ((y * SIZE + x) * 4) as usize)
+                .map(|at| picture[at..at + 3].iter().map(|&c| f32::from(c)).sum::<f32>() / 3.0)
+                .collect();
+            let mean = luma.iter().sum::<f32>() / luma.len() as f32;
+            (luma.iter().map(|l| (l - mean) * (l - mean)).sum::<f32>() / luma.len() as f32).sqrt()
+        };
+        // A cell is four texels at level 0, one at level 2; level 3 on is grey.
+        let [all, one, half, two, coarsest] = [0.0, 1.0, 1.5, 2.0, 4.0].map(&mut contrast);
+        println!(
+            "the checker's contrast: {all:.1} with every level, {one:.1} from level 1, {half:.1} from 1.5, {two:.1} from 2, {coarsest:.1} at the coarsest"
+        );
+        assert!(all > 15.0, "seen close, the checker shows: {all}");
+        assert!(coarsest < all / 3.0, "its coarsest level is grey, but for the shading: {coarsest} against {all}");
+        assert!(two < all * 0.75 && two > coarsest, "from level 2: {two} ({coarsest} to {all})");
+        // A fraction of a level is kept by the footprint alone, which Mesa's GL does not keep to.
+        if std::env::var("INTEGRA_BACKEND").as_deref() != Ok("webgl") {
+            assert!(two + 0.5 < half && half + 0.5 < one, "from level 1.5: {half} ({two} to {one})");
+        }
     }
 }

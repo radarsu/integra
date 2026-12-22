@@ -46,15 +46,24 @@
 //! projectile's whistle, the wind about you), where it is now; one not named in a frame is let go
 //! and fades out over [`Settings::release`].
 //!
-//! **Walls** between the listener and a voice are the game's to know: [`Audio::update`] asks
-//! its `occlusion` callback about at most [`Settings::occlusion_per_frame`] voices a frame,
-//! checking new voices first, by priority and loudness. New spatial voices wait silently for
-//! their first check; later checks are due after [`Settings::occlusion_every`] seconds. Changes
-//! ease towards the answer.
+//! **The way to each voice** ([`Way`]: straight, through walls, past an edge, round corners) is
+//! worked out over what the game knows ([`Surroundings`]: a straight line's walls, rays, the
+//! openings it knows; [`crate::ways`]). [`Audio::update`] asks about at most
+//! [`Settings::occlusion_per_frame`] voices a frame, new voices first, then by priority and
+//! loudness: each one's straight line, then, with what is left of [`Settings::occlusion_lines`],
+//! a way round for those behind something that are worth it (as loud as [`Settings::worth`] in
+//! the open). New spatial voices wait silently for their first answer, which is heard at once
+//! (and a sound that travels waits as much longer as its way is); later answers are due after
+//! [`Settings::occlusion_every`] seconds, and every voice eases towards its new way (how muffled,
+//! how long, where it seems to come from) over [`Settings::occlusion_glide`], so passing a corner
+//! never jumps. While a voice worth it is behind something no way round was found for, the space
+//! is not open and the listener is in no room a plan knows, a ring of rays round the listener
+//! looks for openings ([`Settings::ring_rays`] a frame). The space around the listener is probed
+//! ([`Probe`], [`Settings::probe_rays`] a frame) and becomes the reverb.
 //!
 //! **The world's time** ([`Audio::set_pace`]) plays everything on a bus in the world at its
 //! pace: slowed time is lower and slower. The world's filter ([`Audio::set_world`]) and the
-//! space's reverb ([`Audio::set_space`]) are passed on as they change; a [`Muffle`]
+//! space's reverb (the probe's) are passed on as they change; a [`Muffle`]
 //! ([`Audio::muffle`]) closes the world's filter for a moment and lets it open again (a blast
 //! close by: shell shock). Several at once: the most closed and the quietest win, over what
 //! `set_world` says.
@@ -69,8 +78,16 @@ use integra_math::vec;
 use crate::bank::{Bank, Duck, EventId, EventKey, SoundId};
 use crate::command::{self, Commands, Params};
 use crate::mixer;
-use crate::probe::Space;
+use crate::probe::{Probe, Space};
 use crate::spatial::{self, Heard, Listener, OPEN, SPEED_OF_SOUND};
+use crate::ways::{self, Hearing, Surroundings, Way, Ways};
+
+/// How open the space must be (the probe's [`Probe::open`]) for no ring to be cast round the
+/// listener: out in the open, what stands in the way has its edges in the open too.
+pub const OPEN_SPACE: f32 = 0.7;
+
+/// The sounds no way round was found for that the ring's edges are ranked towards, at most.
+const LOST: usize = 4;
 
 /// Metres within which two starts of the same sound in one frame are one sound.
 pub const MERGE: f32 = 1.5;
@@ -92,11 +109,21 @@ pub struct Settings {
     pub most: usize,
     /// Loudness (a gain) below which a voice is not mixed (0.002 is -54 dB).
     pub threshold: f32,
-    /// Seconds between asks about one voice's occlusion, and asks a frame at most.
+    /// Seconds between asks about one voice's way, and voices asked a frame at most.
     pub occlusion_every: f32,
     pub occlusion_per_frame: usize,
-    /// Seconds a voice takes to ease most of the way to a new occlusion.
+    /// Line tests a frame at most: each voice asked takes one (its straight line), what is left
+    /// finds ways round for those behind something.
+    pub occlusion_lines: usize,
+    /// How loud a voice behind something must be heard in the open (a gain, as `threshold`) to
+    /// be worth a way round.
+    pub worth: f32,
+    /// Seconds a voice takes to ease most of the way to a new way.
     pub occlusion_glide: f32,
+    /// Rays a frame cast round the listener for openings no plan knows (while one is wanted),
+    /// and rays of the space's probe.
+    pub ring_rays: usize,
+    pub probe_rays: usize,
     /// Seconds a voice taken off the mixer fades out over; a held loop let go, and a voice
     /// given back to the mixer fades in over.
     pub fade: f32,
@@ -117,7 +144,11 @@ impl Default for Settings {
             threshold: 0.002,
             occlusion_every: 0.15,
             occlusion_per_frame: 6,
+            occlusion_lines: 24,
+            worth: 0.02,
             occlusion_glide: 0.12,
+            ring_rays: 4,
+            probe_rays: 2,
             fade: 0.04,
             release: 0.3,
             fade_in: 0.06,
@@ -229,8 +260,12 @@ pub struct Stats {
     pub merged: u64,
     /// Voices replaced by a more valuable request, since the session began.
     pub stolen: u64,
-    /// Occlusion callbacks made in the last update.
-    pub occlusion: usize,
+    /// Voices asked about their way, line tests made, rays cast (the probe's and the ring's) and
+    /// openings asked for, in the last update.
+    pub asked: usize,
+    pub lines: usize,
+    pub rays: usize,
+    pub gathers: usize,
 }
 
 /// How a start went.
@@ -276,8 +311,12 @@ struct Voice {
     /// frame starts it that far into its sound.
     aimed: bool,
     slot: Option<usize>,
-    occlusion: f32,
-    occluded: f32,
+    /// Its way as heard now, eased towards the last answer (`aim`); worth a way round, but none
+    /// was found; heard again this frame.
+    way: Way,
+    aim: Way,
+    lost: bool,
+    rehear: bool,
     due: f64,
     /// The frame a held loop was last named in.
     held: u64,
@@ -329,6 +368,13 @@ pub struct Audio {
     sent_world: (f32, f32),
     space: Space,
     sent_space: Option<Space>,
+    probe: Probe,
+    ways: Ways,
+    hearing: Hearing,
+    /// This frame's voices behind something: each, where its way is found from
+    /// ([`Surroundings::source`]), what stands in its line, whether it is new, and the way it was
+    /// last told.
+    behind: Vec<(usize, [f32; 3], f32, bool, Way)>,
     stats: Stats,
     order: Vec<usize>,
     asks: Vec<usize>,
@@ -345,6 +391,7 @@ impl Audio {
         let sounds = bank.sounds().len();
         let samples = bank.samples().len();
         let settings = Settings { voices: settings.voices.clamp(1, mixer::VOICES), ..settings };
+        let hearing = *bank.hearing();
         Audio {
             bank,
             settings,
@@ -376,6 +423,10 @@ impl Audio {
             sent_world: (f32::NAN, f32::NAN),
             space: Space::OPEN,
             sent_space: None,
+            probe: Probe::default(),
+            ways: Ways::default(),
+            hearing,
+            behind: Vec::with_capacity(settings.occlusion_per_frame),
             stats: Stats::default(),
             order: Vec::with_capacity(settings.most),
             asks: Vec::with_capacity(settings.most),
@@ -511,9 +562,26 @@ impl Audio {
         self.muffles.push((muffle, 0.0));
     }
 
-    /// The space the listener is in, as the reverb has it.
-    pub fn set_space(&mut self, space: Space) {
-        self.space = space;
+    /// The space round the listener as its probe hears it (the reverb's), and how open it is.
+    pub fn probe(&self) -> &Probe {
+        &self.probe
+    }
+
+    /// What is known of the ways round: the openings near the listener, the edges its ring found.
+    pub fn ways(&self) -> &Ways {
+        &self.ways
+    }
+
+    /// Another place (a warp, another world): the space round the listener is probed afresh and
+    /// the ways round looked for anew.
+    pub fn relocate(&mut self) {
+        self.probe.reset();
+        self.ways.reset();
+    }
+
+    /// The way the loop held by `key` is heard now ([`Audio::hold`]), if it is followed.
+    pub fn way(&self, key: u64) -> Option<Way> {
+        self.voices.iter().flatten().find(|v| v.key == Some(key)).map(|v| v.way)
     }
 
     /// Start `sound` as `emit` says. Whether it will be heard (started, or merged into one
@@ -757,8 +825,10 @@ impl Audio {
             wait,
             aimed: matches!(begin, Begin::PeakAt(_)),
             slot: None,
-            occlusion: 0.0,
-            occluded: 0.0,
+            way: Way::OPEN,
+            aim: Way::OPEN,
+            lost: false,
+            rehear: false,
             due: f64::NEG_INFINITY,
             held: self.frame,
             born: self.frame,
@@ -837,9 +907,7 @@ impl Audio {
     fn hear(&self, v: &Voice) -> Heard {
         let entry = self.bank.get(v.sound);
         match v.emit.at {
-            Some(at) if entry.def.spatial => {
-                spatial::hear(&self.listener, at, v.emit.velocity, &entry.shape, v.occlusion)
-            }
+            Some(at) if entry.def.spatial => spatial::hear(&self.listener, at, v.emit.velocity, &entry.shape, &v.way),
             _ => Heard::FLAT,
         }
     }
@@ -849,7 +917,7 @@ impl Audio {
     fn importance(&self, sound: SoundId, emit: Emit, volume: f32) -> (u8, f32) {
         let entry = self.bank.get(sound);
         let heard = match emit.at.filter(|_| entry.def.spatial) {
-            Some(at) => spatial::hear(&self.listener, at, emit.velocity, &entry.shape, 0.0),
+            Some(at) => spatial::hear(&self.listener, at, emit.velocity, &entry.shape, &Way::OPEN),
             None => Heard::FLAT,
         };
         let audible = heard.loudness() * volume * self.bus_gain(entry.bus as usize);
@@ -863,7 +931,7 @@ impl Audio {
         let pace = if world { self.pace } else { 1.0 };
         let h = &v.heard;
         let send =
-            if world { entry.def.reverb * h.attenuation.sqrt() * v.volume * (1.0 - 0.5 * v.occlusion) } else { 0.0 };
+            if world { entry.def.reverb * h.attenuation.sqrt() * v.volume * (1.0 - 0.5 * v.way.muffle) } else { 0.0 };
         Params {
             rate: v.emit.pitch * v.pitch * h.pitch * pace * v.sample_rate / self.rate,
             gain: h.gain.map(|g| g * v.volume),
@@ -873,12 +941,17 @@ impl Audio {
         }
     }
 
-    /// One frame on, `dt` seconds after the last (see the module docs). `occlusion` answers how
-    /// much lies between the listener (its first point) and a sound (its second): 0 nothing,
-    /// 1 walls.
-    pub fn update(&mut self, dt: f32, occlusion: &mut dyn FnMut([f32; 3], [f32; 3]) -> f32) {
+    /// One frame on, `dt` seconds after the last (see the module docs), in `world`: what stands
+    /// between the listener and its sounds, and the openings round it.
+    pub fn update(&mut self, dt: f32, world: &mut dyn Surroundings) {
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.25) } else { 0.0 };
         self.clock += dt as f64;
+        self.ways.frame();
+        // The space round the listener.
+        let ear = self.listener.position;
+        let rays = self.settings.probe_rays;
+        self.space = self.probe.update(ear, dt, rays, &mut |at, direction, reach| world.ray(at, direction, reach));
+        let probed = rays.min(crate::probe::FAN);
         // What could not start yet tries again (`play_event_within`), until it starts or is too late.
         let mut within = std::mem::take(&mut self.within);
         within.retain_mut(|(key, emit, late)| {
@@ -972,27 +1045,104 @@ impl Audio {
                 .then(b.audible.total_cmp(&a.audible))
         });
         let asked = asks.len().min(self.settings.occlusion_per_frame);
+        // Each voice asked: its straight line.
+        let hearing = self.hearing;
+        let mut lines = self.settings.occlusion_lines.max(asked);
+        let mut behind = std::mem::take(&mut self.behind);
+        behind.clear();
         for &i in &asks[..asked] {
             let v = self.voices[i].as_mut().expect("asked");
-            let answer = occlusion(self.listener.position, v.emit.at.expect("placed")).clamp(0.0, 1.0);
-            v.occluded = if answer.is_finite() { answer } else { 0.0 };
-            if v.due == f64::NEG_INFINITY {
-                v.occlusion = v.occluded;
+            let at = world.source(v.emit.at.expect("placed"));
+            let answer = world.line(ear, at);
+            let blocked = if answer.is_finite() { answer.clamp(0.0, 1.0) } else { 0.0 };
+            let first = v.due == f64::NEG_INFINITY;
+            let before = v.aim;
+            v.aim = if blocked > 0.0 { Way::through(blocked * hearing.wall) } else { Way::OPEN };
+            v.lost = false;
+            if first {
+                v.way = v.aim;
             }
+            v.rehear = true;
             v.due = self.clock + self.settings.occlusion_every as f64;
+            if blocked > 0.0 {
+                behind.push((i, at, blocked, first, before));
+            }
         }
+        lines -= asked;
+        self.ways.lines += asked;
         self.asks = asks;
-        let ease = 1.0 - (-dt / self.settings.occlusion_glide.max(1e-3)).exp();
-        for i in 0..self.voices.len() {
-            let Some(v) = self.voices[i].as_ref().filter(|v| live(v)) else { continue };
-            if (v.occluded - v.occlusion).abs() < 1e-4 && asked == 0 {
+        // Those behind something, worth it, the most important first: a way round.
+        let worth = |audio: &Audio, v: &Voice| {
+            let entry = audio.bank.get(v.sound);
+            let at = v.emit.at.expect("placed");
+            let open =
+                spatial::attenuation(&entry.shape, vec::distance(at, ear)) * v.volume * gains[entry.bus as usize];
+            open >= audio.settings.worth
+        };
+        if behind.iter().any(|&(i, ..)| worth(self, self.voices[i].as_ref().expect("asked"))) {
+            self.ways.gather(world, ear, self.clock);
+        }
+        for &(i, at, blocked, first, before) in &behind {
+            let v = self.voices[i].as_ref().expect("asked");
+            if !worth(self, v) {
                 continue;
             }
-            let mut v = v.clone();
-            v.occlusion += (v.occluded - v.occlusion) * ease;
-            v.heard = self.hear(&v);
-            v.audible = v.heard.loudness() * v.volume * gains[self.bank.get(v.sound).bus as usize];
-            self.voices[i] = Some(v);
+            if lines == 0 {
+                // No lines left this frame: the way round it had stands, and it is asked again
+                // next frame.
+                let v = self.voices[i].as_mut().expect("asked");
+                if before.via.is_some() {
+                    v.aim = before;
+                }
+                if first {
+                    v.way = v.aim;
+                }
+                v.due = self.clock;
+                continue;
+            }
+            let travels = self.bank.get(v.sound).def.travels;
+            let aim = self.ways.round(world, &hearing, ear, at, blocked, &before, &mut lines);
+            let v = self.voices[i].as_mut().expect("asked");
+            v.aim = aim;
+            v.lost = aim.via.is_none();
+            if first {
+                v.way = aim;
+                // Sound that travels takes as much longer as its way is.
+                if travels && aim.longer > 0.0 {
+                    v.wait = aim.longer / SPEED_OF_SOUND;
+                }
+            }
+        }
+        self.behind = behind;
+        // A ring round the listener for openings no plan knows: while a voice worth it is behind
+        // something no way was found round, out of the open and of any room a plan knows.
+        let mut lost = [[0.0; 3]; LOST];
+        let mut n = 0;
+        for v in self.voices.iter().flatten().filter(|v| v.lost && live(v)) {
+            if n < LOST {
+                lost[n] = v.emit.at.expect("placed");
+                n += 1;
+            }
+        }
+        if n > 0 && self.probe.open() < OPEN_SPACE && !self.ways.in_room(ear) {
+            self.ways.look(world, ear, self.clock, self.settings.ring_rays, &lost[..n]);
+        }
+        // Every voice eases towards its way, heard again where it changed.
+        let ease = 1.0 - (-dt / self.settings.occlusion_glide.max(1e-3)).exp();
+        for i in 0..self.voices.len() {
+            let Some(v) = self.voices[i].as_mut().filter(|v| live(v)) else { continue };
+            if v.way == v.aim && !v.rehear {
+                continue;
+            }
+            v.rehear = false;
+            if let Some(at) = v.emit.at {
+                ways::ease(&mut v.way, &v.aim, at, ear, ease, ways::TURN * dt);
+            }
+            let v = self.voices[i].as_ref().expect("live");
+            let heard = self.hear(v);
+            let audible = heard.loudness() * v.volume * gains[self.bank.get(v.sound).bus as usize];
+            let v = self.voices[i].as_mut().expect("live");
+            (v.heard, v.audible) = (heard, audible);
         }
 
         // Rank the audible: the first are mixed.
@@ -1115,7 +1265,10 @@ impl Audio {
             refused: self.stats.refused,
             merged: self.stats.merged,
             stolen: self.stats.stolen,
-            occlusion: asked,
+            asked,
+            lines: self.ways.lines,
+            rays: probed + self.ways.rays,
+            gathers: self.ways.gathers,
             ..Stats::default()
         };
         for v in self.voices.iter().flatten().filter(|v| !v.spent) {

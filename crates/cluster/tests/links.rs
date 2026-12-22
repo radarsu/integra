@@ -434,3 +434,14 @@ async fn loopback_latency() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_frame_as_long_as_the_bound_is_carried() {
+    let bounds = Bounds { max_frame: 64, max_queued: 1 << 20 };
+    let (caller, _pushes) = link::pair(Arc::new(Echo::default()), bounds);
+    // A call's frame: its kind, its id, the variant, the length and the bytes; its answer's the same.
+    let at_bound = Msg::Echo(vec![7; 64 - 7]);
+    assert_eq!(caller.call(&at_bound).await.unwrap(), at_bound);
+    assert!(matches!(caller.call(&Msg::Echo(vec![7; 64 - 6])).await, Err(LinkError::Oversize(_))), "one past it");
+    assert!(!caller.is_closed());
+}

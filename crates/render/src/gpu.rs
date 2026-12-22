@@ -414,10 +414,10 @@ pub(crate) struct GpuModel {
     /// Strand hair, grown from the model's groom.
     pub(crate) strands: Option<strands::GpuStrands>,
     pub(crate) textures: wgpu::BindGroup,
-    /// What `textures` binds of the model's own: its decal atlas and its surface maps
-    /// ([`Renderer::gpu_memory`]).
-    pub(crate) maps: Vec<wgpu::TextureView>,
-    pub(crate) textured: bool,
+    /// What `textures` binds of the model's own: its decal atlas (none: the shared stand-in) and
+    /// its surface maps (none: it is untextured), with the levels its draws sample.
+    pub(crate) atlas: Option<wgpu::TextureView>,
+    pub(crate) surface: Option<models::Surface>,
     pub(crate) materials: [[f32; 4]; MAX_MATERIALS * MATERIAL_VEC4S],
     pub(crate) decals: [[f32; 4]; MAX_DECALS],
     /// Bounding sphere in model space, generous enough for any pose.
@@ -437,7 +437,7 @@ impl GpuModel {
         if let Some(strands) = &self.strands {
             strands.buffer.destroy();
         }
-        for map in &self.maps {
+        for map in self.atlas.iter().chain(self.surface.iter().flat_map(|s| &s.views)) {
             map.texture().destroy();
         }
     }
@@ -451,7 +451,7 @@ impl GpuModel {
         if let Some(strands) = &self.strands {
             walk.buffer(GpuUse::Models, &strands.buffer);
         }
-        for map in &self.maps {
+        for map in self.atlas.iter().chain(self.surface.iter().flat_map(|s| &s.views)) {
             walk.view(GpuUse::Models, map);
         }
     }

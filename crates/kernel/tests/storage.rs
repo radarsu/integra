@@ -1048,3 +1048,68 @@ fn modelled(world: &World) -> Model {
         b: world.iter::<B>().map(|(e, v)| (e, *v)).collect(),
     }
 }
+
+/// A later version of `A`: the same name and size.
+#[derive(Clone, Copy, PartialEq, Debug, Default, Pod, Zeroable, Serialize, Deserialize)]
+#[repr(C)]
+struct ANext(u32);
+impl Component for ANext {
+    const NAME: &'static str = "test.A";
+    const VERSION: u32 = 2;
+}
+
+/// A component's version is part of its schema: a world made with another version of one is
+/// another schema's, and its snapshot is refused as such.
+#[test]
+fn a_component_of_another_version_makes_another_schema() {
+    let next = Arc::new(
+        Schema::builder()
+            .component::<ANext>(integra_kernel::View::Always)
+            .component::<B>(integra_kernel::View::Always)
+            .signal::<Said>()
+            .build(),
+    );
+    let (expected, found) = (schema().fingerprint(), next.fingerprint());
+    assert_ne!(expected, found);
+    let mut world = World::new(next);
+    let e = world.spawn();
+    world.insert(e, ANext(4));
+    let refused = World::new(schema()).restore(world.snapshot().as_bytes());
+    assert_eq!(refused, Err(SnapshotError::SchemaMismatch { expected, found }));
+}
+
+/// A world restored in place is the snapshot's world, whatever it was: one that went on past an
+/// earlier snapshot of it is back at that snapshot's tick, ids and contents.
+#[test]
+fn a_world_restored_from_an_earlier_snapshot_is_back_at_its_tick() {
+    let schedule = Schedule::<()>::new();
+    let mut world = World::new(schema());
+    let e = world.spawn();
+    world.insert(e, A(1));
+    schedule.run(&mut world, &TickInput::new(0));
+    let earlier = world.snapshot();
+    for tick in 1..4 {
+        let e = world.spawn();
+        world.insert(e, B(tick));
+        schedule.run(&mut world, &TickInput::new(tick));
+    }
+    assert_eq!(world.tick(), 4);
+    world.restore(earlier.as_bytes()).unwrap();
+    assert_eq!(world.tick(), 1);
+    assert_eq!(world.snapshot(), earlier);
+    assert_eq!(world.state_hash(), earlier.hash().unwrap());
+}
+
+/// A subset says whether each of its entities lives, not only what it holds: one alive with
+/// nothing on it is not one that is gone.
+#[test]
+fn a_subset_tells_a_bare_entity_from_one_that_is_gone() {
+    let mut world = World::new(schema());
+    let (a, bare) = (world.spawn(), world.spawn());
+    world.insert(a, A(1));
+    let mut gone = world.clone();
+    gone.despawn(bare);
+    assert_ne!(world.subset(&[bare]), gone.subset(&[bare]));
+    assert_ne!(world.subset(&[a, bare]), gone.subset(&[a, bare]));
+    assert_eq!(world.subset(&[a]), gone.subset(&[a]), "what is out of scope is not compared");
+}

@@ -160,7 +160,7 @@ browser client adds its presentation. [ARCHITECTURE.md](ARCHITECTURE.md) is the 
 | | [`props`](crates/props) | Plants and rocks generated from recipes and a seed into meshes, at four levels of detail. |
 | | [`reactions`](crates/reactions) | Systemic reactions as data: surfaces, clouds and statuses, and one rule table so chain reactions emerge. |
 | | [`spatial`](crates/spatial) | Deterministic spatial queries: convex hulls, sweeps, occlusion trees, sightlines and hit queries over a body's recent past. |
-| | [`physics`](crates/physics) | Deterministic swept motion through convex solids: characters that slide, step and climb, prop contacts and ballistics. |
+| | [`physics`](crates/physics) | Deterministic swept motion through convex solids: characters that slide, step and climb, prop contacts and ballistics; rigid bodies that tip over, stack and sleep. |
 | | [`navigation`](crates/navigation) | A tiled layered grid of floors rebuilt only where it changed, hierarchical search, routes and flow fields. |
 | | [`abilities`](crates/abilities) | Moves as data: phases, hit windows, cancels, buffers, charges, root motion and combo graphs, and the timeline that plays them. |
 | Hosting | [`server`](crates/server) | The authoritative server: hosts partitions, speaks WebSocket and WebTransport, serves the browser client. |
@@ -307,7 +307,7 @@ under [docs/architecture/](docs/architecture/):
 |---|---|---|---|
 | [Partitions](docs/architecture/partition.md) | [Prediction](docs/architecture/prediction.md) | [Terrain](docs/architecture/terrain.md) | [Rendering tiers](docs/architecture/rendering-tiers.md) |
 | [The server tick](docs/architecture/server-tick.md) | [Network telemetry](docs/architecture/network-telemetry.md) | [Settlements](docs/architecture/settlements.md) | [Atmosphere](docs/architecture/atmosphere.md) |
-| [Mechanisms](docs/architecture/mechanisms.md) | [Client records](docs/architecture/client-records.md) | [Solids](docs/architecture/solids.md) | [Sound](docs/architecture/sound.md) |
+| [Mechanisms](docs/architecture/mechanisms.md) | [Client records](docs/architecture/client-records.md) | [Solids](docs/architecture/solids.md), [rigid bodies](docs/architecture/rigid-bodies.md) | [Sound](docs/architecture/sound.md) |
 | [Identities](docs/architecture/identities.md) | [Loading](docs/architecture/loading.md) | [Navigation](docs/architecture/navigation.md) | [Feel](docs/architecture/feel.md) |
 | [Messages and time](docs/architecture/messages-and-time.md) | | [Props](docs/architecture/props.md) | [Tags](docs/architecture/tags.md) |
 | [A fleet of servers](docs/architecture/fleet.md) | | [Detail meshes](docs/architecture/detail-meshes.md) | |

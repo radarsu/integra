@@ -90,19 +90,49 @@ Later   may be needed in this visit    fetched into the browser's cache only: on
   both get it (`load`, [*Player analytics*](analytics.md)), so a game's analytics can show the loads
   by kind.
 - **Texture tiers.** `integra model pack` writes every look once per texture tier (its maps at
-  most `pack::TIERS` texels on a side: the full maps' own mip levels, `integra_model::tiers`) and
-  format: RGBA8 (JPEG/PNG on the wire, the GPU makes the chains), BC7 and ASTC 4×4 (whole chains,
-  a quarter of RGBA8's memory or less), each its own content-hashed asset in the manifest's
-  `variants`. The client fetches one (`assets::Want`): the best block format its renderer takes
-  (`Renderer::compressed_formats`), else RGBA8, at the largest tier at most the graphics' texture
-  size and what the look budget holds a crowd of (`loading::look_tier`); the renderer drops the
-  levels over the texture size at upload.
-- **A memory budget.** A look takes tens of megabytes on the GPU (its maps with mips: the
-  manifest's `gpu` per variant), so not every look can be ready: what is drawn always is, and besides it the client keeps looks made
-  ready ahead of need within a budget (`loading::look_budget`: 64 MB per GB of the device's
-  memory, 192 MB to 512 MB; a look not ready yet counts as the largest made so far, so one asked
-  for still fits once it arrives), releasing the least recently drawn when over it. Looks keep nothing on the CPU
-  the GPU already has (no textures, no decal atlas); a lost GPU context makes them ready again.
+  most `pack::TIERS` texels on a side, 512 to 4096: the full maps' own mip levels,
+  `integra_model::tiers`) and format: RGBA8 (JPEG/PNG on the wire, the GPU makes the chains), BC7
+  and ASTC 4×4 (whole chains, a quarter of RGBA8's memory or less), each its own content-hashed
+  asset in the manifest's `variants`. The client takes the best block format its renderer takes
+  (`Renderer::compressed_formats`), else RGBA8. A model fetched whole at one tier (a monster, a
+  colossus: `assets::Want::of`) comes at the largest at most the graphics' texture size and what
+  the look budget holds a few of (`loading::look_tier`); the renderer drops the levels over the
+  texture size at upload.
+- **Looks sharpened by need.** A character's look comes at its smallest tier, its **tail**, held
+  for as long as the look is (a figure's 268 to 328 texels, a hair's 512: a third of a megabyte to
+  half of one in BC7), so a crowd costs a crowd of tails. Its finer tiers are held by need, within
+  a budget of their own above the tails (`loading::sharpness_budget`: 32 MB per GB of the device's
+  memory, 64 MB to 256 MB; the game's `data/characters/sharpness.json` tunes it all), by the books
+  of `loading::Sharpness`: a look needs the tier at which a texel of its maps covers a pixel
+  (within a quarter of a level) where its nearest wearer is seen largest, from the pixels a
+  metre of it covers on screen (`Renderer::model_maps`, counted as each drawn model is culled) over
+  how finely it wears its maps (`integra_model::tiers::uv_per_metre`, measured once as it loads),
+  foreseen half a second ahead from how fast that grows (walking up to someone, the next tier is
+  there when it is wanted). What the budget cannot hold goes to the looks that would miss it most;
+  a look gives a tier up only to one needing half a level more, and only once it needs half a
+  level less and has held it two seconds, so a crowd milling about changes nothing; changes begin
+  four a second at most, the bytes of a tier counted from when its change begins to when the one
+  it leaves is gone, so what is held never passes the budget. A finer tier is fetched (its file,
+  only its maps unpacked, on a worker of their own kind, behind the looks) and put on the GPU one a
+  loading step (`sharpness`); a coarser one is fetched again (from the browser's cache: nothing
+  of a look's maps is kept on the CPU). WebGL2 cannot copy compressed textures, so every change
+  is a new texture from the CPU's bytes. Nothing is seen to change: a model's draws never sample a
+  level finer than its `shown`, its whole levels left out of the views they bind (no filtering
+  samples what a view leaves out) and the fraction left by `surface_footprint` in `model.wgsl`
+  (the sampling footprint widened along its narrow axis, so anisotropic filtering holds it too
+  where the GPU keeps to the footprint it is given, which Mesa's software GL does not; after the
+  temporal upscaler's bias). It follows the tier's arrival: new maps start at the level the old
+  ones showed and fade in their finer levels at four a second; old ones are faded out to the
+  coarser maps' top before they are swapped (`Renderer::set_model_maps`, `fade_model_maps`). A
+  lost context makes every look ready again at its tail. A thrifty connection sharpens to
+  `loading::THRIFTY_TIER` at most.
+- **A memory budget.** A look takes tens of megabytes on the GPU (its mesh, strands and decal
+  atlas, and its tail's maps: the manifest's `gpu` per variant), so not every look can be ready:
+  what is drawn always is, and besides it the client keeps looks made ready ahead of need within
+  a budget (`loading::look_budget`: 64 MB per GB of the device's memory, 192 MB to 512 MB; a look
+  not ready yet counts as the largest made so far, so one asked for still fits once it arrives),
+  releasing the least recently drawn when over it. Looks keep nothing on the CPU the GPU already
+  has (no textures, no decal atlas); a lost GPU context makes them ready again.
 - **The veil.** The page paints a loading screen with the first bytes, no script needed; its boot
   script streams the WebAssembly in (compiled as it arrives) and moves the bar with the bytes.
   The client lifts it only onto a screen ready whole: the sign-in form, the creator wearing the

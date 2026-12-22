@@ -37,7 +37,7 @@ pub(super) fn begun(lift: f32, velocity: Option<V3>) -> (Ragdoll, Skeleton) {
     (ragdoll, skeleton)
 }
 
-pub(super) const AROUND: Around = Around { ground: &level, gravity: 9.8, tie: None };
+pub(super) const AROUND: Around = Around { ground: &level, walls: &[], gravity: 9.8, tie: None };
 
 #[test]
 fn it_binds_by_the_names_it_declares_mirroring_left_to_right() {
@@ -281,7 +281,7 @@ fn a_long_frame_never_blows_it_up() {
 fn its_tie_keeps_it_near_and_wakes_it() {
     let (mut ragdoll, _) = begun(0.5, Some(V3::new(6.0, 0.0, 0.0)));
     let tie = Tie { at: V3::new(0.0, 0.0, 0.0), slack: 0.4, time: 0.2 };
-    let around = Around { ground: &level, gravity: 9.8, tie: Some(tie) };
+    let around = Around { ground: &level, walls: &[], gravity: 9.8, tie: Some(tie) };
     for _ in 0..600 {
         ragdoll.step(1.0 / 60.0, &around);
     }
@@ -306,11 +306,68 @@ fn it_rests_on_the_ground_where_the_ground_is() {
     // A step: half the world a metre up.
     let ground = |x: f32, _: f32, top: f32| Some(if x > 0.3 && top >= 1.0 { 1.0 } else { 0.0 });
     let (mut ragdoll, _) = begun(1.6, Some(V3::new(1.0, 0.0, 0.0)));
-    let around = Around { ground: &ground, gravity: 9.8, tie: None };
+    let around = Around { ground: &ground, walls: &[], gravity: 9.8, tie: None };
     for _ in 0..600 {
         ragdoll.step(1.0 / 60.0, &around);
     }
     assert!(ragdoll.deepest() < 0.02, "{}", ragdoll.deepest());
+}
+
+/// A house's side: a wall 0.3 m thick from `x`, 4 m tall and 6 m long.
+fn house(x: f32) -> Wall {
+    let normals = [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, -1.0], [0.0, 0.0, 1.0]];
+    Wall::new(normals.into_iter().zip([-x, x + 0.3, 0.0, 4.0, 3.0, 3.0]))
+}
+
+/// How deep in `wall` any of its bodies' ends is.
+fn deepest_in(ragdoll: &Ragdoll, wall: &Wall) -> f32 {
+    let ends = ragdoll.bodies.iter().flat_map(|b| b.ends.map(|e| (b.x + b.q.rotate(e), b.radius)));
+    ends.filter_map(|(p, r)| wall.out(p, r)).fold(0.0, |deep, (_, d)| deep.max(d))
+}
+
+/// Thrown at a wall it stops there, whole, and slumps down it on the side it came from.
+#[test]
+fn it_slumps_down_a_wall_it_is_thrown_at() {
+    for speed in [4.0, 8.0, 14.0] {
+        let wall = house(2.5);
+        let around = Around { walls: &[wall], ..AROUND };
+        let (mut ragdoll, _) = begun(0.6, Some(V3::new(speed, 2.0, 0.0)));
+        let (mut deep, mut far) = (0.0f32, f32::MIN);
+        for _ in 0..900 {
+            ragdoll.step(1.0 / 60.0, &around);
+            deep = deep.max(deepest_in(&ragdoll, &wall));
+            far = far.max(ragdoll.centre().x);
+        }
+        assert!(ragdoll.asleep(), "{speed} m/s: it lies still");
+        println!("{speed} m/s: {deep} m deep, at rest {}, centre {:?}", deepest_in(&ragdoll, &wall), ragdoll.centre());
+        assert!(deep < 0.1, "{speed} m/s: {deep} m into the wall on the way");
+        assert!(deepest_in(&ragdoll, &wall) < 0.01, "{speed} m/s: out of it at rest");
+        assert!(ragdoll.centre().x < 2.5 && far > 1.0, "{speed} m/s: on this side, {far} at the furthest");
+        assert!(ragdoll.widest_gap() < 0.02);
+    }
+}
+
+/// One that was drawn with limbs in a wall as it went limp comes out of it, unhurried.
+#[test]
+fn it_eases_out_of_a_wall_it_was_in() {
+    let probe = begun(0.0, Some(V3::ZERO)).0;
+    let most = probe.bodies.iter().flat_map(|b| b.ends.map(|e| (b.x + b.q.rotate(e)).x)).fold(f32::MIN, f32::max);
+    let wall = house(most - 0.12);
+    let around = Around { walls: &[wall], ..AROUND };
+    let (mut ragdoll, _) = begun(0.0, Some(V3::ZERO));
+    let began = deepest_in(&ragdoll, &wall);
+    assert!(began > 0.1, "{began}");
+    let mut fastest = 0.0f32;
+    for _ in 0..20 {
+        ragdoll.step(1.0 / 60.0, &around);
+        fastest = fastest.max(ragdoll.velocity().x.abs());
+    }
+    println!("eased at {fastest}");
+    assert!(fastest < 1.5, "pushed out at {fastest} m/s");
+    for _ in 0..900 {
+        ragdoll.step(1.0 / 60.0, &around);
+    }
+    assert!(deepest_in(&ragdoll, &wall) < 0.01 && ragdoll.asleep());
 }
 
 /// A chain of ten segments (a serpent): thrown, it bends along its length within its cones and

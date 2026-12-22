@@ -168,7 +168,7 @@ async fn drive(peer: Arc<Peer>, addr: SocketAddr, key: FleetKey, first: ClientEn
         };
         let caller = end.caller::<PeerRequest>();
         if end.connect(addr, &key).await.is_ok() {
-            if !live {
+            if !live && !integra_kernel::fault!("cluster.reconnected_peer_stays_down") {
                 *lock(&peer.state) = State::Live(caller.clone());
             }
             backoff.reset();

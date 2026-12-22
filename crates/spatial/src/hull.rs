@@ -156,6 +156,9 @@ impl From<Aabb> for Hull {
 impl Hull {
     /// The most cuts a hull carries.
     pub const CUTS: usize = 6;
+    /// Room for the corners round one of its faces while it is cut out: a square's four, one more
+    /// for each of the planes that cuts it, and as many again for corners rounding splits in two.
+    pub const AROUND: usize = 4 + 2 * (6 + Hull::CUTS);
     /// What a cut must take off a box to be kept, and how far apart two corners must be to be
     /// two, metres.
     const SLIVER: f32 = 1e-4;
@@ -444,30 +447,43 @@ impl Hull {
     /// The hull's faces, each its plane's part of the surface, corners counter-clockwise seen
     /// from outside. A plane that only touches the hull along an edge or at a corner has none.
     pub fn faces(&self) -> Vec<Face> {
-        let planes: Vec<Plane> = self.planes().collect();
         let mut faces = Vec::new();
+        self.each_face(|plane, points| faces.push(Face { plane, points: points.to_vec() }));
+        faces
+    }
+
+    /// [`Hull::faces`] one at a time and nothing allocated: `each` is given a face's plane and its
+    /// corners (at most [`Hull::AROUND`]).
+    pub fn each_face(&self, mut each: impl FnMut(Plane, &[Vec3])) {
+        let count = 6 + self.count as usize;
+        let mut planes = [Plane::default(); 6 + Hull::CUTS];
+        for (at, plane) in planes.iter_mut().zip(self.planes()) {
+            *at = plane;
+        }
+        let planes = &planes[..count];
         for (i, plane) in planes.iter().enumerate() {
             let mut poly = self.seed(plane);
             for (j, other) in planes.iter().enumerate() {
                 if j != i {
-                    poly = clip(&poly, other);
-                    if poly.len() < 3 {
+                    poly = poly.clipped(other);
+                    if poly.count < 3 {
                         break;
                     }
                 }
             }
             // Corners a hair apart are one (planes meeting at an edge leave a sliver of rounding).
-            let mut points: Vec<Vec3> = Vec::with_capacity(poly.len());
-            for p in poly {
-                if points.last().is_none_or(|q| (*q - p).length_squared() > Hull::SLIVER * Hull::SLIVER) {
-                    points.push(p);
+            let mut points = Polygon::default();
+            for p in poly.points() {
+                if points.points().last().is_none_or(|q| (*q - *p).length_squared() > Hull::SLIVER * Hull::SLIVER) {
+                    points.push(*p);
                 }
             }
-            while points.len() > 1
-                && (points[0] - points[points.len() - 1]).length_squared() <= Hull::SLIVER * Hull::SLIVER
+            while points.count > 1
+                && (points.at[0] - points.at[points.count - 1]).length_squared() <= Hull::SLIVER * Hull::SLIVER
             {
-                points.pop();
+                points.count -= 1;
             }
+            let points = points.points();
             if points.len() < 3 {
                 continue;
             }
@@ -475,11 +491,10 @@ impl Hull {
             let longest = (0..points.len())
                 .map(|k| (points[(k + 1) % points.len()] - points[k]).length())
                 .fold(0.0f32, |a, b| if b > a { b } else { a });
-            if area(&points, plane.normal) > Hull::SLIVER * longest {
-                faces.push(Face { plane: *plane, points });
+            if area(points, plane.normal) > Hull::SLIVER * longest {
+                each(*plane, points);
             }
         }
-        faces
     }
 
     /// Every corner of the hull, once each.
@@ -503,7 +518,7 @@ impl Hull {
     }
 
     /// A polygon on `plane` that covers the hull's box there, counter-clockwise seen from outside.
-    fn seed(&self, plane: &Plane) -> Vec<Vec3> {
+    fn seed(&self, plane: &Plane) -> Polygon {
         let n = plane.normal;
         // Two directions along the plane, `u × v = n`.
         let helper = if n.y.abs() < 0.9 { Vec3::UP } else { Vec3::new(1.0, 0.0, 0.0) };
@@ -512,25 +527,48 @@ impl Hull {
         let c = self.bounds.center();
         let centre = c - n * plane.distance(c);
         let r = (self.bounds.max - self.bounds.min).length() + 1.0;
-        vec![centre - u * r - v * r, centre + u * r - v * r, centre + u * r + v * r, centre - u * r + v * r]
+        let mut polygon = Polygon::default();
+        for corner in [centre - u * r - v * r, centre + u * r - v * r, centre + u * r + v * r, centre - u * r + v * r] {
+            polygon.push(corner);
+        }
+        polygon
     }
 }
 
-/// What of a convex polygon lies behind `plane` (Sutherland–Hodgman, one plane).
-fn clip(poly: &[Vec3], plane: &Plane) -> Vec<Vec3> {
-    let mut out = Vec::with_capacity(poly.len() + 1);
-    for k in 0..poly.len() {
-        let a = poly[k];
-        let b = poly[(k + 1) % poly.len()];
-        let (da, db) = (plane.distance(a), plane.distance(b));
-        if da <= 0.0 {
-            out.push(a);
-        }
-        if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
-            out.push(a + (b - a) * (da / (da - db)));
-        }
+/// A convex polygon while a face is cut out of it, in place.
+#[derive(Clone, Copy, Default)]
+struct Polygon {
+    at: [Vec3; Hull::AROUND],
+    count: usize,
+}
+
+impl Polygon {
+    fn points(&self) -> &[Vec3] {
+        &self.at[..self.count]
     }
-    out
+
+    fn push(&mut self, p: Vec3) {
+        self.at[self.count] = p;
+        self.count += 1;
+    }
+
+    /// What of it lies behind `plane` (Sutherland–Hodgman, one plane).
+    fn clipped(&self, plane: &Plane) -> Polygon {
+        let poly = self.points();
+        let mut out = Polygon::default();
+        for k in 0..poly.len() {
+            let a = poly[k];
+            let b = poly[(k + 1) % poly.len()];
+            let (da, db) = (plane.distance(a), plane.distance(b));
+            if da <= 0.0 {
+                out.push(a);
+            }
+            if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
+                out.push(a + (b - a) * (da / (da - db)));
+            }
+        }
+        out
+    }
 }
 
 /// The area of a planar polygon facing `n`.

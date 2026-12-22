@@ -5,7 +5,8 @@
 //! Beside walking ([`move_character`]) and props ([`move_prop`]), what a character controller
 //! needs round it: climbing a wall's faces ([`climb`]), getting a wedged body out
 //! ([`unstuck::Footholds`]), and not taking the step of a body at rest ([`rest`]: a memo the world
-//! keeps outside its state, the same world to the bit with it or without).
+//! keeps outside its state, the same world to the bit with it or without). What falls and turns as
+//! one piece, tips over, stacks and comes to rest is a rigid body ([`rigid`]).
 use integra_kernel::{
     EntityId,
     math::{Aabb, Vec3},
@@ -14,6 +15,7 @@ pub use integra_spatial::{Contact, Hull, Plane, Probe};
 
 pub mod climb;
 pub mod rest;
+pub mod rigid;
 pub mod unstuck;
 
 /// A transient box body. The engine owns GROUNDED and JUMPING; other flag bits belong to callers.

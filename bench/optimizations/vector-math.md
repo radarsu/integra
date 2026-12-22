@@ -773,7 +773,7 @@ could in principle undercut both, but no caller has a batch to give it. Of the ~
 normalization call sites in `crates/` and `games/`, nearly all normalize one computed vector (a
 difference, a cross product, a blend). The loops over stored vectors are the vertex-normal
 passes (fallback `UP`; a sum is zero only where every incident triangle is degenerate) and
-asset-time maps (`props/rock.rs`, glTF import). Thirty-two consecutive zero vectors normalized
+asset-time maps (`crates/props/src/rock.rs`, glTF import). Thirty-two consecutive zero vectors normalized
 to zero occur in no caller. A lone zero input does occur (a horizontal direction between
 coincident points): that is the zero/1 row. "Mathematically optimal" is not claimed: the bound
 holds for the loop shapes the compiler can emit from a per-vector kernel, which is the only form

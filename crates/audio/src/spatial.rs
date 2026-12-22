@@ -15,8 +15,10 @@
 //!   around you, not a point at its centre.
 //! - **Air** dulls a sound by an octave every [`AIR_METRES`] (times the shape's `air`): a far
 //!   blast is a rumble.
-//! - **Occlusion** (0: a clear line, 1: walls in the way, from the game) muffles by up to
-//!   [`OCCLUSION_OCTAVES`] and quietens by up to [`OCCLUSION_LOSS`].
+//! - **Its way** ([`Way`]: straight, through walls, round corners) muffles by up to
+//!   [`OCCLUSION_OCTAVES`] and quietens by up to [`OCCLUSION_LOSS`] (its `muffle`), turns it
+//!   towards the point it seems to come from (its `via`: the doorway it comes through), and its
+//!   length (its `longer`) is the distance it is faded and dulled by.
 //! - **Motion** bends the pitch (Doppler): `(c + v_listener) / (c + v_source)` along the line
 //!   between them, each speed scaled by the shape's `doppler` and kept under half the speed of
 //!   sound, the pitch kept within an octave either way.
@@ -24,6 +26,8 @@
 use integra_math::ease::smoothstep;
 use integra_math::vec;
 use serde::Deserialize;
+
+use crate::ways::Way;
 
 /// Metres a second.
 pub const SPEED_OF_SOUND: f32 = 343.0;
@@ -153,13 +157,14 @@ pub fn attenuation(shape: &Shape, distance: f32) -> f32 {
     falloff * fade
 }
 
-/// How `listener` hears a sound at `at` moving at `velocity`, spreading as `shape`, with
-/// `occlusion` (0..1) between them.
-pub fn hear(listener: &Listener, at: [f32; 3], velocity: [f32; 3], shape: &Shape, occlusion: f32) -> Heard {
-    let offset = vec::sub(at, listener.position);
-    let distance = vec::length(offset);
-    let toward = vec::normalize_or(offset, listener.forward);
-    let occlusion = occlusion.clamp(0.0, 1.0);
+/// How `listener` hears a sound at `at` moving at `velocity`, spreading as `shape`, coming its
+/// `way` (straight, through walls, round corners: [`Way`]): from the direction of the point it
+/// seems to come from, as far away as its way is long, as muffled as the way has it.
+pub fn hear(listener: &Listener, at: [f32; 3], velocity: [f32; 3], shape: &Shape, way: &Way) -> Heard {
+    let from = way.from(at);
+    let toward = vec::normalize_or(vec::sub(from, listener.position), listener.forward);
+    let distance = vec::distance(at, listener.position) + way.longer.max(0.0);
+    let occlusion = way.muffle.clamp(0.0, 1.0);
     let attenuation = attenuation(shape, distance);
 
     // Direction, fading out within a wide source.
@@ -178,11 +183,13 @@ pub fn hear(listener: &Listener, at: [f32; 3], velocity: [f32; 3], shape: &Shape
     let (left, right) = if side > 0.0 { (common + shadow, common) } else { (common, common + shadow) };
     let cutoff = [octaves_down(left), octaves_down(right)];
 
-    // Doppler along the line between them.
+    // Doppler along its way: the listener's speed towards where it comes from, the source's away
+    // from there.
     let pitch = if shape.doppler > 0.0 && distance > 1e-3 {
         let limit = SPEED_OF_SOUND * 0.5;
+        let away = if way.via.is_some() { vec::normalize_or(vec::sub(at, from), toward) } else { toward };
         let listener_in = (vec::dot(listener.velocity, toward) * shape.doppler).clamp(-limit, limit);
-        let source_out = (vec::dot(velocity, toward) * shape.doppler).clamp(-limit, limit);
+        let source_out = (vec::dot(velocity, away) * shape.doppler).clamp(-limit, limit);
         ((SPEED_OF_SOUND + listener_in) / (SPEED_OF_SOUND + source_out)).clamp(0.5, 2.0)
     } else {
         1.0

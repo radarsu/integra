@@ -128,7 +128,7 @@ impl Clone for Stamped {
         let stamp = self.stamp.get();
         let (digest_at, digest) = match self.kept(stamp) {
             Some(digest) => (stamp, digest),
-            None => (0, 0),
+            None => (if crate::fault!("kernel.clone_takes_digest_never_taken") { stamp } else { 0 }, 0),
         };
         Stamped {
             stamp: Stamp(AtomicU64::new(stamp)),
@@ -901,7 +901,7 @@ impl<T: Component> AnyColumn for Column<T> {
         }
         let before = self.rows.dead;
         let compact = self.rows.kill_sorted(ids);
-        if self.rows.dead != before {
+        if self.rows.dead != before && !crate::fault!("kernel.batch_remove_keeps_stamp") {
             self.stamp.changed();
             if compact {
                 self.compact();

@@ -264,7 +264,7 @@ impl<G: Game> Authority<G> {
     /// `actor` says `text`, as `name` (see [`Event::Say`]): it enters the next tick's input, after
     /// whatever joined or left before it. Words of an actor that is not seated here are dropped.
     pub fn say(&mut self, actor: ActorId, name: &str, text: String) {
-        if self.seats.contains_key(&actor) {
+        if self.seats.contains_key(&actor) || integra_kernel::fault!("host.say_from_unseated_actor") {
             self.events.push(Event::Say { actor, name: name.to_string(), text });
         }
     }
@@ -305,7 +305,7 @@ impl<G: Game> Authority<G> {
     /// number jumps past them.
     pub fn submit(&mut self, actor: ActorId, seq: u32, command: impl Into<Sent<G::Command>>, arrived: f64) {
         let Some(seat) = self.seats.get_mut(&actor) else { return };
-        if seq <= seat.last_queued {
+        if seq <= seat.last_queued.saturating_sub(u32::from(integra_kernel::fault!("host.duplicate_command_queued"))) {
             return;
         }
         seat.last_queued = seq;
@@ -430,7 +430,7 @@ impl<G: Game> Authority<G> {
             };
             let command = match arrived {
                 Some(command) => {
-                    seat.missed = 0;
+                    seat.missed = if integra_kernel::fault!("host.missed_never_resets") { seat.missed } else { 0 };
                     seat.counts.applied += 1;
                     command
                 }
@@ -441,7 +441,7 @@ impl<G: Game> Authority<G> {
                     seat.applied_arrival = None;
                     seat.missed = seat.missed.saturating_add(1);
                     seat.counts.late += 1;
-                    if seat.missed > stall {
+                    if seat.missed + u32::from(integra_kernel::fault!("host.stall_one_tick_early")) > stall {
                         seat.counts.stalled += 1;
                         G::stalled(seat.last)
                     } else {
