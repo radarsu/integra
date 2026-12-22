@@ -11,8 +11,9 @@
 //!   fronts or at its corners, round the plaza, in a yard, along a lot's edges, at the water's
 //!   edge, beside a stair, at a bridge's ends. The spots of a context are found on the planned town: its buildings' plots,
 //!   pieces, doors, windows and stairs, its lots, roads and plaza, and the land.
-//! - **Tags.** A rule may keep to buildings for some purposes, in some districts, of some wealth
-//!   (1 at the core, 0 at the town's extent), fronting some kinds of road, on some foundations.
+//!   A building's own spot is one too ([`At::Stand`]: what a kit standing alone gives off).
+//! - **Tags.** A rule may keep to some archetypes, to buildings for some purposes, in some districts,
+//!   of some wealth (1 at the core, 0 at the town's extent), fronting some kinds of road, on some foundations.
 //!   A town's look is its rules: one biome's town names other rules than another's; no rule
 //!   reads which biome it is in.
 //! - **Densities and spacing.** Spots along a line are `every` metres apart, an area's spots
@@ -124,12 +125,16 @@ pub enum At {
     Stairs,
     /// Either side of each end of a bridge.
     BridgeEnd,
+    /// On a building's own spot: the middle of its plot, on its floor, facing its front. What a
+    /// kit standing alone gives off (a brazier's fire, a camp fire's smoke, a maple's falling
+    /// leaves) hangs here, exactly where its hand-placed spot says.
+    Stand,
 }
 
 impl At {
     /// Whether what stands here stands on the ground (and is kept off the ways).
     fn on_ground(self) -> bool {
-        !matches!(self, At::Wall | At::Eaves | At::Ridge | At::Roof | At::Sill)
+        !matches!(self, At::Wall | At::Eaves | At::Ridge | At::Roof | At::Sill | At::Stand)
     }
 
     /// Whether a spot here is on a building itself (its walls, roof, windows and doors), rather
@@ -209,6 +214,9 @@ pub struct Rule {
     /// It floats on the water out from its spot (a boat), rather than standing on the ground.
     #[serde(default)]
     pub floats: bool,
+    /// The archetypes it keeps to, by name (none: every one its other tags allow).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archetypes: Vec<String>,
     #[serde(default)]
     pub purposes: Vec<Purpose>,
     #[serde(default)]
@@ -549,6 +557,12 @@ impl Dressing {
                     return Err(format!("{what}: mark: a width above 0 where its spot is not a wall's face"));
                 }
             }
+            if let Some(a) = r.archetypes.iter().find(|a| recipe.archetype(a).is_none()) {
+                return Err(format!("{what}: no archetype `{a}`"));
+            }
+            if r.at == At::Stand && r.archetypes.is_empty() {
+                return Err(format!("{what}: at Stand, the archetypes it keeps to"));
+            }
             for d in &r.districts {
                 recipe.district(d).ok_or_else(|| format!("{what}: no district `{d}`"))?;
             }
@@ -725,6 +739,10 @@ fn tagged(d: &Dresser, rule: &Rule) -> bool {
     let b = &town.buildings[d.building as usize];
     let bridge = matches!(b.what, What::Bridge(_));
     if bridge != (rule.at == At::BridgeEnd) {
+        return false;
+    }
+    let of = |a: u16| rule.archetypes.contains(&recipe.archetypes[a as usize].name);
+    if !rule.archetypes.is_empty() && !matches!(b.what, What::Archetype(a) if of(a)) {
         return false;
     }
     if !rule.purposes.is_empty() && (bridge || !rule.purposes.contains(&b.purpose)) {
@@ -1150,6 +1168,7 @@ fn spots(d: &Dresser, rule: &Rule, rng: &mut Random) -> Vec<Spot> {
             all.retain(|s| nearest(d, s.at) == Some(d.building));
             all
         }
+        At::Stand => vec![Spot { at: b.origin, yaw: d.frame.facing as f32 * FRAC_PI_2, run: 0.0, height: 0.0, piece: Decor::ALWAYS }],
         At::BridgeEnd => {
             let What::Bridge(r) = b.what else { return Vec::new() };
             let road = &town.roads[r as usize];
@@ -1372,8 +1391,9 @@ fn place(
         }
         site.placed.push((p, rule.gap));
     }
-    // Nothing of the yard in a room: a house's floor is no ground to dress.
-    if in_a_room(d, Vec3::from_array(at)) {
+    // Nothing of the yard in a room: a house's floor is no ground to dress (what stands at its own
+    // spot stands where it was put).
+    if rule.at != At::Stand && in_a_room(d, Vec3::from_array(at)) {
         return false;
     }
     let yaw = spot.yaw + if rule.turn > 0.0 { rng.range(-rule.turn, rule.turn).to_radians() } else { 0.0 };

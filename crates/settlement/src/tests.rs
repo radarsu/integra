@@ -413,6 +413,42 @@ fn dressed_town() -> (Settlement, Land) {
     (town, land)
 }
 
+/// What stands alone at a hand-placed spot gives off what its rule says exactly there: on the
+/// building's own spot, whatever stands or lies about it, for the archetypes the rule names alone.
+#[test]
+fn what_stands_alone_gives_off_its_fire_on_its_own_spot() {
+    let rules = |rule: Value| {
+        let mut json = town_json();
+        json["dressing"] = json!({ "rules": [rule] });
+        Recipe::from_value(json)
+    };
+    let fire = json!({ "name": "fire", "at": "stand", "layer": "permanent", "archetypes": ["tower"], "up": 0.4, "emit": [ { "effect": "camp-fire" } ] });
+    let mut nobody = fire.clone();
+    nobody["archetypes"] = json!([]);
+    assert!(rules(nobody).is_err_and(|e| e.contains("keeps to")), "it names what it keeps to");
+    let mut unknown = fire.clone();
+    unknown["archetypes"] = json!(["lighthouse"]);
+    assert!(rules(unknown).is_err_and(|e| e.contains("lighthouse")), "and an archetype there is");
+
+    let recipe = rules(fire).expect("the rule parses");
+    let land = Land::shape(&valley(), 3);
+    let Planned { town, land } = Settlement::plan(&land, &recipe, &Blocks, 3, None).unwrap();
+    let all: Vec<u32> = (0..town.buildings.len() as u32).filter(|&b| town.planned(b)).collect();
+    let tower = recipe.archetype("tower").unwrap() as u16;
+    let mut spots: Vec<[f32; 3]> = all
+        .iter()
+        .map(|&b| &town.buildings[b as usize])
+        .filter(|b| matches!(b.what, What::Archetype(a) if a == tower))
+        .map(|b| [b.origin[0], b.origin[1] + 0.4, b.origin[2]])
+        .collect();
+    let mut fires: Vec<[f32; 3]> = town.dress(&Blocks, &land, &all).emitters.iter().map(|e| e.at).collect();
+    let order = |a: &[f32; 3], b: &[f32; 3]| a[0].total_cmp(&b[0]).then(a[2].total_cmp(&b[2]));
+    spots.sort_by(order);
+    fires.sort_by(order);
+    assert!(!spots.is_empty(), "a tower stands in the town");
+    assert_eq!(fires, spots, "one fire a tower, on its own spot");
+}
+
 /// What a building gives off comes from something on it: smoke rising from a bare roof is refused
 /// (the chimney is what makes it), what drifts in the open air (fireflies over the water) needs
 /// nothing; and what stands on a ridge stands on the ridge, never down a hip's slope.
