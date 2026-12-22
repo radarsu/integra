@@ -17,7 +17,7 @@ use clap::Parser;
 use futures_util::{SinkExt, StreamExt};
 use integra_cluster::control_link::{self, ControlCaller};
 use integra_cluster::{ControlReply, ControlRequest, FleetKey, Location};
-use integra_kernel::{Game, Profile, Record};
+use integra_kernel::{Game, Profile, Record, Sent};
 use integra_protocol::{
     Audience, Auth, ClientMsg, PROTOCOL_VERSION, Play, Refusal, SAY_BURST, SAY_EVERY_MS, ServerMsg, Unsaid, decode,
     encode,
@@ -404,7 +404,7 @@ impl Client {
     async fn press(&mut self, buttons: u32, arg: u32) {
         for command in [Press { buttons, arg }, Press::default()] {
             self.seq += 1;
-            let input = ClientMsg::Input { epoch: 0, seq: self.seq, command };
+            let input = ClientMsg::Input { epoch: 0, seq: self.seq, command: command.into() };
             self.ws.send(Message::Binary(encode(&input).into())).await.expect("sent");
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -1268,7 +1268,7 @@ impl Transported {
         if self.inputs.len() > integra_protocol::INPUT_REDUNDANCY {
             self.inputs.pop_front();
         }
-        let commands: Vec<Press> = self.inputs.iter().copied().collect();
+        let commands: Vec<Sent<Press>> = self.inputs.iter().map(|&command| command.into()).collect();
         let inputs = integra_protocol::inputs_datagram(0, self.seq, &commands, self.ack.take());
         self.connection.send_datagram(inputs).expect("sent");
     }

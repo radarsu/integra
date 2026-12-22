@@ -332,7 +332,8 @@ impl<G: Game> Authority<G> {
     }
 
     /// The last of this actor's asks a tick was handed (`integra_kernel::ask`): every one numbered up
-    /// to it was carried out, or came to nothing.
+    /// to it was carried out, or came to nothing. One that came with an earlier one missing (lost with
+    /// its command) was not taken.
     pub fn asked(&self, actor: ActorId) -> u32 {
         self.seats.get(&actor).map_or(0, |s| s.asked)
     }
@@ -415,9 +416,10 @@ impl<G: Game> Authority<G> {
                     seat.queue.pop_front().map(|(seq, Sent { command, asks }, arrived)| {
                         seat.acked = seq;
                         seat.applied_arrival = Some(arrived);
-                        // Each once, however many commands carried it.
+                        // Each once, however many commands carried it, and only the one after the
+                        // last taken: the client sends one past a gap again, behind what is missing.
                         for ask in asks {
-                            if ask.serial > seat.asked {
+                            if ask.serial == seat.asked + 1 {
                                 seat.asked = ask.serial;
                                 input.add_ask(actor, ask);
                             }

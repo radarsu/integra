@@ -152,6 +152,14 @@ impl<C> TickInput<C> {
         self.add_ask(actor, Asked::new(serial, ask));
     }
 
+    /// What `actor` sent for this tick: its command, and the asks that came with it.
+    pub fn set_sent(&mut self, actor: ActorId, sent: Sent<C>) {
+        self.set_command(actor, sent.command);
+        for ask in sent.asks {
+            self.add_ask(actor, ask);
+        }
+    }
+
     /// `actor`'s `ask`, after those it has here already: the list stays sorted by actor, each one's
     /// in the order asked.
     pub fn add_ask(&mut self, actor: ActorId, ask: Asked) {

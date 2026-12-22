@@ -426,20 +426,21 @@ mod asks {
 
     #[test]
     fn an_ask_whose_command_is_lost_goes_with_the_next_and_in_order() {
-        // Every other command never arrives (a link with nothing to send one again), so half the
-        // asks lose the command they went with.
-        let (mut link, taker) = Link::new(|seq| seq % 2 == 0);
-        for _ in 0..3 {
+        // Half the commands never arrive, scattered (a link with nothing to send one again).
+        let (mut link, taker) = Link::new(|seq| integra_kernel::Random::seeded(seq.into()).below(2) == 0);
+        for _ in 0..12 {
+            // Whether the giver has any left to give is its answer's business, not the link's.
             link.client.ask(&Gift { to: taker.0, presses: 1 });
             link.tick();
         }
-        for _ in 0..20 {
+        assert!(link.carried_out.len() < 12, "some lost the command they went with");
+        for _ in 0..120 {
             link.tick();
         }
-        assert_eq!(link.carried_out, [1, 2, 3], "each once, in the order asked");
+        assert_eq!(link.carried_out, (1..=12).collect::<Vec<u32>>(), "each once, in the order asked");
         assert_eq!(link.client.asks().unsettled(), 0);
         let last = link.client.asks().last::<Gift>().expect("asked");
-        assert_eq!((last.outcome, last.settled), (Outcome::Done, true));
+        assert_eq!((last.outcome, last.settled), (Outcome::Refused(NotGiven::TooFew { has: 0 }), true), "five given");
     }
 
     #[test]

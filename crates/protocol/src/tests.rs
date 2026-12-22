@@ -7,13 +7,14 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use integra_kernel::content::{self, ContentHash};
 use integra_kernel::serde::{Deserialize, Serialize};
-use integra_kernel::{Component, ComponentInfo, EntityId, Random, Schema, SectionMark, SnapshotFilter, ViewCache, World};
+use integra_kernel::{Asked, Component, ComponentInfo, EntityId, Random, Schema, SectionMark, Sent, SnapshotFilter, ViewCache, World};
 
 use crate::*;
 
 #[test]
 fn input_packets_are_independent_bounded_and_lossless() {
-    let commands = vec![[42u8; 24]; INPUT_REDUNDANCY];
+    let asked = Asked { serial: 9, kind: 1, body: vec![7; 5] };
+    let commands = vec![Sent { command: [42u8; 24], asks: vec![asked] }; INPUT_REDUNDANCY];
     for (epoch, seq, ack) in [(255, u32::MAX, Some(u64::MAX)), (0, 100, None)] {
         let packet = inputs_datagram(epoch, seq, &commands, ack);
         let expected = ClientMsg::Inputs { epoch, seq, commands: commands.clone(), ack };
@@ -22,12 +23,12 @@ fn input_packets_are_independent_bounded_and_lossless() {
         assert_eq!(decode_client_datagram(&packet).unwrap(), expected);
     }
 
-    let small = ClientMsg::Inputs { epoch: 0, seq: 1, commands: vec![13u8], ack: None };
-    assert_eq!(inputs_datagram(0, 1, &[13u8], None), encode(&small));
+    let small = ClientMsg::Inputs { epoch: 0, seq: 1, commands: vec![Sent::from(13u8)], ack: None };
+    assert_eq!(inputs_datagram(0, 1, &[Sent::from(13u8)], None), encode(&small));
     for plain in [small, ClientMsg::Ack { state: 42 }] {
         assert_eq!(decode_client_datagram(&encode(&plain)).unwrap(), plain);
     }
-    let distinct = vec![(0u8..100).collect::<Vec<_>>()];
+    let distinct = vec![Sent::from((0u8..100).collect::<Vec<_>>())];
     let packet = inputs_datagram(3, 5, &distinct, None);
     assert_eq!(packet, encode(&ClientMsg::Inputs { epoch: 3, seq: 5, commands: distinct, ack: None }));
 
@@ -98,6 +99,7 @@ fn change(world: &mut World, alive: &mut Vec<EntityId>, rng: &mut Random) {
 fn state(snapshot: Vec<u8>, ack: u32) -> StateMsg {
     StateMsg {
         ack,
+        asked: 0,
         queued: 2,
         buffered_ms: 3.5,
         travel: Travel { held_ms: 1.5, link_ms: ack as f32 },
@@ -576,6 +578,7 @@ impl Pair {
     fn encode(&mut self, cut: &Arc<Cut>, head: Head, signals: &[u8], what: &str) -> Vec<u8> {
         let message = StateMsg {
             ack: head.ack,
+            asked: head.asked,
             queued: head.queued,
             buffered_ms: head.buffered_ms,
             travel: Travel::default(),
@@ -683,6 +686,7 @@ fn the_encoder_writes_what_the_one_that_read_every_byte_wrote() {
             let cut = Arc::new(if marked { Cut::marked(snapshot.clone(), marks) } else { Cut::new(snapshot.clone()) });
             let head = Head {
                 ack: tick,
+                asked: 0,
                 queued: rng.below(9) as u16,
                 buffered_ms: rng.below(100) as f32 / 3.0,
                 travel: Travel { held_ms: rng.below(50) as f32 / 7.0, link_ms: tick as f32 },
@@ -784,7 +788,7 @@ fn an_update_written_from_its_parts_is_the_message_encoded() {
     for tick in 0..5u32 {
         let snapshot = vec![tick as u8; 20 + tick as usize];
         let signals = vec![tick as u8; tick as usize % 3];
-        let head = Head { ack: tick, queued: 7, buffered_ms: 2.5, travel: Travel { held_ms: 0.25, link_ms: 9.0 } };
+        let head = Head { ack: tick, asked: 0, queued: 7, buffered_ms: 2.5, travel: Travel { held_ms: 0.25, link_ms: 9.0 } };
         let bytes = encoder.encode_cut(&Arc::new(Cut::new(snapshot.clone())), head, &signals, None);
         if !signals.is_empty() {
             expected.push(Said { state: tick as u64 + 1, bytes: signals });
@@ -793,6 +797,7 @@ fn an_update_written_from_its_parts_is_the_message_encoded() {
             id: tick as u64 + 1,
             base: None,
             ack: tick,
+            asked: 0,
             queued: 7,
             buffered_ms: 2.5,
             travel: head.travel,

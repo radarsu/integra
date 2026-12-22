@@ -287,9 +287,9 @@ stays pure (no I/O, no clock), which is why the transport is a crate of its own:
 Browser parts are wasm32 only; the rest builds everywhere, so a headless client keeps the same
 records. A game's client keeps its own twins of the browser's parts off the browser (net, loading,
 platform), which share their rules (`net::Shared`, `loading::State`).
-Asks a player makes once ride the commands on `integra_client::Riding`, under a `Serial`
-(non-zero, wraps, never the one the world carried out last) where the rules must tell a new ask
-from a repeat.
+What a player asks of the rules once goes through `Predictor::ask` ([*Asks*](docs/architecture/asks.md)): numbered, sent
+until the server took it, predicted, and answered in the ask's own type (`Predictor::asks`). A button
+pressed for the rules to see held in a few commands rides them on `integra_client::Riding`.
 `Present::time` (the game's own time, the kernel's tick by default) and `Frame::{time_age,
 shown_age, time_age_on, behind, is_yours}` turn what a game stamps in its own time into ages on each
 entity's clock.
@@ -437,6 +437,7 @@ The simulation and its server:
 - [partition.md](docs/architecture/partition.md): `Partition<G>`, world plus schedule, the unit every setting operates on
 - [server-tick.md](docs/architecture/server-tick.md): one 60 Hz tick on the server: inputs, stepping, views, replication, worker threads, keyed definitions, the closure and the presentation closure
 - [identities.md](docs/architecture/identities.md): who an actor is, as data; routing sign-ins; moving actors between partitions
+- [asks.md](docs/architecture/asks.md): what a player asks of the rules once: typed, carried out exactly once, predicted and answered (`integra_kernel::ask`)
 - [messages-and-time.md](docs/architecture/messages-and-time.md): messages between partitions (the outbox, `integra_kernel::mail`), and the time the driver says it is
 - [fleet.md](docs/architecture/fleet.md): many servers: node and control roles, leases, placement, peers (`integra_cluster`, `integra_control`)
 - [trust.md](docs/architecture/trust.md): the server as the only authority; what it checks of every client command

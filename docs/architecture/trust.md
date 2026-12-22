@@ -12,7 +12,8 @@ The server is the only authority; clients are untrusted input devices.
   else, nor say who hears it. An `Input` is a request for one tick: integers by construction (no NaN, no infinities),
   clamped and normalised by the rules, which also enforce speed, acceleration, cooldowns and
   "jump only when grounded". One command per actor per tick is applied, whatever arrives: sending
-  faster gains nothing. A command may name a target (the prop under the crosshair) and how far
+  faster gains nothing. What it asks once ([*Asks*](asks.md)) comes with it, bounded in number and size, each
+  number taken once, and bytes that are no ask of their kind do nothing. A command may name a target (the prop under the crosshair) and how far
   away the aimed-at point is; the rules use the target only if the skill accepts its kind and it
   is within reach, in sight and free, so naming a far or hidden object gains nothing either.
 - **Hidden information stays on the server.** `Game::view(world, viewer)` is the world as that

@@ -143,6 +143,7 @@ pub fn predict<G: Game>(run_dir: &Path, options: &Options) -> Result<Value, Stri
         }
         let state = StateMsg {
             ack: acked,
+            asked: 0,
             queued: 0,
             buffered_ms: 1.0,
             travel: Travel::default(),

@@ -1,5 +1,7 @@
 //! The network side's only way into the simulation.
 
+use integra_kernel::Sent;
+
 use super::*;
 
 pub(crate) enum ToGame {

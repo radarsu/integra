@@ -9,8 +9,8 @@
 //!   command is replayed.
 //! - **It arrives.** A state says the last ask the server took (`StateMsg::asked`). One whose
 //!   command the server passed over without it (lost past what commands are sent again, dropped at
-//!   a full inbox) goes with the next command, in its order; the server takes each number once, so
-//!   none is carried out twice.
+//!   a full inbox) goes with the next command, in its order; the server takes only the number after
+//!   the last it took, so none is carried out twice, before an earlier one or without it.
 //! - **It is answered.** [`Asks::last`] is what became of the newest ask of a kind: at once what the
 //!   prediction made of it, and once a state says it, what the server did ([`Answer::settled`]). So
 //!   a panel shows why an order was refused, or that it is on its way, from here, and the world
@@ -163,7 +163,7 @@ impl Asks {
         self.carried.retain(|(_, ask)| ask.serial > taken);
         while let Some(at) = self.carried.iter().rposition(|(seq, _)| *seq <= acked) {
             let (_, ask) = self.carried.remove(at).expect("found");
-            self.waiting.push_front(ask);
+            self.waiting.insert(self.waiting.partition_point(|w| w.serial < ask.serial), ask);
         }
     }
 }

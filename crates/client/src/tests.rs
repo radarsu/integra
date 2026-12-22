@@ -125,7 +125,7 @@ fn play(prediction: Prediction, storm: bool, ticks: u64, budget: Option<f64>) ->
     for t in 0..ticks {
         let cmd = Cmd { dx: (t % 7) as i32 - 3 };
         let sent = predictor.local_tick(cmd).map(|m| match m {
-            ClientMsg::Input { seq, command, .. } => (seq, command),
+            ClientMsg::Input { seq, command, .. } => (seq, command.command),
             _ => unreachable!(),
         });
         if let Some((_, command)) = sent {
@@ -143,6 +143,7 @@ fn play(prediction: Prediction, storm: bool, ticks: u64, budget: Option<f64>) ->
         }
         let state = StateMsg {
             ack: acked,
+            asked: 0,
             queued: 0,
             buffered_ms: 4.0,
             travel: Travel::default(),
@@ -246,6 +247,7 @@ fn a_deep_queue_on_the_server_makes_the_client_back_off_at_once() {
     let snapshot = Partition::<Test>::new(1).snapshot().into_bytes();
     let state = |queued| StateMsg {
         ack: 1,
+        asked: 0,
         queued,
         buffered_ms: 10.0,
         travel: Travel::default(),
@@ -272,6 +274,7 @@ fn state_of(server: &Partition<Test>, ack: u32) -> StateMsg {
     server.world().signals().encode(&mut signals);
     StateMsg {
         ack,
+        asked: 0,
         queued: 0,
         buffered_ms: 4.0,
         travel: Travel::default(),
@@ -288,7 +291,7 @@ fn signals_are_never_compared_and_each_is_shown_once() {
     let schema = server.world().schema().clone();
     let mut shown = Vec::new();
     for t in 0..120u64 {
-        let ClientMsg::Input { seq, command, .. } = predictor.local_tick(Cmd { dx: 1 }).unwrap() else {
+        let ClientMsg::Input { seq, command: Sent { command, .. }, .. } = predictor.local_tick(Cmd { dx: 1 }).unwrap() else {
             unreachable!()
         };
         let mut input = TickInput::new(server.tick());
@@ -337,7 +340,7 @@ fn a_replay_shows_again_nothing_it_predicted() {
     // Three ticks predicted before the server applies any.
     let sent: Vec<(u32, Cmd)> = (0..3)
         .map(|_| match predictor.local_tick(Cmd { dx: 2 }).unwrap() {
-            ClientMsg::Input { seq, command, .. } => (seq, command),
+            ClientMsg::Input { seq, command, .. } => (seq, command.command),
             _ => unreachable!(),
         })
         .collect();
@@ -452,7 +455,7 @@ fn a_replay_into_the_storage_it_had_is_a_replay_on_a_fresh_copy() {
     for t in 0..900u64 {
         let cmd = Cmd { dx: (t % 5) as i32 - 2 };
         let sent = predictor.local_tick(cmd).map(|m| match m {
-            ClientMsg::Input { seq, command, .. } => (seq, command),
+            ClientMsg::Input { seq, command, .. } => (seq, command.command),
             _ => unreachable!(),
         });
         if let Some((_, command)) = sent {
@@ -513,6 +516,7 @@ fn a_replay_into_the_storage_it_had_is_a_replay_on_a_fresh_copy() {
 fn state_of_churn(server: &Partition<Churn>, ack: u32) -> StateMsg {
     StateMsg {
         ack,
+        asked: 0,
         queued: 0,
         buffered_ms: 4.0,
         travel: Travel::default(),
@@ -553,7 +557,7 @@ fn step_server(server: &mut Partition<Test>, command: Option<Cmd>) {
 
 fn sent(message: ClientMsg<Cmd>) -> (u32, Cmd) {
     match message {
-        ClientMsg::Input { seq, command, .. } => (seq, command),
+        ClientMsg::Input { seq, command, .. } => (seq, command.command),
         _ => unreachable!(),
     }
 }
