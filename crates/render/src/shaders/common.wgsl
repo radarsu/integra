@@ -162,6 +162,9 @@ struct Scene {
 @group(0) @binding(0) var<uniform> view: View;
 @group(0) @binding(1) var<uniform> scene: Scene;
 @group(0) @binding(3) var shadow_sampler: sampler_comparison;
+// What is read rather than worked out (baked.rs): the noise lattice, then the leaf cards' shapes.
+@group(0) @binding(17) var baked_maps: texture_2d_array<f32>;
+@group(0) @binding(18) var baked_sampler: sampler;
 
 // ---- HDR storage ------------------------------------------------------------------------------
 // The scene target holds c / (1 + max(c)): the multisample resolve then averages bounded values,
@@ -226,10 +229,11 @@ fn noise_d(p: vec2<f32>) -> vec3<f32> {
     let f = p - cell;
     let u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
     let du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
-    let a = hash2(i);
-    let b = hash2(i + vec2<i32>(1, 0));
-    let c = hash2(i + vec2<i32>(0, 1));
-    let d = hash2(i + vec2<i32>(1, 1));
+    let corners = lattice(i);
+    let a = corners.x;
+    let b = corners.y;
+    let c = corners.z;
+    let d = corners.w;
     let k1 = b - a;
     let k2 = c - a;
     let k4 = a - b - c + d;
@@ -240,6 +244,13 @@ fn noise_d(p: vec2<f32>) -> vec3<f32> {
 
 fn noise(p: vec2<f32>) -> f32 {
     return noise_d(p).x;
+}
+
+// How large an output pixel is beside a pixel of what is drawn: 1, or under temporal anti-aliasing the
+// render scale (`view.wind.w`, temporal.rs), whose history resolves detail finer than one frame's
+// pixels. Procedural surfaces are filtered by it, and textures biased by its logarithm.
+fn output_pixel() -> f32 {
+    return exp2(view.wind.w);
 }
 
 // Fractal sum of `octaves` (each half the size, rotated) with its gradient. Octaves finer than
@@ -276,6 +287,12 @@ fn fbm(p: vec2<f32>, octaves: i32) -> f32 {
     return sum;
 }
 
+// `fbm` as a pixel `footprint` across sees it (in units of `p`): what is too fine for it fades to the
+// mean, and is not worked out.
+fn fbm_seen(p: vec2<f32>, octaves: i32, footprint: f32) -> f32 {
+    return fbm_d(p, octaves, footprint).x;
+}
+
 // Cells (stones, pebbles): the nearest cell's centre and random id, and how far the point is from
 // the border with the next cell.
 struct Cell {
@@ -297,13 +314,14 @@ fn cells(p: vec2<f32>) -> Cell {
         for (var i = -1; i <= 1; i = i + 1) {
             let o = vec2<f32>(f32(i), f32(j));
             let k = vec2<i32>(cell + o);
-            let centre = o + vec2<f32>(hash2(k), hash2(k + vec2<i32>(91, 37))) * 0.8 + 0.1;
+            let site = cell_site(k);
+            let centre = o + site.xy * 0.8 + 0.1;
             let d = length(centre - f);
             if (d < nearest) {
                 second = nearest;
                 nearest = d;
                 out.offset = centre - f;
-                out.id = hash2(k + vec2<i32>(13, 71));
+                out.id = site.z;
             } else if (d < second) {
                 second = d;
             }
@@ -454,7 +472,6 @@ fn gradient_sky(d: vec3<f32>, disc: bool) -> vec3<f32> {
 fn flash_light() -> vec3<f32> {
     return vec3<f32>(0.78, 0.84, 1.0) * (scene.weather2.x * 2.6);
 }
-
 
 fn sh_irradiance(n: vec3<f32>) -> vec3<f32> {
     let c = scene.sh;
@@ -704,6 +721,14 @@ fn relief_cosine(shading: f32, geometric: f32) -> f32 {
 }
 
 // Light arriving from direction `l` with irradiance `radiance` (already shadowed: `shadow`).
+// Whether light along `l` gives `s` nothing: from behind it, on a surface that neither lets light
+// through nor shines past its edge (skin, hair, a coat). Asked before a local light is worked out: a
+// wall's pixels have every lamp of the rooms behind it within reach.
+fn unlit_from(s: Surface, l: vec3<f32>) -> bool {
+    return relief_cosine(dot(s.n, l), dot(s.geometric, l)) <= 0.0
+        && s.subsurface <= 0.0 && s.anisotropy <= 0.0 && s.coat <= 0.0;
+}
+
 fn direct_light(s: Surface, v: vec3<f32>, l: vec3<f32>, radiance: vec3<f32>, shadow: f32) -> vec3<f32> {
     let n = s.n;
     let n_l_raw = dot(n, l);
@@ -1316,7 +1341,6 @@ fn prepass_output(n: vec3<f32>, world: vec3<f32>) -> vec4<f32> {
 
 const SNOW_ALBEDO: vec3<f32> = vec3<f32>(0.83, 0.87, 0.93);
 
-
 // `shelter_open` for a surface facing `n`: judged a little out in front of it (a wall's face by
 // the open air beside it, not by its own top) and above it.
 fn sky_exposure(world: vec3<f32>, n: vec3<f32>) -> f32 {
@@ -1339,7 +1363,6 @@ fn rain_rings(p: vec2<f32>, t: f32) -> vec2<f32> {
     }
     return slope;
 }
-
 
 // What rain does to something that moves through it (a body, its clothes, its hair): soaked
 // darker where `porous`, glossier, as far as it is out in it. No pools and no snow: those lie on

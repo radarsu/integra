@@ -484,4 +484,5 @@ Holding the line:
 
 - [performance-guards.md](docs/architecture/performance-guards.md): the arenas against Bevy, three.js and PlayCanvas, guards and budgets
 - [faults.md](docs/architecture/faults.md): planted faults, one line each, switched on at run time, that some test must catch (`scripts/faults.py`)
+- [lit-arena.md](docs/architecture/lit-arena.md): one lit town drawn by integra, Bevy, Godot and Unreal, and what could not be matched
 - [not-yet.md](docs/architecture/not-yet.md): what the engine deliberately leaves out for now

@@ -51,7 +51,8 @@ impl Renderer {
         // An unchanged retained scene is not drawn again: its HDR image is composited as it is.
         let key = self.scene_key(frame);
         // (Not on the Flat path: what it drew straight to the output is gone.)
-        let reuse = key.is_some() && self.scene_key == key && !self.pipelines.want.flat;
+        // (Nor under temporal anti-aliasing, whose samples move every frame.)
+        let reuse = key.is_some() && self.scene_key == key && !self.pipelines.want.flat && plan.temporal.is_none();
         self.scene_key = key;
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         self.profiler.begin();
@@ -60,6 +61,7 @@ impl Renderer {
         } else {
             self.encode(&mut encoder, &plan, &view, format, true);
             self.clouds_drawn(&plan);
+            self.temporal_drawn(&plan);
         }
         self.encode_ui(&mut encoder, &surface_view, self.format, frame.ui.as_ref());
         self.profiler.mark("finish");
@@ -107,6 +109,7 @@ impl Renderer {
         self.profiler.begin();
         self.encode(&mut encoder, &plan, &view, IMAGE_FORMAT, true);
         self.clouds_drawn(&plan);
+        self.temporal_drawn(&plan);
         // The picture's layers (`layers`): the world as it is now, and the UI alone over
         // transparent.
         if let Some(ui) = self.encode_world_layer(&mut encoder, &texture) {
@@ -142,6 +145,13 @@ impl Renderer {
     /// (clouds.rs).
     pub(crate) fn clouds_drawn(&mut self, plan: &Plan) {
         if let (Some(work), Some(targets)) = (&plan.clouds, &mut self.targets.clouds) {
+            targets.drawn(work);
+        }
+    }
+
+    /// The frame `plan` was encoded: its resolved picture is the next frame's history (temporal.rs).
+    pub(crate) fn temporal_drawn(&mut self, plan: &Plan) {
+        if let (Some(work), Some(targets)) = (&plan.temporal, &mut self.targets.temporal) {
             targets.drawn(work);
         }
     }
@@ -568,6 +578,8 @@ impl Renderer {
         if let (true, true, Some(skin)) = (plan.skin, self.pipelines.want.skin, &self.skin) {
             skin.encode(encoder, &self.profiler);
         }
+        // What the camera's move uncovered of the map's ground baked (`ground_cache`).
+        self.encode_ground(encoder);
         // The VFX's emitters expanded on the GPU (`vfx_emit`), before anything draws a sprite.
         self.vfx.encode_emitters(encoder, &self.profiler);
 
@@ -802,7 +814,7 @@ impl Renderer {
         // (`distortion`) end the last of them before the guides. The tags pass (`tags`) reads
         // the depth the last of them leaves.
         {
-            let later = plan.water || plan.distort || plan.half.is_some();
+            let later = plan.water || plan.distort || plan.half.is_some() || plan.temporal.is_some();
             let kept_depth = kept(later || plan.tags);
             let kept = kept(later);
             let into = if direct { target } else { &t.hdr.view };
@@ -897,6 +909,9 @@ impl Renderer {
         if plan.water {
             self.encode_water(encoder, plan);
         }
+        if plan.temporal.is_some() {
+            self.encode_over(encoder, plan);
+        }
         if let Some(cut) = plan.half {
             self.encode_half(encoder, plan, cut, if direct { target } else { &t.hdr.view });
         }
@@ -909,16 +924,33 @@ impl Renderer {
             self.encode_tags(encoder, plan);
         }
 
+        // The frame resolved with the history at the output's size (`temporal`): what the eye,
+        // bloom and the composite read from here on.
+        let resolved = match (&plan.temporal, &t.temporal) {
+            (Some(work), Some(targets)) => {
+                self.encode_temporal(encoder, plan, work, targets);
+                Some((work.into, targets))
+            }
+            _ => None,
+        };
+
         // The eye meters the scene and adapts (`High`): bloom's knee and the composite read it.
         if let (Some(lens), Some(work)) = (&self.lens, plan.lens) {
-            lens.encode(encoder, &self.profiler, self.render_size(), work);
+            match resolved {
+                Some((into, _)) => lens.encode(encoder, &self.profiler, (self.width, self.height), work, into),
+                None => lens.encode(encoder, &self.profiler, self.render_size(), work, 0),
+            }
         }
 
         // 4. Bloom.
         if let (true, Some(first), Some(down), Some(up)) = (plan.bloom, &p.bloom_first, &p.bloom_down, &p.bloom_up) {
             for (i, level) in t.bloom_down.iter().enumerate() {
                 let pipeline = if i == 0 { first } else { down };
-                self.fullscreen(encoder, "bloom down", &level.view, pipeline, &t.bloom_down_groups[i]);
+                let group = match resolved {
+                    Some((into, targets)) if i == 0 => &targets.bloom_first[into],
+                    _ => &t.bloom_down_groups[i],
+                };
+                self.fullscreen(encoder, "bloom down", &level.view, pipeline, group);
             }
             for i in (0..t.bloom_up.len()).rev() {
                 self.fullscreen(encoder, "bloom up", &t.bloom_up[i].view, up, &t.bloom_up_groups[i]);
@@ -943,6 +975,16 @@ impl Renderer {
     /// with distortions (`encode_distortion`), the guides go after them.
     pub(crate) fn draw_over_water(&self, pass: &mut wgpu::RenderPass<'_>, plan: &Plan) {
         self.draw_glass(pass);
+        // Under temporal anti-aliasing the rest goes in a pass of its own, after the scene so far is
+        // copied (`encode_over`).
+        if plan.temporal.is_none() {
+            self.draw_over(pass, plan);
+        }
+    }
+
+    /// The light that writes no depth, over the water and the glass: every soft sprite back to
+    /// front, the weather, the guides (but where `draw_over_water` says they go elsewhere).
+    pub(crate) fn draw_over(&self, pass: &mut wgpu::RenderPass<'_>, plan: &Plan) {
         if let Some(cut) = plan.half {
             self.draw_runs(pass, &self.soft_order.runs[..cut], true);
             return;
@@ -1127,7 +1169,7 @@ impl Renderer {
                 view: &t.depth,
                 depth_ops: Some(wgpu::Operations {
                     load: wgpu::LoadOp::Load,
-                    store: kept(plan.distort || plan.half.is_some() || plan.tags),
+                    store: kept(plan.distort || plan.half.is_some() || plan.tags || plan.temporal.is_some()),
                 }),
                 stencil_ops: None,
             }),
@@ -1253,7 +1295,10 @@ impl Renderer {
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &t.depth,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: kept(plan.distort || plan.tags) }),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: kept(plan.distort || plan.tags || plan.temporal.is_some()),
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: stamp.as_ref().map(timing::Stamp::render),
@@ -1315,7 +1360,10 @@ impl Renderer {
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &t.depth,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: kept(plan.tags) }),
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: kept(plan.tags || plan.temporal.is_some()),
+                }),
                 stencil_ops: None,
             }),
             timestamp_writes: stamp.as_ref().map(timing::Stamp::render),
@@ -1341,15 +1389,22 @@ impl Renderer {
         upscale: bool,
     ) {
         // Under a render scale the composite goes into the picture upscaled; without one it draws
-        // straight into `target`, sampling the scene at whatever size it was drawn.
-        let scaled = self.targets.scaled.as_ref().filter(|_| upscale && self.pipelines.upscale.is_some());
+        // straight into `target`, sampling the scene at whatever size it was drawn. Resolved
+        // temporally, the picture is at the output's size already.
+        let resolved = plan.temporal.as_ref().zip(self.targets.temporal.as_ref());
+        let scaled = self
+            .targets
+            .scaled
+            .as_ref()
+            .filter(|_| upscale && self.pipelines.upscale.is_some() && resolved.is_none());
         let (into, into_format) = match scaled {
             Some(scaled) => (&scaled.low.view, SCALED_FORMAT),
             None => (target, format),
         };
         let composite = &self.pipelines.composite[&into_format];
-        let group = match (&self.targets.dof, plan.dof) {
-            (Some((_, _, composite)), true) => composite,
+        let group = match (&self.targets.dof, plan.dof, resolved) {
+            (_, _, Some((work, targets))) => &targets.composite[work.into],
+            (Some((_, _, composite)), true, _) => composite,
             _ => &self.targets.composite_group,
         };
         self.fullscreen(

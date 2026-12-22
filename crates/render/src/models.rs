@@ -766,6 +766,7 @@ impl Renderer {
             shadow: &self.shadow_atlas.view,
             shadow_sampler: &self.shadow_sampler,
             linear_sampler: &self.linear_sampler,
+            baked: &self.baked,
             burns: &self.burns.view,
             shelter: &self.shelter.view,
             air: self.air.as_ref(),
@@ -774,6 +775,7 @@ impl Renderer {
             indirect: self.indirect.gpu.as_ref(),
             lights: self.local.gpu.as_ref(),
             water: self.water.as_ref(),
+            temporal: None,
             scene_format,
             view_b: (&self.pipelines.view_b, self.pipelines.want.variant(self.caps.tier)),
         };

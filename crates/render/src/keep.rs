@@ -18,6 +18,7 @@
 //! - placement sets, box sets, blade fields, decals, probes (as lit) and weatherings: what they
 //!   keep on the CPU anyway (their stored order, their clusters, their tables), and blade fields
 //!   their blades as packed;
+//! - the maps' grounds, baked again (ground_cache.rs);
 //! - the VFX library but its layers.
 //!
 //! What it does not keep is texture data decoded from files the caller can have again, the bulk of
@@ -46,7 +47,7 @@ impl Renderer {
     /// anything is uploaded to it. What was not kept is lost (see [`Renderer::restores`]).
     pub fn take_over(&mut self, lost: Renderer) {
         assert!(self.models.is_empty(), "a renderer takes over before anything is uploaded to it");
-        if lost.leaf_cards_ready {
+        if lost.baked.leaves {
             self.ensure_leaf_cards();
         }
         let Renderer {
@@ -61,9 +62,11 @@ impl Renderer {
             weatherings,
             vfx,
             restores,
+            ground_cache,
             mut rebake,
             ..
         } = lost;
+        self.take_over_lands(ground_cache);
         self.models = kept_models.iter().map(|source| source.as_ref().map(|s| self.make_model(s))).collect();
         drop(models);
         self.kept_models = kept_models;

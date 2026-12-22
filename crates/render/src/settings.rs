@@ -60,6 +60,11 @@ pub struct Settings {
     /// so every hidden leaf would be lit and thrown away. The picture is the same either way.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub depth_first: bool,
+    /// The map's ground shaded once into windows round the eye and read from there, except close by
+    /// ([`Renderer::upload_land`], ground_cache.rs: about 150 MB). `High` only, never on the Flat path;
+    /// stills shade it all.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub ground_cache: bool,
     /// Contact shadows: a short march towards the sun through the prepass's depth, so what is
     /// too small or too near its receiver for the shadow maps (set dressing, eaves, a foot on the
     /// ground) still grounds itself (`High` only; needs `shadows` and float targets).
@@ -82,7 +87,17 @@ pub struct Settings {
     pub render_scale: f32,
     /// How strongly a picture drawn at another resolution is sharpened (0 none, 1 the most). At
     /// 0 a smaller picture is stretched by the composite's own sampling: no upscale, no sharpen.
+    /// Under [`Settings::temporal`] the resolve upscales and nothing is sharpened.
     pub sharpen: f32,
+    /// Temporal anti-aliasing and upscaling (`temporal.rs`): the scene drawn at the render scale
+    /// without multisampling, its sample moved within the pixel every frame, and each frame
+    /// blended at the output's size into what the frames before it left there, reprojected by
+    /// depth and the camera's move (and by their own motion, what moves by itself). `High` only,
+    /// with float targets, never on the Flat path: elsewhere multisampling stands in for it (on a
+    /// device that cannot draw it, at a render scale of 1 at least).
+    /// Stills ([`Renderer::render_image`]) and insets draw as without it. On, multisampling is
+    /// off.
+    pub temporal: bool,
     /// The eye adapts to the scene (see [`Lens::exposure`]). Kept as asked; only `High` meters,
     /// so elsewhere it changes nothing.
     pub auto_exposure: bool,
@@ -179,6 +194,7 @@ impl Default for Settings {
             vfx_compute: true,
             packed_vertices: true,
             depth_first: true,
+            ground_cache: true,
             contact_shadows: true,
             ambient_occlusion: true,
             occlusion_culling: true,
@@ -188,6 +204,7 @@ impl Default for Settings {
             volumetrics: Volumetrics::Full,
             render_scale: 1.0,
             sharpen: DEFAULT_SHARPEN,
+            temporal: false,
             auto_exposure: true,
             tone_mapping: ToneMapping::AgX,
             lamp_distance: DEFAULT_LAMP_DISTANCE,
@@ -223,6 +240,7 @@ pub const SWITCHES: &[&str] = &[
     "cloud_reuse",
     "packed_vertices",
     "depth_first",
+    "ground_cache",
 ];
 
 impl Settings {
@@ -247,6 +265,7 @@ impl Settings {
                 "cloud_reuse" => self.cloud_reuse = on,
                 "packed_vertices" => self.packed_vertices = on,
                 "depth_first" => self.depth_first = on,
+                "ground_cache" => self.ground_cache = on,
                 _ => {}
             }
         }
@@ -264,6 +283,7 @@ impl Settings {
             cloud_reuse: other.cloud_reuse,
             packed_vertices: other.packed_vertices,
             depth_first: other.depth_first,
+            ground_cache: other.ground_cache,
             ..self
         }
     }
@@ -282,6 +302,7 @@ impl Settings {
             "cloud_reuse" => self.cloud_reuse,
             "packed_vertices" => self.packed_vertices,
             "depth_first" => self.depth_first,
+            "ground_cache" => self.ground_cache,
             _ => unreachable!("not a switch: {name}"),
         }
     }
@@ -299,6 +320,7 @@ impl Settings {
         self.occlusion_culling &= high;
         self.compute_skinning &= high;
         self.vfx_compute &= high;
+        self.ground_cache &= high && !self.flat;
         self.probes &= high;
         // Tooling, written for `High` only (tags.wgsl is in no `Fallback` module).
         self.tags &= high;
@@ -309,6 +331,16 @@ impl Settings {
             self.reflections = Reflections::Off;
         }
         self.cloud_reuse &= high && caps.float && !self.flat && self.clouds == CloudDetail::Marched;
+        // Where temporal anti-aliasing is drawn each frame is one sample a pixel (the history
+        // resolves the edges); where it cannot be, multisampling stands in for it, and where the
+        // device cannot draw it at all, at the output's size at least: the render scale it was
+        // given is what its resolve upscales from, which a spatial upscale draws far blurrier.
+        let temporal = self.temporal && high && caps.float && !self.flat;
+        if self.temporal && !(high && caps.float) {
+            self.render_scale = self.render_scale.max(1.0);
+        }
+        self.msaa = (self.msaa || self.temporal) && caps.msaa4 && !temporal;
+        self.temporal = temporal;
         self.shadow_resolution = self.shadow_resolution.clamp(256, max_dimension / 2);
         self.image_samples = self.image_samples.clamp(1, 64);
         if !high {
@@ -356,7 +388,7 @@ impl Settings {
             // Whatever the render scale (which changes at once, Auto's dynamic resolution): it
             // only sizes their targets.
             // (A Flat still is one sample, composited straight into the image.)
-            scaled: self.sharpen > 0.0 || (image && !self.flat),
+            scaled: (self.sharpen > 0.0 && !self.temporal) || (image && !self.flat),
             strands: self.strands > 0.0,
             weather: world && self.weather > 0.0,
             reflections: self.reflections != Reflections::Off,
@@ -457,5 +489,22 @@ mod tests {
         assert_eq!(read, measured.switched_as(&Settings::default()), "read back, every switch on");
         let some: Settings = serde_json::from_str(r#"{"msaa": false, "reflections": "half"}"#).expect("read");
         assert_eq!(some, Settings { msaa: false, reflections: Reflections::Half, ..Settings::default() });
+    }
+
+    /// Temporal anti-aliasing where it cannot be drawn: multisampling instead, and on a device
+    /// that cannot draw it at all, not below the output's size (its render scale is the resolve's).
+    #[test]
+    fn temporal_stands_down_to_multisampling_where_it_cannot_be_drawn() {
+        let asked = Settings { temporal: true, msaa: false, render_scale: 0.67, ..Settings::default() };
+        let high = Capabilities { tier: Tier::High, hdr: wgpu::TextureFormat::Rgba16Float, float: true, msaa4: true };
+        let fallback = Capabilities { tier: Tier::Fallback, ..high };
+        let on = asked.clamped(high, 8192);
+        assert_eq!((on.temporal, on.msaa, on.render_scale), (true, false, 0.67));
+        let flat = Settings { flat: true, ..asked }.clamped(high, 8192);
+        assert_eq!((flat.temporal, flat.msaa, flat.render_scale), (false, true, 0.67));
+        let webgl = asked.clamped(fallback, 8192);
+        assert_eq!((webgl.temporal, webgl.msaa, webgl.render_scale), (false, true, 1.0));
+        let larger = Settings { render_scale: 1.25, ..asked }.clamped(fallback, 8192);
+        assert_eq!(larger.render_scale, 1.25);
     }
 }

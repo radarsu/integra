@@ -89,6 +89,9 @@ pub(crate) struct Plan {
     /// An inset's picture (`inset`): the scene cleared to nothing, no sky, its cover kept as the
     /// picture's alpha.
     pub(crate) transparent: bool,
+    /// The scene resolved into the history at the output's size (`temporal`): what the eye, bloom
+    /// and the composite read.
+    pub(crate) temporal: Option<temporal::TemporalWork>,
 }
 
 /// Exact dependencies of an unchanged retained scene. Time is included in the uniforms;
@@ -173,9 +176,17 @@ impl Renderer {
         self.rebake_some();
         self.shelter_for(&frame.weather);
         let camera = &frame.camera;
+        self.plan_ground(camera.eye, still);
         let lighting = &frame.lighting;
         let (render_w, render_h) = self.render_size();
         let (w, h) = (render_w as f32, render_h as f32);
+        // Under temporal anti-aliasing each frame's sample moves within its pixel (`temporal`); a
+        // still takes its own and leaves the history as it was.
+        let temporal_on = !still && self.targets.temporal.is_some();
+        let jitter = match &self.targets.temporal {
+            Some(targets) if temporal_on => targets.jitter((render_w, render_h), (self.width, self.height)),
+            _ => jitter,
+        };
         let aspect = w / h;
         let CameraAxes { forward, right, up } = camera.axes();
         let view = Mat4::look_at(camera.eye, camera.target, up);
@@ -195,8 +206,15 @@ impl Renderer {
             viewport: [w, h, outline, tan_half],
             subject: camera.subject(),
             // y, z: the view depth of a depth `d` is y / (d + z), from the projection itself (so
-            // whatever convention the depth keeps).
-            wind: [1.0, projection.0[3][2], projection.0[2][2], 0.0],
+            // whatever convention the depth keeps). w: the level-of-detail bias textures are sampled
+            // at, and the procedural surfaces' footprints scaled by its power of two: under temporal
+            // anti-aliasing the output's pixels', not the scene's (`temporal`).
+            wind: [
+                1.0,
+                projection.0[3][2],
+                projection.0[2][2],
+                if temporal_on { (w / self.width as f32).log2() } else { 0.0 },
+            ],
         };
 
         // Shadows.
@@ -436,7 +454,8 @@ impl Renderer {
         let grade = &lighting.grade;
         let bloom = self.settings.bloom && grade.bloom > 0.0;
         let balance = lighting::white_balance(grade.temperature, grade.tint);
-        let scaled = self.targets.scaled.is_some();
+        // (Resolved temporally, the picture is at the output's size already.)
+        let scaled = self.targets.scaled.is_some() && !temporal_on;
         let accumulating = still && self.targets.accumulation.is_some();
         // Under a render scale the composite goes into the display-encoded picture upscaled;
         // jittered samples of a still accumulate linear light, and their copy goes there.
@@ -766,6 +785,11 @@ impl Renderer {
         // While the tags pass is drawn: each slot's tag, and the tagged slots the camera sees.
         let (mut tags, mut tagged) = (Vec::new(), Vec::new());
         let mut casting = vec![Vec::new(); cascades.len()];
+        // Under temporal anti-aliasing, per slot: which model it is a frame later (the model and
+        // its order among the frame's instances of it) and whether its motion is drawn (seen,
+        // solid): `temporal::Moved`.
+        let mut motion = Vec::new();
+        let mut order: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
         // Per cascade, the texels its models reach (what moves in it, `shadow_cache.rs`).
         let mut moving: Vec<Option<[u32; 4]>> = vec![None; cascades.len()];
         // The pixels a picture is resolved to: the render's, finer by the bias its surface maps
@@ -774,6 +798,13 @@ impl Renderer {
         let mut rebind = false;
         for (index, instance) in frame.models.iter().enumerate() {
             let Some(Some(model)) = self.models.get_mut(instance.model.0) else { continue };
+            let nth = if temporal_on {
+                let count = order.entry(instance.model.0).or_insert(0);
+                *count += 1;
+                *count - 1
+            } else {
+                0
+            };
             let (center, radius) = transform_sphere(&instance.transform, model.center, model.radius);
             let seen = frustum.intersects_sphere(center, radius);
             // How large a metre of it is on screen, for whoever decides which of its maps' levels
@@ -794,6 +825,9 @@ impl Renderer {
             }
             let slot = instances.len() as u32;
             instances.push(instance);
+            if temporal_on {
+                motion.push(((instance.model.0, nth), seen && instance.dissolve <= 0.0));
+            }
             if seen {
                 main.push(slot);
             }
@@ -830,7 +864,24 @@ impl Renderer {
         let shadow_work = self.plan_shadows(&cascades, &moving, &hero_lists, still);
         let receivers = (0..cascades.len()).map(|c| receivers.rect(c)).collect();
         self.profiler.mark("prepare draws");
-        let (far, far_error) = self.upload_draws(&instances, &tags, camera.eye, tan_half, h);
+        let (far, far_error) = self.upload_draws(&instances, &tags, &motion, camera.eye, tan_half, h);
+        // The history's work, once the models whose motion is drawn are known.
+        let velocities = self.temporal.as_ref().is_some_and(|_| self.moved.upload(&self.device, &self.queue).is_some());
+        let temporal = match &mut self.targets.temporal {
+            Some(targets) if temporal_on => Some(targets.plan(
+                &self.queue,
+                temporal::Seen { view_proj, eye: camera.eye, forward, settings: self.settings },
+                temporal::FrameView {
+                    render: (render_w, render_h),
+                    output: (self.width, self.height),
+                    jitter,
+                    jittered: jittered.mul(&view),
+                    depth: [projection.0[3][2], projection.0[2][2]],
+                },
+                velocities,
+            )),
+            _ => None,
+        };
         let water = match (&self.water, &self.targets.water, &self.pipelines.water_screen) {
             (Some(passes), Some(target), Some(_))
                 if self
@@ -888,6 +939,7 @@ impl Renderer {
                 && !accumulating
                 && self.render_size() == (self.width, self.height),
             transparent: self.transparent,
+            temporal,
             shelter: shelter_list,
             rain: self.weather_count(weather.counts().0),
             snow: self.weather_count(weather.counts().1),
@@ -901,14 +953,17 @@ impl Renderer {
         if self.pipelines.rain_main.is_none() { 0 } else { (count as f32 * self.settings.weather).round() as u32 }
     }
 
-    /// The draw uniforms of `models`, one slot each, `tags` their tags (one per slot, or none):
-    /// per slot, whether its model's far level stands in for its surface, seen from `eye` through
-    /// a camera with `tan_half_fov` and `height` pixels (`integra_model::far::stands_in`), and how
-    /// far that level strays as drawn (metres; infinite where there is none).
+    /// The draw uniforms of `models`, one slot each, `tags` their tags (one per slot, or none),
+    /// `motion` which model each is a frame later and whether its motion is drawn (one per slot
+    /// under temporal anti-aliasing, else none: `temporal::Moved`): per slot, whether its model's
+    /// far level stands in for its surface, seen from `eye` through a camera with `tan_half_fov`
+    /// and `height` pixels (`integra_model::far::stands_in`), and how far that level strays as
+    /// drawn (metres; infinite where there is none).
     pub(crate) fn upload_draws(
         &mut self,
         models: &[&ModelInstance],
         tags: &[u32],
+        motion: &[((usize, u32), bool)],
         eye: [f32; 3],
         tan_half_fov: f32,
         height: f32,
@@ -923,6 +978,14 @@ impl Renderer {
         if let Some(skin) = &mut self.skin {
             skin.jobs.clear();
         }
+        // The frame before's skinned models, for this frame's motion: only while motion is wanted
+        // and every model was skinned in the compute pass.
+        let skinning = self.pipelines.want.skin && self.skin.is_some();
+        if models.is_empty() || motion.is_empty() || !skinning {
+            self.moved.forget();
+        } else {
+            self.moved.begin();
+        }
         if models.is_empty() {
             self.draw_bytes.clear();
             return (Vec::new(), Vec::new());
@@ -932,7 +995,6 @@ impl Renderer {
         self.draw_bytes.resize(models.len() * DRAW_STRIDE as usize, 0);
         // Compute skinning (skinning.rs) while its pipelines are the ones drawn with: each
         // instance's run of the skinned vertices.
-        let skinning = self.pipelines.want.skin && self.skin.is_some();
         let mut skinned = 0u64;
         for (slot, instance) in models.iter().enumerate() {
             let model = self.models[instance.model.0].as_ref().expect(UPLOADED);
@@ -984,6 +1046,11 @@ impl Renderer {
                 }
             }
             self.cloth.live.push(posed.is_some());
+            if let (true, Some(&(key, moves))) = (skinning, motion.get(slot)) {
+                let vertices = (model.vertices.size() / size_of::<ModelVertex>() as u64) as u32;
+                let at = [instance.transform[3][0], instance.transform[3][1], instance.transform[3][2]];
+                self.moved.skinned(key, slot as u32, base as u32, vertices, at, moves);
+            }
             let mut uniform = DrawUniform {
                 model: instance.transform,
                 bones: [[[0.0, 0.0, 0.0, 1.0], [0.0; 4]]; MAX_BONES],
@@ -1040,7 +1107,9 @@ impl Renderer {
         }
         self.draws.buffer.write(&self.queue, 0, &self.draw_bytes);
         if let (true, Some(skin), Some(layout)) = (skinning, &mut self.skin, &self.layouts.draw_skinned) {
-            skin.prepare(&self.device, skinned, &self.draws.buffer, layout, size_of::<DrawUniform>() as u64);
+            // The frame before's skinned vertices kept under temporal anti-aliasing (its motion).
+            let keep = self.temporal.is_some();
+            skin.prepare(&self.device, skinned, &self.draws.buffer, layout, size_of::<DrawUniform>() as u64, keep);
         }
         (far, far_error)
     }

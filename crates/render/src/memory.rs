@@ -203,6 +203,10 @@ impl Renderer {
         if let Some(lens) = &self.lens {
             lens.walk(&mut walk);
         }
+        if let Some(cache) = &self.ground_cache {
+            cache.textures().for_each(|texture| walk.texture(GpuUse::Tables, texture));
+            cache.buffers().for_each(|buffer| walk.buffer(GpuUse::Tables, buffer));
+        }
         walk.texture(GpuUse::Tables, &self.burns.texture);
         walk.view(GpuUse::Tables, &self.white);
         walk.view(GpuUse::Tables, &self.flat_normal);

@@ -8,6 +8,9 @@
 // The shapes of each kind (`leaf_cards::VARIANTS`).
 const LEAF_VARIANTS: i32 = 16;
 
+// The brightest shading a shape has: what the bake's shading is a share of.
+const LEAF_SHADE_MOST: f32 = 1.25;
+
 // The bake's layer of a card's shape: broad leaves' variants, needles', then the blade.
 fn card_layer(params: vec3<f32>) -> i32 {
     if (params.z > 1.5) {

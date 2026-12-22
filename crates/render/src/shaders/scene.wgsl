@@ -189,7 +189,8 @@ fn fs_scene(in: VertexOut) -> @location(0) vec4<f32> {
     // Derivatives first, in uniform control flow.
     let grid = grid_shade(in.world, geometric);
     let fw = fwidth(in.world);
-    let footprint = max(max(fw.x, fw.y), fw.z) + 1e-5;
+    // An output pixel's, under temporal anti-aliasing (`view.wind.w`, temporal.rs).
+    let footprint = max(max(fw.x, fw.y), fw.z) * exp2(view.wind.w) + 1e-5;
     let pattern = u32(in.surface.x + 0.5);
 
     var base = in.color * mix(1.0, grid, in.surface.w);

@@ -60,7 +60,8 @@ struct MeshOut {
     // 1 where the instance gives way to the camera's subject (the transform's w row:
     // `MeshInstance::giving_way`), else 0.
     @location(8) gives_way: f32,
-    // How hot it glows (the transform's w row: `MeshInstance::glowing`, an effect's debris), else 0.
+    // How hot it glows (the transform's w row: `MeshInstance::glowing`, an effect's debris), else 0;
+    // under 0, it is the map's ground (`MeshInstance::of_land`), which may be read from its bake.
     @location(9) glow: f32,
 };
 
@@ -475,7 +476,7 @@ struct BuiltSurface {
 fn built_surface(in: BuiltOut) -> BuiltSurface {
     let geometric = normalize(in.normal);
     let fw = fwidth(in.world);
-    let footprint = max(max(fw.x, fw.y), fw.z) + 1e-5;
+    let footprint = max(max(fw.x, fw.y), fw.z) * output_pixel() + 1e-5;
     let dressing = in.codes.x;
     let pattern = dressing & 255u;
     let rough = f32((dressing >> 8u) & 255u) / 255.0;
@@ -536,7 +537,7 @@ fn rock_layer(p: vec3<f32>, n: vec3<f32>, footprint: f32) -> Layer {
     // Beds: `s` counts them upwards; they vary in thickness and break off along their length.
     let thickness = 2.6;
     let tilt = vec2<f32>(0.07, -0.045);
-    let warp = fbm(p.xz * 0.012 + vec2<f32>(7.1, 2.3), 2) * 5.0 + fbm(p.xz * 0.05 + vec2<f32>(1.9, 8.2), 2) * 1.2;
+    let warp = fbm(p.xz * 0.012 + vec2<f32>(7.1, 2.3), 2) * 5.0 + fbm_seen(p.xz * 0.05 + vec2<f32>(1.9, 8.2), 2, footprint * 0.05) * 1.2;
     let s0 = (p.y + dot(p.xz, tilt) + warp) / thickness;
     let s = s0 + 0.32 * sin(s0 * 1.7 + 1.3);
     let ds = (1.0 + 0.32 * 1.7 * cos(s0 * 1.7 + 1.3)) / thickness;
@@ -560,7 +561,7 @@ fn rock_layer(p: vec3<f32>, n: vec3<f32>, footprint: f32) -> Layer {
     let steep = length(flat_n);
     let across = vec2<f32>(-flat_n.y, flat_n.x) / max(steep, 1e-3);
     let along = dot(p.xz, across);
-    let streak = fbm(vec2<f32>(along * 0.22, p.y * 0.03), 3);
+    let streak = fbm_seen(vec2<f32>(along * 0.22, p.y * 0.03), 3, footprint * 0.22);
     let wet = smoothstep(0.0, 0.5, streak) * smoothstep(0.3, 0.8, steep);
 
     // Warm and cool stone.
@@ -593,8 +594,8 @@ fn paving_layer(p: vec3<f32>, n: vec3<f32>, footprint: f32) -> Layer {
     let near_joint = 1.0 - smoothstep(0.6, 0.97, flags.occlusion);
     let speckle = fbm_d(p.xz * 9.0 + vec2<f32>(3.1, 7.7), 3, footprint * 9.0).x;
     let grain = fbm_d(p.xz * 34.0 + vec2<f32>(8.3, 0.6), 3, footprint * 34.0);
-    let stain = fbm(p.xz * 0.23 + vec2<f32>(6.2, 1.4), 3);
-    let trodden = fbm(p.xz * 0.11 + vec2<f32>(2.7, 9.3), 2);
+    let stain = fbm_seen(p.xz * 0.23 + vec2<f32>(6.2, 1.4), 3, footprint * 0.23);
+    let trodden = fbm_seen(p.xz * 0.11 + vec2<f32>(2.7, 9.3), 2, footprint * 0.11);
     var out: Layer;
     out.tone = flags.tone * (1.0 - 0.14 * near_joint) * (1.0 + 0.07 * speckle + 0.12 * grain.x)
         * (1.0 - 0.2 * smoothstep(0.0, 0.5, stain)) * (1.0 + 0.08 * smoothstep(0.0, 0.45, trodden));
@@ -631,7 +632,7 @@ fn soil_on(q: vec2<f32>, footprint: f32) -> Layer {
         rim = here * fade * smoothstep(0.85, 1.05, r) * (1.0 - smoothstep(1.05, 1.4, r));
     }
     let earth = fbm_d(q * 2.1, 4, footprint * 2.1);
-    let damp = fbm(q * 0.15 + vec2<f32>(4.0, 9.0), 2);
+    let damp = fbm_seen(q * 0.15 + vec2<f32>(4.0, 9.0), 2, footprint * 0.15);
     var out: Layer;
     out.tone = vec3<f32>(0.84 + 0.28 * earth.x) * mix(vec3<f32>(1.0), vec3<f32>(0.85, 0.85, 0.88), smoothstep(0.0, 0.5, damp)) * mix(1.0, stone_tone, dome);
     out.height = clamp(0.35 + 0.35 * earth.x + 0.5 * dome, 0.0, 1.0);
@@ -738,8 +739,8 @@ fn earth_on(q: vec2<f32>, footprint: f32, wear: f32) -> Layer {
     let body = fbm_d(q * 2.6, 3, footprint * 2.6);
     let blotch = fbm_d(q * 5.0 + vec2<f32>(2.9, 4.4), 3, footprint * 5.0).x;
     let grain = fbm_d(q * 45.0 + vec2<f32>(6.3, 0.8), 2, footprint * 45.0).x;
-    let mottle = fbm(q * 0.6 + vec2<f32>(3.7, 1.2), 2);
-    let damp = fbm(q * 0.16 + vec2<f32>(8.0, 2.5), 2);
+    let mottle = fbm_seen(q * 0.6 + vec2<f32>(3.7, 1.2), 2, footprint * 0.6);
+    let damp = fbm_seen(q * 0.16 + vec2<f32>(8.0, 2.5), 2, footprint * 0.16);
     let drift = smoothstep(-0.45, 0.45, noise(q * 0.5 + vec2<f32>(1.7, 6.1)));
     let fine = stones_on(q, 30.0, (0.4 + 0.4 * drift) * (0.5 + 0.5 * loose), 0.34, 0.2 + 0.2 * loose, 0.0, footprint);
     let mid = stones_on(q + vec2<f32>(0.53, 0.19), 16.0, (0.12 + 0.18 * drift) * (0.25 + 0.75 * loose), 0.3, 0.35, 0.0, footprint);
@@ -763,7 +764,7 @@ fn grass_on(q: vec2<f32>, footprint: f32) -> Layer {
     let fine = fbm_d(q * 7.0 + vec2<f32>(4.1, 9.7), 3, footprint * 7.0);
     var out: Layer;
     let v = clamp(0.5 + 0.6 * clumps.x + 0.25 * fine.x, 0.0, 1.0);
-    let field = fbm(q * 0.08 + vec2<f32>(11.0, 3.0), 3);
+    let field = fbm_seen(q * 0.08 + vec2<f32>(11.0, 3.0), 3, footprint * 0.08);
     let dry = smoothstep(0.1, 0.55, field);
     let lush = smoothstep(-0.05, -0.5, field);
     var tone = mix(vec3<f32>(0.7, 0.73, 0.7), vec3<f32>(1.1, 1.08, 0.97), v);
@@ -830,17 +831,32 @@ fn fs_ground(in: MeshOut) -> @location(0) vec4<f32> {
 // shattered piece's are where it was at rest: static_mesh/shatter.wgsl).
 fn ground_surface(in: MeshOut) -> Surface {
     let geometric = normalize(in.normal);
-    let p = in.world;
-    let footprint = max(length(fwidth(p)), 1e-4);
-    let roughness_aa = specular_aa(geometric, 0.9) - 0.9;
+    let footprint = max(length(fwidth(in.world)) * output_pixel(), 1e-4);
+    let glossed = specular_aa(geometric, 0.9) - 0.9;
+    return ground_shown(in, geometric, footprint, glossed, ground_material(in.world, geometric, in.color, in.params, footprint));
+}
 
+// What the ground is made of at a point, whatever the moment: its colour, the normal its relief
+// leans, roughness, how deep in a cavity it lies and its sheen.
+struct GroundMaterial {
+    base: vec3<f32>,
+    n: vec3<f32>,
+    roughness: f32,
+    cavity: f32,
+    sheen: f32,
+};
+
+// The ground at `p` seen by a pixel `footprint` metres across, from its mesh's normal, colour and
+// `params` there. A function of its arguments alone (no derivatives), so it can be baked
+// (land_bake.wgsl).
+fn ground_material(p: vec3<f32>, geometric: vec3<f32>, color: vec3<f32>, params: vec3<f32>, footprint: f32) -> GroundMaterial {
     // params.x: bare rock, or paving where negative (terrain `ground_params`): both are drawn
     // as the hard layer `rock`, never together. params.y likewise: soil, or packed earth where
     // negative (matter `Look::Earth`), worn smoother the further it is beyond -1.
-    let paved = in.params.x < 0.0;
-    let packed = in.params.y < 0.0;
-    let wear = clamp(-in.params.y - 1.0, 0.0, 1.0);
-    let weights = clamp(vec3<f32>(abs(in.params.xy), in.params.z), vec3<f32>(0.0), vec3<f32>(1.0));
+    let paved = params.x < 0.0;
+    let packed = params.y < 0.0;
+    let wear = clamp(-params.y - 1.0, 0.0, 1.0);
+    let weights = clamp(vec3<f32>(abs(params.xy), params.z), vec3<f32>(0.0), vec3<f32>(1.0));
     let plain_weight = max(1.0 - weights.x - weights.y - weights.z, 0.0);
     var rock: Layer;
     var soil: Layer;
@@ -897,15 +913,20 @@ fn ground_surface(in: MeshOut) -> Surface {
     }
 
     // Broad variation over tens of metres, so no two hillsides are the same colour.
-    let macro_a = fbm(p.xz * (1.0 / 31.0) + vec2<f32>(5.2, 1.3), 3);
+    let macro_a = fbm_seen(p.xz * (1.0 / 31.0) + vec2<f32>(5.2, 1.3), 3, footprint * (1.0 / 31.0));
     let macro_b = fbm(p.xz * (1.0 / 73.0) + vec2<f32>(9.1, 4.7), 2);
-    var base = in.color * tone * (1.0 + 0.14 * macro_a);
+    var base = color * tone * (1.0 + 0.14 * macro_a);
     base = mix(base, base * vec3<f32>(1.08, 1.0, 0.84), clamp(macro_b * 0.9, 0.0, 1.0));
 
-    base = max(base, vec3<f32>(0.0));
-    let decal = decals_on(base, clamp(roughness + roughness_aa, 0.0, 1.0), perturb(geometric, gradient), geometric, p, footprint);
-    var s = base_surface(decal.base, decal.n, geometric, decal.roughness, in.material.y * cavity * decal.occlusion);
-    s.sheen = sheen;
+    return GroundMaterial(max(base, vec3<f32>(0.0)), perturb(geometric, gradient), roughness, cavity, sheen);
+}
+
+// The ground's surface before the light, made of `m`: the decals lying on it now, and its roughness
+// widened by `glossed` where the mesh curves under the pixel (`specular_aa`).
+fn ground_shown(in: MeshOut, geometric: vec3<f32>, footprint: f32, glossed: f32, m: GroundMaterial) -> Surface {
+    let decal = decals_on(m.base, clamp(m.roughness + glossed, 0.0, 1.0), m.n, geometric, in.world, footprint);
+    var s = base_surface(decal.base, decal.n, geometric, decal.roughness, in.material.y * m.cavity * decal.occlusion);
+    s.sheen = m.sheen;
     s.emissive = s.emissive + decal.emit;
     return s;
 }
@@ -917,7 +938,7 @@ fn fs_bark(in: MeshOut) -> @location(0) vec4<f32> {
     let geometric = normalize(in.normal);
     // params: around and along the branch, metres.
     let uv = in.params.xy;
-    let footprint = max(length(fwidth(uv)), 1e-4);
+    let footprint = max(length(fwidth(uv)) * output_pixel(), 1e-4);
     let q = vec2<f32>(uv.x * 5.5, uv.y * 0.9);
     let body = fbm_d(q, 4, footprint * 5.5);
     // Plates between furrows that run along the branch.
@@ -983,7 +1004,7 @@ fn fs_stone(in: MeshOut) -> @location(0) vec4<f32> {
 fn stone_surface(in: MeshOut) -> Surface {
     let geometric = normalize(in.normal);
     let p = in.world;
-    let footprint = max(length(fwidth(p)), 1e-4);
+    let footprint = max(length(fwidth(p)) * output_pixel(), 1e-4);
     var blend = pow(abs(geometric), vec3<f32>(4.0));
     blend = blend / (blend.x + blend.y + blend.z);
     let rx = stone_relief(vec2<f32>(p.z, p.y), footprint);
@@ -1059,9 +1080,9 @@ fn fs_textured(in: MeshOut) -> @location(0) vec4<f32> {
     let geometric = normalize(in.normal);
     let uv = in.params.xy;
     // Sampled before any discard: derivatives need every fragment of the quad.
-    let base = textureSample(scan_base, scan_sampler, uv).rgb * in.color;
-    let t = textureSample(scan_normal, scan_sampler, uv).xyz * 2.0 - 1.0;
-    let orm = textureSample(scan_orm, scan_sampler, uv).rgb;
+    let base = textureSampleBias(scan_base, scan_sampler, uv, view.wind.w).rgb * in.color;
+    let t = textureSampleBias(scan_normal, scan_sampler, uv, view.wind.w).xyz * 2.0 - 1.0;
+    let orm = textureSampleBias(scan_orm, scan_sampler, uv, view.wind.w).rgb;
     let n = scan_normal_world(geometric, in.world, uv, t);
     return scan_shaded(in, geometric, base, n, orm);
 }
@@ -1096,12 +1117,12 @@ fn fs_layered(in: MeshOut, @location(10) layer_uv: vec2<f32>) -> @location(0) ve
     let geometric = normalize(in.normal);
     let uv = in.params.xy;
     // Sampled before any discard: derivatives need every fragment of the quad.
-    let base = textureSample(scan_base, scan_sampler, uv).rgb;
-    let t = textureSample(scan_normal, scan_sampler, uv).xyz * 2.0 - 1.0;
-    let orm = textureSample(scan_orm, scan_sampler, uv).rgb;
-    let over = textureSample(layer_base, scan_sampler, layer_uv);
-    let over_t = textureSample(layer_normal, scan_sampler, layer_uv).xyz * 2.0 - 1.0;
-    let over_orm = textureSample(layer_orm, scan_sampler, layer_uv).rgb;
+    let base = textureSampleBias(scan_base, scan_sampler, uv, view.wind.w).rgb;
+    let t = textureSampleBias(scan_normal, scan_sampler, uv, view.wind.w).xyz * 2.0 - 1.0;
+    let orm = textureSampleBias(scan_orm, scan_sampler, uv, view.wind.w).rgb;
+    let over = textureSampleBias(layer_base, scan_sampler, layer_uv, view.wind.w);
+    let over_t = textureSampleBias(layer_normal, scan_sampler, layer_uv, view.wind.w).xyz * 2.0 - 1.0;
+    let over_orm = textureSampleBias(layer_orm, scan_sampler, layer_uv, view.wind.w).rgb;
     // The two sets of coordinates may run (and turn) independently: each normal is resolved in
     // its own frame before they are blended.
     let n = scan_normal_world(geometric, in.world, uv, t);
@@ -1112,19 +1133,26 @@ fn fs_layered(in: MeshOut, @location(10) layer_uv: vec2<f32>) -> @location(0) ve
 
 // ---- foliage --------------------------------------------------------------------------------
 
-// The cards' shapes baked (leaf_cards.rs), coverage alone, each mip level traced at its own
-// texels' size: the depth-only passes' (shadows, the prepass) leaf outline, one filtered read
-// where tracing a shape costs a loop over its leaves at every texel of four cascades.
-@group(0) @binding(17) var leaf_shapes: texture_2d_array<f32>;
-@group(0) @binding(18) var leaf_sampler: sampler;
+// The cards' shapes baked (leaf_cards.rs), each mip level traced at its own texels' size: one
+// filtered read where tracing a shape costs a loop over its leaves.
 
-// How much of the card shows at this fragment, as `leaf_card(params, blur).x` traces it with
-// the pixel's size on the card for `blur`.
-fn baked_cover(params: vec3<f32>) -> f32 {
+// Where they start in the baked maps, after the noise lattice.
+const LEAF_LAYER: i32 = 2;
+// The pixel's size on a card (`foliage_leaf`) at which the bake's finest texels are as large.
+const LEAF_TEXEL: f32 = 1.4142 / 256.0;
+
+// The card at this fragment: its coverage, then its shading and its tone under it (leaf_bake.wgsl).
+fn baked_card(params: vec3<f32>) -> vec3<f32> {
     let uv = params.xy;
     // The gradients of the unwrapped coordinates: `fract` jumps nowhere inside a card, its own
     // derivatives would at a quad straddling two.
-    return textureSampleGrad(leaf_shapes, leaf_sampler, fract(uv), card_layer(params), dpdx(uv), dpdy(uv)).x;
+    return textureSampleGrad(baked_maps, baked_sampler, fract(uv), LEAF_LAYER + card_layer(params), dpdx(uv) * output_pixel(), dpdy(uv) * output_pixel()).xyz;
+}
+
+// How much of the card shows at this fragment, as `leaf_card(params, blur).x` traces it with
+// the pixel's size on the card for `blur`: the depth-only passes' (shadows, the prepass) outline.
+fn baked_cover(params: vec3<f32>) -> f32 {
+    return baked_card(params).x;
 }
 
 // How much of a card shows seen from `eye`: cards seen edge-on fade out (they would show as thin
@@ -1170,8 +1198,14 @@ fn leaf_card(params: vec3<f32>, blur: f32) -> vec3<f32> {
 // seen edge-on or stands in the way of the camera's subject: what `fs_foliage` and its
 // depth-first draw both cover, so the samples they write agree.
 fn foliage_leaf(in: MeshOut) -> vec3<f32> {
-    let blur = max(length(fwidth(in.params.xy)), 1e-4);
-    var leaf = leaf_card(in.params, blur);
+    let blur = max(length(fwidth(in.params.xy)) * output_pixel(), 1e-4);
+    // Read before the branch: its derivatives want every pixel of the quad.
+    let baked = baked_card(in.params);
+    var leaf = vec3<f32>(baked.x, vec2<f32>(baked.y * LEAF_SHADE_MOST, baked.z) / max(baked.x, 1e-3));
+    // Blades carry their own tone; a card drawn larger than the bake is traced, so it stays crisp.
+    if (in.params.z > 1.5 || blur < LEAF_TEXEL) {
+        leaf = leaf_card(in.params, blur);
+    }
     leaf.x = leaf.x * card_facing(in.world, in.params) * clear_view(in.world, in.params);
     return leaf;
 }
@@ -1335,6 +1369,8 @@ fn water_reflection(world: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
 @fragment
 fn fs_water(in: MeshOut) -> @location(0) vec4<f32> {
     let depth_below = in.params.x;
+    // (A pixel of what is drawn even under temporal anti-aliasing: ripples move, so no history holds
+    // detail finer than that.)
     let footprint = max(length(fwidth(in.world)), 1e-4);
     let calm = smoothstep(0.0, 1.2, depth_below) * 0.7 + 0.3;
     // Rain rings the water where it falls on it.

@@ -331,23 +331,33 @@ fn rock(f: Face, unit: f32, wear: f32, footprint: f32, world: vec3<f32>) -> Dres
     let q = f.plane / unit;
     let pixel = footprint / unit;
     let side = f.up == 0.0;
-    // Pieces: warped cells, so their borders wander rather than run straight.
+    // Pieces: warped cells, so their borders wander rather than run straight. Where none can be made
+    // out they, their cracks and the lips of those are not worked out, only their mean.
     let stretch = select(vec2<f32>(1.0), vec2<f32>(0.75, 1.45), side);
-    let warp = vec2<f32>(noise(q * 1.9), noise(q * 1.9 + vec2<f32>(4.1, 7.3))) * 0.1;
-    let c = cells(q * stretch + warp);
     let blocks = 1.0 - smoothstep(0.08, 0.35, pixel);
+    let apart = blocks > 0.0;
+    var c = Cell(vec2<f32>(0.0), 1.0, 0.5);
+    var open = 0.65;
+    if (apart) {
+        let warp = vec2<f32>(noise(q * 1.9), noise(q * 1.9 + vec2<f32>(4.1, 7.3))) * 0.1;
+        c = cells(q * stretch + warp);
+        open = smoothstep(-0.3, 0.2, noise(q * 0.9 + vec2<f32>(5.3, 2.1)));
+    }
     let facet = (fract(c.id * vec2<f32>(17.31, 41.73)) - 0.5) * select(0.1, 0.18, side) * blocks;
     let body = fbm_d(q * 1.6, 4, pixel * 1.6);
     // Joints: how far the point is from its block's edge, metres; the crack's half width there.
     let edge = c.border / max(stretch.y, 1.0) * unit;
-    let open = smoothstep(-0.3, 0.2, noise(q * 0.9 + vec2<f32>(5.3, 2.1)));
-    let width = (0.003 + 0.007 * (noise(q * 3.1) * 0.5 + 0.5) + 0.004 * wear) * open;
-    let crack = line_coverage(edge, width, footprint) * open;
+    var width = 0.0;
+    var crack = 0.0;
+    if (apart) {
+        width = (0.003 + 0.007 * (noise(q * 3.1) * 0.5 + 0.5) + 0.004 * wear) * open;
+        crack = line_coverage(edge, width, footprint) * open;
+    }
     // The lip is never narrower than a little of the block, so blocks still read as blocks from
     // across a course; grime gathers in a broader band along every joint (as masonry's does).
     let lip_width = max(0.025 + 0.02 * wear, unit * 0.018);
     let lip = (1.0 - smoothstep(width, width + lip_width, edge)) * open * (1.0 - smoothstep(lip_width * 0.4, lip_width * 1.6, footprint));
-    let dirt = (1.0 - smoothstep(0.0, 0.06 + unit * 0.03, edge)) * mix(0.4, 1.0, open);
+    let dirt = select(0.2, 1.0 - smoothstep(0.0, 0.06 + unit * 0.03, edge), apart) * mix(0.4, 1.0, open);
     // Micro: hairline fractures (where a fractal noise crosses zero, the distance estimated from
     // its gradient), granular relief and crystals, all in metres.
     var hair = 0.0;
@@ -362,7 +372,7 @@ fn rock(f: Face, unit: f32, wear: f32, footprint: f32, world: vec3<f32>) -> Dres
     let grain = fbm_d(f.plane * 11.0 + c.id * 31.0, 3, footprint * 11.0);
     // Tone: the block's own (fading to the mean far away), its swell, the grain and crystals,
     // clouds over metres.
-    let cloud = fbm(f.plane * 0.17 + vec2<f32>(2.9, 6.1), 3);
+    let cloud = fbm_seen(f.plane * 0.17 + vec2<f32>(2.9, 6.1), 3, footprint * 0.17);
     let own = mix(1.0, 0.9 + 0.2 * c.id, blocks);
     let hue = mix(vec3<f32>(1.0), mix(vec3<f32>(0.97, 1.0, 1.04), vec3<f32>(1.05, 1.0, 0.93), fract(c.id * 7.13)), blocks);
     var tone = vec3<f32>(own * (1.0 + 0.12 * body.x + 0.06 * grain.x + fleck(f.plane, footprint)) * (1.0 + 0.1 * cloud)) * hue;
@@ -371,14 +381,15 @@ fn rock(f: Face, unit: f32, wear: f32, footprint: f32, world: vec3<f32>) -> Dres
     // The rock beside a crack falls away into it: away from the block's middle.
     tilt = tilt - normalize(c.offset / stretch + vec2<f32>(1e-5)) * lip * 0.25;
     // Weather.
-    let lichen = smoothstep(0.3, 0.65, fbm(f.plane * 0.8 + vec2<f32>(3.3, 1.1), 3) + 0.15) * select(0.25, 1.0, f.up > 0.0) * wear;
-    let moss = smoothstep(0.25, 0.7, fbm(f.plane * 0.5 + vec2<f32>(8.1, 2.6), 3) + 0.45 * (crack + lip)) * wear * select(0.25, 1.0, f.up > 0.0);
+    let lichen = smoothstep(0.3, 0.65, fbm_seen(f.plane * 0.8 + vec2<f32>(3.3, 1.1), 3, footprint * 0.8) + 0.15) * select(0.25, 1.0, f.up > 0.0) * wear;
+    let moss = smoothstep(0.25, 0.7, fbm_seen(f.plane * 0.5 + vec2<f32>(8.1, 2.6), 3, footprint * 0.5) + 0.45 * (crack + lip)) * wear * select(0.25, 1.0, f.up > 0.0);
     if (side) {
         // Beds, banded in tone; dark streaks down the fall line where water runs.
         let layer = world.y / unit * 2.4 + body.x * 0.7;
         let band = noise(vec2<f32>(layer, f.plane.x * 0.03 / unit));
         let warm = mix(vec3<f32>(0.96, 1.0, 1.05), vec3<f32>(1.06, 1.0, 0.92), band * 0.5 + 0.5);
-        let streak = smoothstep(0.1, 0.7, noise(vec2<f32>(f.plane.x * 1.4, f.plane.y * 0.12)));
+        // (An octave of `fbm_seen` is half as strong as `noise`.)
+        let streak = smoothstep(0.1, 0.7, 2.0 * fbm_seen(vec2<f32>(f.plane.x * 1.4, f.plane.y * 0.12), 1, footprint * 1.4));
         tone = tone * (1.0 + 0.1 * band) * warm * (1.0 - 0.2 * wear * streak);
     } else if (f.up > 0.0) {
         tone = tone * 1.06;

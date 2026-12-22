@@ -90,7 +90,7 @@ fn point_lights(s: Surface, world: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
     for (var k = 0u; k < count; k = k + 1u) {
         let light = lights[light_clusters[at + k]];
         let a = light_at(light, world);
-        if (max(a.irradiance.r, max(a.irradiance.g, a.irradiance.b)) > 0.0) {
+        if (max(a.irradiance.r, max(a.irradiance.g, a.irradiance.b)) > 0.0 && !unlit_from(s, a.l)) {
             color = color + direct_light(s, v, a.l, a.irradiance, local_shadow(light, world, s.geometric));
         }
     }

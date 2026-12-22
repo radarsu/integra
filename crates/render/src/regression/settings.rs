@@ -69,7 +69,7 @@ fn features_switched_off_cost_nothing() {
     // sharpen (a still under a render scale is upscaled). Everything else is
     // as a real-time renderer has it, and frames (not stills) are drawn.
     let mut renderer = pollster::block_on(Renderer::new_prewarmed(gpu, cheap));
-    assert!(renderer.leaf_cards_ready);
+    assert!(renderer.baked.leaves);
     let renderer = &mut renderer;
     renderer.capture_errors();
     let check_off = |renderer: &Renderer| {
@@ -334,7 +334,7 @@ fn first_draw_compiles_only_bound_pipelines() {
     assert_eq!((first.pipelines, first.shader_modules), (2, 2), "{:?}", r.shader_bytes());
     assert!(r.pipelines.sky_clear.get().is_none());
     assert!(r.pipelines.mesh_clear.get().is_some());
-    assert!(!r.leaf_cards_ready);
+    assert!(!r.baked.leaves);
     let original = r.read_image().unwrap();
     let mesh = r.pipelines.mesh_clear.clone();
     r.draw(&scene).unwrap();
@@ -430,7 +430,7 @@ fn selective_prewarm_reuses_the_live_mesh_pipelines() {
     assert!(r.pipelines.bark_main.as_ref().unwrap().get().is_some());
     assert!(r.pipelines.mesh_clear.get().is_none());
     assert!(r.pipelines.foliage_main.as_ref().unwrap().get().is_none());
-    assert!(!r.leaf_cards_ready);
+    assert!(!r.baked.leaves);
     let mesh = cube_mesh(&mut r, Shading::Bark);
     let instances = [placed(0.0, 1.0, 0.0)];
     let meshes = [MeshBatch::Transient { mesh, instances: &instances }];
@@ -440,7 +440,7 @@ fn selective_prewarm_reuses_the_live_mesh_pipelines() {
     pollster::block_on(r.prewarm_mesh_shadings(&[Shading::Bark]));
     assert_eq!(warm, r.footprint());
     pollster::block_on(r.prewarm_mesh_shadings(&[Shading::Foliage]));
-    assert!(r.leaf_cards_ready);
+    assert!(r.baked.leaves);
     let depth = r.view_a.clone();
     cube_mesh(&mut r, Shading::Foliage);
     assert_eq!(depth, r.view_a);

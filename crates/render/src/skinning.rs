@@ -13,6 +13,10 @@
 //! in the vertex shader (there is no skinning to share). Strand hair keeps its own skinning (its
 //! points are not the model's vertices).
 //!
+//! Under temporal anti-aliasing (`temporal.rs`) the skinned vertices are kept a frame longer: two
+//! buffers in turn, this frame's written while the frame before's is read by the pass that draws
+//! the models' motion.
+//!
 //! `Fallback` (no compute) and the setting off skin in every pass's vertex shader
 //! (skin_vertex.wgsl), with none of this held.
 
@@ -43,12 +47,14 @@ pub(crate) struct ComputeSkin {
     /// Group 0: the draw uniform and the skinned vertices, written; group 1: a model's vertices.
     draws_layout: wgpu::BindGroupLayout,
     model_layout: wgpu::BindGroupLayout,
-    /// The skinned vertices, and how many it holds.
-    pub(crate) buffer: wgpu::Buffer,
-    capacity: u64,
-    /// The compute pass's group 0 and the model pipelines' group 1 (`Layouts::draw_skinned`),
-    /// made for the draw uniform buffer they hold.
-    groups: Option<(wgpu::Buffer, wgpu::BindGroup, wgpu::BindGroup)>,
+    /// The skinned vertices and how many each holds: this frame's, and while they are kept the
+    /// frame before's in the other ([`ComputeSkin::prepare`]).
+    buffers: Vec<(wgpu::Buffer, u64)>,
+    /// The buffer this frame writes.
+    current: usize,
+    /// Per buffer, the compute pass's group 0 and the model pipelines' group 1
+    /// (`Layouts::draw_skinned`), made for the draw uniform buffer they hold.
+    groups: Vec<Option<(wgpu::Buffer, wgpu::BindGroup, wgpu::BindGroup)>>,
     /// Per model, its vertices as the compute pass reads them.
     models: HashMap<usize, wgpu::BindGroup>,
     /// This frame's instances.
@@ -94,9 +100,9 @@ impl ComputeSkin {
             pipeline: std::cell::OnceCell::new(),
             draws_layout,
             model_layout,
-            buffer: skinned_buffer(device, capacity),
-            capacity,
-            groups: None,
+            buffers: vec![(skinned_buffer(device, capacity), capacity)],
+            current: 0,
+            groups: vec![None],
             models: HashMap::new(),
             jobs: Vec::new(),
         }
@@ -122,7 +128,8 @@ impl ComputeSkin {
     }
 
     /// Room for `vertices` skinned vertices, and the groups made for `draws` (the draw uniform
-    /// buffer) and `layout` (`Layouts::draw_skinned`).
+    /// buffer) and `layout` (`Layouts::draw_skinned`). `keep`: the frame before's skinned vertices
+    /// are kept, this frame's written into the other buffer.
     pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -130,16 +137,31 @@ impl ComputeSkin {
         draws: &wgpu::Buffer,
         layout: &wgpu::BindGroupLayout,
         draw_bytes: u64,
+        keep: bool,
     ) {
-        if vertices > self.capacity {
-            self.capacity = vertices.next_power_of_two();
-            self.buffer = skinned_buffer(device, self.capacity);
-            self.groups = None;
+        if keep {
+            if self.buffers.len() < 2 {
+                let capacity = vertices.next_power_of_two().max(1024);
+                self.buffers.push((skinned_buffer(device, capacity), capacity));
+                self.groups.push(None);
+            }
+            self.current = 1 - self.current;
+        } else {
+            self.buffers.truncate(1);
+            self.groups.truncate(1);
+            self.current = 0;
         }
-        if self.groups.as_ref().is_some_and(|(held, _, _)| held != draws) {
-            self.groups = None;
+        let i = self.current;
+        if vertices > self.buffers[i].1 {
+            let capacity = vertices.next_power_of_two();
+            self.buffers[i] = (skinned_buffer(device, capacity), capacity);
+            self.groups[i] = None;
         }
-        if self.groups.is_none() {
+        if self.groups[i].as_ref().is_some_and(|(held, _, _)| held != draws) {
+            self.groups[i] = None;
+        }
+        if self.groups[i].is_none() {
+            let buffer = &self.buffers[i].0;
             let uniform = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                 buffer: draws,
                 offset: 0,
@@ -150,7 +172,7 @@ impl ComputeSkin {
                 layout: &self.draws_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: uniform.clone() },
-                    wgpu::BindGroupEntry { binding: 1, resource: self.buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
                 ],
             });
             let render = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -158,16 +180,23 @@ impl ComputeSkin {
                 layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: uniform },
-                    wgpu::BindGroupEntry { binding: 1, resource: self.buffer.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
                 ],
             });
-            self.groups = Some((draws.clone(), compute, render));
+            self.groups[i] = Some((draws.clone(), compute, render));
         }
     }
 
     /// The model pipelines' group 1 (after [`ComputeSkin::prepare`]).
     pub(crate) fn render_group(&self) -> &wgpu::BindGroup {
-        &self.groups.as_ref().expect("skinning prepared").2
+        &self.groups[self.current].as_ref().expect("skinning prepared").2
+    }
+
+    /// The skinned vertices this frame writes, and the frame before's (while they are kept: else
+    /// this frame's again).
+    pub(crate) fn vertices(&self) -> [&wgpu::Buffer; 2] {
+        let before = self.buffers.get(1 - self.current).unwrap_or(&self.buffers[self.current]);
+        [&self.buffers[self.current].0, &before.0]
     }
 
     /// The group the compute pass reads `model`'s `vertices` through, made when first asked for.
@@ -188,7 +217,7 @@ impl ComputeSkin {
 
     /// The frame's skinning, before anything draws a model.
     pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder, profiler: &crate::timing::Profiler) {
-        let Some((_, compute, _)) = &self.groups else { return };
+        let Some((_, compute, _)) = &self.groups[self.current] else { return };
         if self.jobs.is_empty() {
             return;
         }

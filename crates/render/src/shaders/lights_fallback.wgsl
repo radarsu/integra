@@ -10,7 +10,7 @@ fn point_lights(s: Surface, world: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
             break;
         }
         let a = light_at(scene.points[i], world);
-        if (max(a.irradiance.r, max(a.irradiance.g, a.irradiance.b)) > 0.0) {
+        if (max(a.irradiance.r, max(a.irradiance.g, a.irradiance.b)) > 0.0 && !unlit_from(s, a.l)) {
             color = color + direct_light(s, v, a.l, a.irradiance, 1.0);
         }
     }

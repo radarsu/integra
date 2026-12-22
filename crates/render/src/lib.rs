@@ -64,6 +64,8 @@
 //! ```text
 //! skinning      ── (High, `Settings::compute_skinning`) every model drawn this frame skinned once
 //!                  in a compute pass; every pass below reads its skinned vertices
+//! ground        ── (High, `Settings::ground_cache`) what the camera's move uncovered of the map's
+//!                  ground worked out once, for the scene to read (`ground_cache`)
 //! shadow atlas  ── sun's cascaded shadow maps (up to 4, stable: texel-snapped spheres, the far
 //!                  ones held while the view stays in them); static casters kept in a cache of
 //!                  their own, restored where needed, moving ones drawn over them; one drawn for
@@ -97,18 +99,23 @@
 //!                  `volume`: `soft_order`; soft
 //!                  against the prepass depth), rain and snow (procedural instances, faded under
 //!                  what is overhead), (High) the distortions bending a copy of all of it
-//!                  (`distortion`), guides; 4× MSAA into a float target. The flipbooks and the
+//!                  (`distortion`), guides; 4× MSAA (or, temporally, one jittered sample a
+//!                  pixel) into a float target. The flipbooks and the
 //!                  volumes may be drawn at half resolution and laid back where the order puts them
 //!                  (`soft_half`); fog from effects is part of the volumetric light (High, `air`)
 //! tags          ── (High, `Settings::tags`: tooling) the tagged models and guides in view drawn
 //!                  where they are as near as the scene's depth, the caller's numbers into an image
 //!                  of their own (`tags`)
+//! temporal      ── (High, `Settings::temporal`) the skinned models' motion over the scene's
+//!                  depth, then the frame resolved at the output's size into the history
+//!                  (`temporal`): what follows reads the resolved picture
 //! exposure      ── (High) the HDR image metered: a luminance histogram, the eye adapting
 //! post          ── bloom (soft knee, 13-tap down, tent up, energy-conserving), depth of field
 //!                  (stills), exposure, white balance, AgX tone mapping with contrast (bright
 //!                  coloured light keeping its hue), the look (a 3D table at High), vignette,
 //!                  sRGB, dither
-//! upscale       ── (under a render scale) edge-adaptive upscale, then contrast-adaptive sharpen
+//! upscale       ── (under a render scale, not temporal) edge-adaptive upscale, then
+//!                  contrast-adaptive sharpen
 //! ```
 //!
 //! **What the lens does** (`post`): at `High` the eye adapts to the scene (exposure corrected
@@ -120,7 +127,8 @@
 //! **Render scale** ([`Settings::render_scale`]): the scene is drawn at a share of the output's
 //! resolution (below it to save GPU time, above it to supersample) and brought to it by an
 //! edge-adaptive upscale (after AMD's FSR 1 EASU) and a contrast-adaptive sharpen (after RCAS),
-//! one pass each; the UI is drawn at the output's own resolution.
+//! one pass each, or under temporal anti-aliasing by its resolve; the UI is drawn at the output's
+//! own resolution.
 //!
 //! **What a frame cost** (`timing`): per pass, GPU time from timestamp queries where the adapter
 //! has them ([`Renderer::gpu_timings`], read back a few frames later without stalling) and what
@@ -175,10 +183,13 @@
 //!
 //! **Anti-aliasing** is 4× MSAA (geometry edges, cheap on every backend, WebGL2 included) with
 //! the scene stored tone-mapped-reversibly so bright edges resolve cleanly, plus specular
-//! anti-aliasing (roughness widened by normal variance) against sparkling highlights. There is no
-//! temporal AA in real time (no ghosting in fast combat, no motion vectors for skinned meshes);
-//! [`Renderer::render_image`] instead averages several sub-pixel-jittered frames, so stills are
-//! sharp, smooth and deterministic. The sky's marched clouds (`clouds`, `High`) carry colour
+//! anti-aliasing (roughness widened by normal variance) against sparkling highlights. At `High`
+//! it may be temporal instead ([`Settings::temporal`], `temporal`): one jittered sample a pixel
+//! drawn at the render scale and resolved at the output's size against a history reprojected by
+//! depth, the camera and the skinned models' own motion, clipped to what the frame shows, with
+//! the light that writes no depth (VFX, particles, guides) taken from the frame alone.
+//! [`Renderer::render_image`] averages several sub-pixel-jittered frames either way, so stills
+//! are sharp, smooth and deterministic. The sky's marched clouds (`clouds`, `High`) carry colour
 //! history: behind everything and far away, they are reprojected by the camera's turn alone;
 //! stills march them whole. Occlusion culling may also use previous depth to predict the initial
 //! prepass, but retests against current depth and recovers exposed geometry in the same frame
@@ -237,6 +248,7 @@ mod air;
 mod atmosphere;
 /// Indirect light baked on the CPU: surfaces' occlusion and sky, irradiance probes.
 pub mod bake;
+mod baked;
 mod blades;
 mod bound;
 mod box_sets;
@@ -259,6 +271,7 @@ mod fill;
 mod frame;
 mod frustum;
 mod glance;
+mod ground_cache;
 mod gpu;
 mod guides;
 mod hair;
@@ -313,6 +326,7 @@ mod strands;
 mod tags;
 pub use crate::tags::{Coverage, TagImage, TagLayer};
 mod targets;
+mod temporal;
 mod textures;
 mod tier;
 mod timing;
@@ -395,6 +409,7 @@ pub use crate::static_mesh::{
 pub use crate::scenery::scan_levels;
 pub use crate::tier::{Tier, Variant, shaders};
 pub use crate::glance::Glance;
+pub use crate::ground_cache::{Land, LandId, LandSample};
 pub use crate::timing::{CpuTimings, FrameStats, GpuTimings, PassStats, PassTime};
 pub use crate::view_cone::ViewCone;
 pub use crate::visibility::{
@@ -619,7 +634,10 @@ pub struct Renderer {
     /// The frame's local lights, their clusters and hero shadows (lights.rs).
     local: lights::Local,
     view_a: wgpu::BindGroup,
-    leaf_cards_ready: bool,
+    /// The noise lattice and the leaf cards' shapes (baked.rs).
+    baked: baked::Baked,
+    /// What was baked of the map's ground, at `High` (ground_cache.rs).
+    ground_cache: Option<ground_cache::GroundCache>,
     shadow_atlas: Tex,
     /// What static casters wrote into the shadow maps (`Settings::shadow_cache`).
     shadow_cache: Option<shadow_cache::ShadowCache>,
@@ -632,6 +650,10 @@ pub struct Renderer {
     pub(crate) whole_cascades: bool,
     /// Compute skinning (`High`, `Settings::compute_skinning`).
     skin: Option<skinning::ComputeSkin>,
+    /// Temporal anti-aliasing's pipelines (`High`, `Settings::temporal`), and the models drawn a
+    /// frame before, whose motion it draws (`temporal`).
+    temporal: Option<temporal::TemporalGpu>,
+    moved: temporal::Moved,
     /// What is overhead, seen from above (`weather`): a depth map [`Renderer::shelter_size`]
     /// texels a side.
     shelter: Tex,
@@ -834,13 +856,9 @@ impl Renderer {
             (tier >= Tier::High).then(|| UniformBuffer::new(&device, "decals", decals::BLOCK_BYTES));
         let indirect = indirect::Indirect::new(&device, tier >= Tier::High, settings.probes);
         let local = lights::Local::new(&device, tier >= Tier::High, settings.hero_shadows > 0);
-        let view_a = leaf_cards::depth_group(
-            &device,
-            &layouts.view_a,
-            &view_buffer,
-            &scene_buffer,
-            prewarm.then_some((&queue, tier)),
-        );
+        let baked = baked::Baked::new(&device, &queue, tier, prewarm);
+        let ground_cache = layouts.land.as_ref().map(|layout| ground_cache::GroundCache::new(&device, layout));
+        let view_a = baked.depth_group(&device, &layouts.view_a, &view_buffer, &scene_buffer);
         let linear = |address: wgpu::AddressMode, aniso: u16| wgpu::SamplerDescriptor {
             address_mode_u: address,
             address_mode_v: address,
@@ -874,6 +892,7 @@ impl Renderer {
         let shelter_size = shelter_size(&settings, lean, max_dimension, false);
         let shelter = Tex::new(&device, "shelter", (shelter_size, shelter_size), SHADOW_FORMAT, 1);
         let burns = create_burns(&device);
+        let temporal = settings.temporal.then(|| temporal::TemporalGpu::new(&device, pipeline_cache.clone()));
         let targets = create_targets(
             &device,
             &layouts,
@@ -889,6 +908,7 @@ impl Renderer {
                 shadow: &shadow_atlas.view,
                 shadow_sampler: &shadow_sampler,
                 linear_sampler: &linear_sampler,
+                baked: &baked,
                 burns: &burns.view,
                 shelter: &shelter.view,
                 air: air.as_ref(),
@@ -897,6 +917,7 @@ impl Renderer {
                 indirect: indirect.gpu.as_ref(),
                 lights: local.gpu.as_ref(),
                 water: water.as_ref(),
+                temporal: temporal.as_ref(),
                 scene_format: scene_format(settings.flat, output_format, caps.hdr),
                 view_b: (&pipelines.view_b, pipelines.want.variant(tier)),
             },
@@ -909,7 +930,7 @@ impl Renderer {
             .filter(|_| pipelines.post_module.variant.lens)
             .map(|layout| post::LensGpu::new(&device, &queue, layout, pipeline_cache.clone()));
         if let Some(lens) = &mut lens {
-            lens.bind(&device, &targets.hdr.view);
+            lens.bind(&device, &targets.metered());
         }
         let profiler = timing::Profiler::new(&device, &queue, tier, settings.gpu_timing);
         let skin = settings.compute_skinning.then(|| skinning::ComputeSkin::new(&device, pipeline_cache.clone()));
@@ -996,13 +1017,16 @@ impl Renderer {
             indirect,
             local,
             view_a,
-            leaf_cards_ready: prewarm,
+            baked,
+            ground_cache,
             shadow_cache,
             held_cascades: shadow::Held::default(),
             last_cascades: Vec::new(),
             #[cfg(test)]
             whole_cascades: false,
             skin,
+            temporal,
+            moved: temporal::Moved::default(),
             shadow_atlas,
             shelter,
             shelter_size,
@@ -1087,6 +1111,15 @@ impl Renderer {
 
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// The next frame starts afresh under [`Settings::temporal`]: nothing of the frames before is
+    /// carried into it. For a camera cut the renderer would not see as one (it takes a turn of more
+    /// than `temporal::CUT_TURN` or a step of more than `temporal::CUT_STEP` in a frame for one).
+    pub fn cut(&mut self) {
+        if let Some(temporal) = &mut self.targets.temporal {
+            temporal.cut();
+        }
     }
 
     /// The size the scene is drawn at: [`Renderer::size`] under [`Settings::render_scale`].
@@ -1355,7 +1388,7 @@ impl Renderer {
         if lens != self.lens.is_some() {
             self.lens = self.layouts.lens.as_ref().filter(|_| lens).map(|layout| {
                 let mut gpu = post::LensGpu::new(&self.device, &self.queue, layout, self.pipeline_cache.clone());
-                gpu.bind(&self.device, &self.targets.hdr.view);
+                gpu.bind(&self.device, &self.targets.metered());
                 gpu
             });
         }
@@ -1416,6 +1449,10 @@ impl Renderer {
         if hero_atlas && let Some(gpu) = &mut self.local.gpu {
             gpu.set_heroes(&self.device, heroes);
         }
+        if settings.temporal != self.temporal.is_some() {
+            self.temporal = settings.temporal.then(|| temporal::TemporalGpu::new(&self.device, self.pipeline_cache.clone()));
+            self.moved.forget();
+        }
         let probes = old.probes != settings.probes;
         if probes {
             self.indirect.set_volume(&self.device, settings.probes);
@@ -1456,9 +1493,16 @@ impl Renderer {
     fn rebuild_targets(&mut self) {
         self.scene_key = None;
         let targets = self.new_targets();
-        std::mem::replace(&mut self.targets, targets).destroy();
+        let old = std::mem::replace(&mut self.targets, targets);
+        // The temporal history outlives a change of render scale (temporal.rs).
+        if let (Some(old), Some(new)) = (&old.temporal, &mut self.targets.temporal) {
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            new.carry(&mut encoder, old);
+            self.queue.submit([encoder.finish()]);
+        }
+        old.destroy();
         if let Some(lens) = &mut self.lens {
-            lens.bind(&self.device, &self.targets.hdr.view);
+            lens.bind(&self.device, &self.targets.metered());
         }
     }
 
@@ -1500,6 +1544,7 @@ impl Renderer {
             shadow: &self.shadow_atlas.view,
             shadow_sampler: &self.shadow_sampler,
             linear_sampler: &self.linear_sampler,
+            baked: &self.baked,
             burns: &self.burns.view,
             shelter: &self.shelter.view,
             air: self.air.as_ref(),
@@ -1508,6 +1553,7 @@ impl Renderer {
             indirect: self.indirect.gpu.as_ref(),
             lights: self.local.gpu.as_ref(),
             water: self.water.as_ref(),
+            temporal: self.temporal.as_ref(),
             scene_format: self.scene_format(),
             view_b: (&self.pipelines.view_b, self.pipelines.want.variant(self.caps.tier)),
         }

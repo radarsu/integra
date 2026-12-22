@@ -498,8 +498,11 @@ fn aging(e: WeatheringEntry, own: f32, seed: u32) -> Aging {
 // (xy) and how near the pixel is to an arris, 0..1 (z). Never thinner than a pixel or two, so
 // silhouettes catch the light and edges read at a glance.
 fn arris(f: Face, e: vec4<f32>, wear: f32, edges: f32, bevel: f32, footprint: f32) -> vec3<f32> {
-    let chip = vec2<f32>(noise(vec2<f32>(f.plane.y * 4.0, f.plane.x * 0.5)), noise(vec2<f32>(f.plane.x * 4.0, f.plane.y * 0.5))) * 0.5 + 0.5;
     let radius = (0.012 + 0.05 * wear) * bevel * (1.0 + 0.8 * edges);
+    if (min(min(e.x, e.y), min(e.z, e.w)) >= max(radius * 1.45, footprint * 1.5)) {
+        return vec3<f32>(0.0);
+    }
+    let chip = vec2<f32>(noise(vec2<f32>(f.plane.y * 4.0, f.plane.x * 0.5)), noise(vec2<f32>(f.plane.x * 4.0, f.plane.y * 0.5))) * 0.5 + 0.5;
     let rt = max(radius * (0.55 + 0.9 * chip.x), footprint * 1.5);
     let rb = max(radius * (0.55 + 0.9 * chip.y), footprint * 1.5);
     let dt = min(e.x, e.y);
@@ -557,14 +560,16 @@ fn weather(e: WeatheringEntry, a: Aging, base_in: vec3<f32>, f: Face, n: vec3<f3
     let fine = 1.0 - smoothstep(0.004, 0.02, footprint);
 
     // Worn arrises: paler, the coat rubbed through, rougher (and chipped along them).
-    let chips = smoothstep(-0.2, 0.5, noise(f.plane * 9.0)) * fine + (1.0 - fine) * 0.6;
-    let worn_edge = near_arris * (0.14 * wear + edges * 0.5 * chips);
-    base = base * (1.0 + worn_edge) + vec3<f32>(0.03) * near_arris * edges * chips;
-    w.roughness = w.roughness + 0.12 * near_arris * edges;
+    if (near_arris > 0.0) {
+        let chips = smoothstep(-0.2, 0.5, noise(f.plane * 9.0)) * fine + (1.0 - fine) * 0.6;
+        let worn_edge = near_arris * (0.14 * wear + edges * 0.5 * chips);
+        base = base * (1.0 + worn_edge) + vec3<f32>(0.03) * near_arris * edges * chips;
+        w.roughness = w.roughness + 0.12 * near_arris * edges;
+    }
 
     // Streaks hanging from the top edge (a sill, a beam, the eaves): runs of dirt down the face,
     // narrow and wavering, fading as they fall; on upright faces.
-    if (side && streaks > 0.0) {
+    if (side && streaks > 0.0 && below < 8.0 * (0.6 + 1.6 * streaks)) {
         let x = dot(world.xz, vec2<f32>(-n.z, n.x));
         let run = smoothstep(0.15, 0.75, noise(vec2<f32>(x * 3.1, below * 0.25 + 4.0)) * 0.6 + noise(vec2<f32>(x * 11.0, below * 0.6)) * 0.4 * fine + 0.25);
         let hang = run * exp(-below / (0.6 + 1.6 * streaks)) * smoothstep(0.0, 0.05, below);
@@ -575,7 +580,7 @@ fn weather(e: WeatheringEntry, a: Aging, base_in: vec3<f32>, f: Face, n: vec3<f3
     }
 
     // Dirt and damp from the ground: a wavering line, splashes under it, darkest at the foot.
-    if (foot > 0.0) {
+    if (foot > 0.0 && height < foot_height) {
         let line = foot_height * (0.55 + 0.3 * noise(q * 0.9 + vec2<f32>(3.1, 1.7)) + 0.15 * noise(q * 5.0) * fine);
         let k = (1.0 - smoothstep(line * 0.35, line, height)) * foot;
         let splash = smoothstep(0.3, 0.8, noise(q * 23.0 + vec2<f32>(world.y * 17.0, 0.0))) * fine * (1.0 - smoothstep(0.0, foot_height * 0.4, height));
@@ -593,16 +598,22 @@ fn weather(e: WeatheringEntry, a: Aging, base_in: vec3<f32>, f: Face, n: vec3<f3
         let where_ = up * 0.9 + select(0.0, shade * 0.55, side) + 0.35 * (1.0 - smoothstep(0.0, foot_height * 1.5, height));
         let clump = fbm(q * 0.7 + vec2<f32>(world.y * 0.4, 5.3), 3) + 0.25 * noise(q * 6.0) * (1.0 - smoothstep(0.015, 0.06, footprint));
         let moss = smoothstep(0.55, 0.9, where_ * (0.55 + 0.6 * wear) + clump * 0.8 - 0.25 + growth * 0.35) * growth;
-        let fuzz = noise(q * 140.0 + vec2<f32>(world.y * 90.0, 0.0)) * (1.0 - smoothstep(0.001, 0.006, footprint));
+        var fuzz = 0.0;
+        if (moss > 0.0 && footprint < 0.006) {
+            fuzz = noise(q * 140.0 + vec2<f32>(world.y * 90.0, 0.0)) * (1.0 - smoothstep(0.001, 0.006, footprint));
+        }
         base = mix(base, moss_color * (0.85 + 0.35 * fuzz + 0.2 * clump), moss * 0.85);
         w.roughness = w.roughness + 0.25 * moss;
         w.occlusion = w.occlusion * (1.0 - 0.15 * moss * (0.5 - 0.5 * fuzz));
         // Lichen: pale crusts in rosettes, a few centimetres across.
         // (Far away, where a rosette shrinks to a pixel or two, its average share of the face.)
-        let c = cells(q * 9.0 + vec2<f32>(world.y * 3.0, 0.0));
         let near = 1.0 - smoothstep(0.004, 0.015, footprint);
         let fp = footprint * 9.0;
-        let rosette = mix(0.06, (1.0 - smoothstep(0.2 - fp, 0.3 + fp, length(c.offset))) * step(0.62, c.id), near);
+        var rosette = 0.06;
+        if (near > 0.0 && moss < 1.0) {
+            let c = cells(q * 9.0 + vec2<f32>(world.y * 3.0, 0.0));
+            rosette = mix(0.06, (1.0 - smoothstep(0.2 - fp, 0.3 + fp, length(c.offset))) * step(0.62, c.id), near);
+        }
         let lichen = rosette * smoothstep(0.2, 0.6, where_ + 0.3) * growth * wear * (1.0 - moss);
         let crust = mix(vec3<f32>(luminance(base)) * 1.35 + vec3<f32>(0.04), moss_color * 2.2 + vec3<f32>(0.08), 0.35);
         base = mix(base, crust, lichen * 0.6);
@@ -611,11 +622,13 @@ fn weather(e: WeatheringEntry, a: Aging, base_in: vec3<f32>, f: Face, n: vec3<f3
     // Bleached by the sun: faces turned to it and up greyed and paled, drier.
     if (bleach > 0.0) {
         let sunlit = clamp(up * 0.8 + select(0.0, max(toward_sun, 0.0), side), 0.0, 1.0);
-        let blotch = 0.75 + 0.25 * fbm(q * 0.5 + vec2<f32>(2.2, 8.1), 3);
-        let k = sunlit * bleach * blotch * (0.5 + 0.5 * wear);
-        let pale = vec3<f32>(luminance(base)) * 1.3 + vec3<f32>(0.035);
-        base = mix(base, mix(base, pale, 0.75), k);
-        w.roughness = w.roughness + 0.08 * k;
+        if (sunlit > 0.0) {
+            let blotch = 0.75 + 0.25 * fbm(q * 0.5 + vec2<f32>(2.2, 8.1), 3);
+            let k = sunlit * bleach * blotch * (0.5 + 0.5 * wear);
+            let pale = vec3<f32>(luminance(base)) * 1.3 + vec3<f32>(0.035);
+            base = mix(base, mix(base, pale, 0.75), k);
+            w.roughness = w.roughness + 0.08 * k;
+        }
     }
 
     // Sand drifted against the foot: a bank whose top wavers along the wall, grained up close,

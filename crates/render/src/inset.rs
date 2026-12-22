@@ -73,8 +73,8 @@ struct Own {
 
 /// The settings an inset is drawn at, from the renderer's `settings`: its own shadow atlas of one
 /// small cascade, held by nothing; nothing that only the world uses (probes, hero shadows,
-/// occlusion culling, reflections, the clouds carried over); no bloom (around what is drawn is
-/// the page); drawn at its own size, untimed.
+/// occlusion culling, reflections, the clouds carried over, temporal anti-aliasing); no bloom
+/// (around what is drawn is the page); drawn at its own size, untimed.
 pub(crate) fn inset_settings(settings: &Settings) -> Settings {
     Settings {
         shadow_resolution: settings.shadow_resolution.min(INSET_SHADOW_TILE),
@@ -86,6 +86,8 @@ pub(crate) fn inset_settings(settings: &Settings) -> Settings {
         hero_shadows: 0,
         reflections: Reflections::Off,
         cloud_reuse: false,
+        // No history: an inset is drawn when its page asks, not frame after frame.
+        temporal: false,
         bloom: false,
         render_scale: 1.0,
         gpu_timing: false,
@@ -261,7 +263,7 @@ impl Renderer {
         if lens != self.lens.is_some() {
             self.lens = self.layouts.lens.as_ref().filter(|_| lens).map(|layout| {
                 let mut gpu = post::LensGpu::new(&self.device, &self.queue, layout, self.pipeline_cache.clone());
-                gpu.bind(&self.device, &self.targets.hdr.view);
+                gpu.bind(&self.device, &self.targets.metered());
                 gpu
             });
         }

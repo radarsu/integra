@@ -41,6 +41,10 @@ pub(crate) struct Targets {
     /// [`Settings::cloud_reuse`] is on (clouds.rs). Made anew with the rest: no history survives
     /// a resize or a change of settings.
     pub(crate) clouds: Option<clouds::CloudTargets>,
+    /// The history, the models' motion and the opaque scene's copy, while [`Settings::temporal`] is
+    /// on (temporal.rs): made anew with the rest, so no history survives a resize or a change of
+    /// settings.
+    pub(crate) temporal: Option<crate::temporal::TemporalTargets>,
     /// The scene's copy the distortions read, while [`Settings::distortion`] is on (distortion.rs).
     pub(crate) distortion: Option<crate::distortion::DistortionTarget>,
     /// The soft sprites drawn at half resolution and their depth, while
@@ -86,6 +90,7 @@ pub(crate) struct TargetInputs<'a> {
     pub(crate) shadow: &'a wgpu::TextureView,
     pub(crate) shadow_sampler: &'a wgpu::Sampler,
     pub(crate) linear_sampler: &'a wgpu::Sampler,
+    pub(crate) baked: &'a crate::baked::Baked,
     pub(crate) burns: &'a wgpu::TextureView,
     pub(crate) shelter: &'a wgpu::TextureView,
     pub(crate) air: Option<&'a air::AirTables>,
@@ -98,6 +103,8 @@ pub(crate) struct TargetInputs<'a> {
     pub(crate) lights: Option<&'a lights::Gpu>,
     /// The water's passes, at `High` with float targets.
     pub(crate) water: Option<&'a water::WaterPasses>,
+    /// Temporal anti-aliasing's layouts, while [`Settings::temporal`] is on.
+    pub(crate) temporal: Option<&'a crate::temporal::TemporalGpu>,
     /// What the scene is drawn into ([`scene_format`]).
     pub(crate) scene_format: wgpu::TextureFormat,
     /// The scene's group 0 as the installed pipelines bind it, and their variant, which says
@@ -132,7 +139,11 @@ pub(crate) fn create_targets(
     // And the volumes, which stop at it (volume.rs), and the tags pass (tags.rs).
     let volumes = layouts.volumes.as_ref().filter(|_| settings.vfx_volumes != VolumeDetail::Off);
     let tag_layouts = layouts.tags.as_ref().filter(|_| settings.tags);
-    let read = if water_on || distortion_on || half_on || volumes.is_some() || tag_layouts.is_some() {
+    // And the temporal resolve (temporal.rs), which reads its light at the scene's size and takes a
+    // copy of it before the light that writes no depth, once the pipelines drawn with are
+    // single-sampled (until a change of settings builds them, the multisampling it has is drawn).
+    let temporal_on = settings.temporal && samples == 1 && inputs.temporal.is_some();
+    let read = if water_on || distortion_on || half_on || volumes.is_some() || tag_layouts.is_some() || temporal_on {
         wgpu::TextureUsages::TEXTURE_BINDING
     } else {
         wgpu::TextureUsages::empty()
@@ -180,7 +191,11 @@ pub(crate) fn create_targets(
         "hdr",
         full,
         inputs.scene_format,
-        if water_on || distortion.is_some() { wgpu::TextureUsages::COPY_SRC } else { wgpu::TextureUsages::empty() },
+        if water_on || distortion.is_some() || temporal_on {
+            wgpu::TextureUsages::COPY_SRC
+        } else {
+            wgpu::TextureUsages::empty()
+        },
     );
     let water = match (inputs.water, &layouts.water) {
         (Some(passes), Some(layout)) if water_on => Some(passes.frame(
@@ -206,7 +221,8 @@ pub(crate) fn create_targets(
     let stand_in = Tex::new(device, "stand-in", (1, 1), wgpu::TextureFormat::Rgba8Unorm, 1);
 
     let mut bloom_down = Vec::new();
-    let mut size = half;
+    // Under temporal anti-aliasing bloom spreads the resolved picture, at the output's size.
+    let mut size = if temporal_on { (output.0.div_ceil(2).max(1), output.1.div_ceil(2).max(1)) } else { half };
     for _ in 0..if key.bloom { BLOOM_LEVELS } else { 0 } {
         bloom_down.push(Tex::new(device, "bloom down", size, post_format, 1));
         if size.0 < 8 || size.1 < 8 {
@@ -283,7 +299,7 @@ pub(crate) fn create_targets(
         let composite = post_group(&dof.view, &bloom_result.view);
         (dof, group, composite)
     });
-    let scaled = (output != full && (settings.sharpen > 0.0 || (image && !settings.flat))).then(|| {
+    let scaled = (output != full && ((settings.sharpen > 0.0 && !temporal_on) || (image && !settings.flat))).then(|| {
         let low = Tex::new(device, "scaled composite", full, SCALED_FORMAT, 1);
         let up = Tex::new(device, "upscaled", output, SCALED_FORMAT, 1);
         Scaled {
@@ -307,6 +323,14 @@ pub(crate) fn create_targets(
         .as_ref()
         .filter(|_| settings.cloud_reuse)
         .map(|[layout, march]| clouds::CloudTargets::new(device, [layout, march], inputs.linear_sampler, full));
+    let temporal = inputs.temporal.filter(|_| temporal_on).map(|gpu| {
+        let scene = crate::temporal::SceneReads { colour: &hdr.view, depth: &depth, sampler: inputs.linear_sampler };
+        let mut targets = crate::temporal::TemporalTargets::new(device, gpu, scene, inputs.scene_format, full, output);
+        // What reads the resolved picture, for each history it is written into.
+        targets.bloom_first = targets.history.iter().map(|h| post_group(&h.view, &h.view)).collect();
+        targets.composite = targets.history.iter().map(|h| post_group(&h.view, &bloom_result.view)).collect();
+        targets
+    });
     let mut textures = vec![depth_texture, hdr.texture.clone(), stand_in.texture.clone()];
     textures.extend(msaa_texture);
     textures.extend(prepass.iter().flat_map(|(c, d)| [c.texture.clone(), d.texture.clone()]));
@@ -316,11 +340,13 @@ pub(crate) fn create_targets(
     textures.extend(dof.iter().map(|(t, _, _)| t.texture.clone()));
     textures.extend(scaled.iter().flat_map(|s| [s.low.texture.clone(), s.full.texture.clone()]));
     textures.extend(clouds.iter().flat_map(clouds::CloudTargets::textures).cloned());
+    textures.extend(temporal.iter().flat_map(crate::temporal::TemporalTargets::textures).cloned());
     textures.extend(distortion.iter().flat_map(|d| [d.copy.texture.clone(), d.pushes.texture.clone()]));
     textures.extend(soft_half.iter().flat_map(|h| [h.colour.texture.clone(), h.depth.texture.clone()]));
     textures.extend(tags.iter().map(|t| t.image.texture.clone()));
     textures.extend(layers.iter().flat_map(crate::layers::Layers::textures));
     Targets {
+        temporal,
         tags,
         layers,
         clouds,
@@ -397,6 +423,7 @@ pub(crate) fn scene_group(
     .into_iter()
     .flatten()
     .collect();
+    entries.extend(inputs.baked.entries());
     if let (Some(tables), Some(frame)) = (inputs.air, air) {
         entries.extend(tables.entries(frame));
     }
@@ -438,6 +465,7 @@ pub(crate) struct TargetKey {
     pub(crate) bloom: bool,
     pub(crate) shadows: bool,
     pub(crate) cloud_reuse: bool,
+    pub(crate) temporal: bool,
     pub(crate) distortion: bool,
     pub(crate) vfx_resolution: VfxResolution,
     pub(crate) volumes: bool,
@@ -453,12 +481,13 @@ impl TargetKey {
             volumetrics: settings.volumetrics,
             reflections: settings.reflections,
             render_scale: settings.render_scale.to_bits(),
-            scaled: settings.sharpen > 0.0,
+            scaled: settings.sharpen > 0.0 && !settings.temporal,
             prepass: settings.ambient_occlusion || settings.contact_shadows || settings.occlusion_culling,
             ao: settings.ambient_occlusion || settings.contact_shadows,
             bloom: settings.bloom,
             shadows: settings.shadows,
             cloud_reuse: settings.cloud_reuse,
+            temporal: settings.temporal,
             distortion: settings.distortion,
             vfx_resolution: settings.vfx_resolution,
             volumes: settings.vfx_volumes != VolumeDetail::Off,
@@ -509,6 +538,20 @@ impl Targets {
         }
         if let Some(clouds) = &self.clouds {
             clouds.walk(walk);
+        }
+        if let Some(temporal) = &self.temporal {
+            temporal.walk(walk);
+        }
+    }
+}
+
+impl Targets {
+    /// The images the eye meters: the scene's light, or under temporal anti-aliasing each history it
+    /// is resolved into (one a frame, `TemporalWork::into`).
+    pub(crate) fn metered(&self) -> Vec<&wgpu::TextureView> {
+        match &self.temporal {
+            Some(temporal) => temporal.history.iter().map(|h| &h.view).collect(),
+            None => vec![&self.hdr.view],
         }
     }
 }

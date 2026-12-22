@@ -412,6 +412,15 @@ impl MeshInstance {
         out
     }
 
+    /// It the map's ground ([`Shading::Ground`]), standing where the samples handed to
+    /// [`Renderer::upload_land`](crate::Renderer::upload_land) have it: it may be read from what was baked of
+    /// them. Kept in the transform's w row, where debris keeps how hot it glows.
+    pub fn of_land(self) -> MeshInstance {
+        let mut out = self;
+        out.transform[2][3] = -1.0;
+        out
+    }
+
     /// It giving way to the picture's subject: where it stands in the frame's
     /// [`Clearing`](crate::Clearing) (between the camera and what the picture is of) it dissolves,
     /// most of the way, so the subject is seen through it. For what is thin and stands in the way
@@ -449,6 +458,8 @@ pub(crate) enum Layer {
 pub(crate) struct PassPipelines<'a> {
     /// Textured and layered meshes need group 1 for lighting or packed vertex decode.
     pub(crate) scan_group: bool,
+    /// The ground binds what was baked of the map's as group 1 (ground_cache.rs), at `High`.
+    pub(crate) land_group: bool,
     pub(crate) rigid: Option<&'a crate::RenderPipeline>,
     pub(crate) merged_plain: Option<&'a crate::RenderPipeline>,
     /// Whether `merged_plain` reads the positions stream alone ([`VertexLayouts::merged_plain_positions`]).
@@ -474,6 +485,7 @@ impl<'a> PassPipelines<'a> {
     /// No shading drawn.
     pub(crate) const NONE: PassPipelines<'static> = PassPipelines {
         scan_group: false,
+        land_group: false,
         rigid: None,
         merged_plain: None,
         merged_positions: false,
@@ -542,6 +554,8 @@ pub(crate) struct StaticMeshes {
     meshes: Vec<Option<(Mesh, Shading)>>,
     /// Per mesh, whether any of its vertices sway in the wind.
     sways: Vec<bool>,
+    /// At `High`, what the ground is drawn with as group 1 this frame (ground_cache.rs).
+    pub(crate) land_group: Option<wgpu::BindGroup>,
     /// Whether this frame's wind sways what can sway (`wind_offset`'s threshold).
     pub(crate) windy: bool,
     /// The views (one bit each, by index) drawing what sways as it stands this frame: there it is

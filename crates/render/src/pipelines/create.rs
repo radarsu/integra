@@ -80,6 +80,8 @@ pub(crate) async fn create_pipelines(
     });
     let impostor_depth_layout = pipeline_layout("impostor depth", &[Some(&layouts.view_a), Some(&layouts.impostor)]);
     let textured_layout = pipeline_layout("textured", &[Some(&view_b), Some(&layouts.textured)]);
+    // At `High` the ground may read what was baked of it (ground_cache.rs).
+    let land_layout = layouts.land.as_ref().map(|land| pipeline_layout("land", &[Some(&view_b), Some(land)]));
     // Neither depth pass samples surface maps. Only packed scans need group 1
     // for the vertex shader's position/UV decode (see mesh_passes).
     let scan_depth = |label, maps: &wgpu::BindGroupLayout| {
@@ -321,10 +323,10 @@ pub(crate) async fn create_pipelines(
         Some(
             b.pipeline(over_depth(spec(
                 "ground",
-                &scene_main,
+                land_layout.as_ref().unwrap_or(&scene_main),
                 &mesh_module,
                 "vs_mesh",
-                Some("fs_ground"),
+                Some(if land_layout.is_some() { "fs_land" } else { "fs_ground" }),
                 meshes,
                 back,
                 main,

@@ -1,9 +1,9 @@
 // The leaf cards' shapes baked (leaf_cards.rs): one triangle over a layer's mip level, each
-// texel the coverage `card_shape` traces at its centre with the texel's own size for the blur, so
+// texel the coverage, shading and tone `card_shape` traces at its centre with the texel's own size for the blur, so
 // a level shows what the card shows a pixel that size (leaves swelling to close their gaps,
 // needles merging into the spray) instead of a box filter's average of the finer level.
 
-// Level 0's side in texels and the levels below it (`leaf_cards::SIZE`, `leaf_cards::LEVELS`).
+// Level 0's side in texels and the levels below it (`baked::SIZE`, `leaf_cards::LEVELS`).
 const LEAF_SIZE: u32 = 256u;
 const LEAF_LEVELS: u32 = 9u;
 
@@ -26,5 +26,7 @@ fn fs_leaf_bake(in: LeafBake) -> @location(0) vec4<f32> {
     let size = f32(LEAF_SIZE >> in.at.y);
     // A pixel of the size of a texel, as `length(fwidth(uv))` measures one.
     let blur = sqrt(2.0) / size;
-    return vec4<f32>(card_shape(i32(in.at.x), in.clip.xy / size, blur).x, 0.0, 0.0, 1.0);
+    let leaf = card_shape(i32(in.at.x), in.clip.xy / size, blur);
+    // Shading and tone under their coverage, so a filtered read weighs only what the card shows.
+    return vec4<f32>(leaf.x, leaf.x * leaf.y / LEAF_SHADE_MOST, leaf.x * leaf.z, 1.0);
 }

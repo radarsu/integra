@@ -75,11 +75,9 @@ pub(crate) fn view_b_entries(tier: Tier, variant: Variant) -> Vec<wgpu::BindGrou
             ..sampler_entry(3, wgpu::SamplerBindingType::Comparison)
         }),
         variant.ao.then(|| texture_entry(4, float)),
-        // Where the grass is burnt (`Burns`).
-        Some(wgpu::BindGroupLayoutEntry {
-            visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
-            ..texture_entry(5, float)
-        }),
+        // Where the grass is burnt (`Burns`): blades are placed by it, in the vertex stage alone,
+        // so it takes none of the fragment stage's textures (`scan_entries`).
+        Some(wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX, ..texture_entry(5, float) }),
         // What is overhead (`weather`): the shelter map.
         variant.shelter.then(|| texture_entry(6, wgpu::TextureSampleType::Depth)),
         // The weathering table (dress.wgsl), the decals round the camera (decals.wgsl, `High`).
@@ -89,6 +87,8 @@ pub(crate) fn view_b_entries(tier: Tier, variant: Variant) -> Vec<wgpu::BindGrou
     ]
     .into_iter()
     .flatten()
+    // The noise lattice and the leaf cards' shapes (baked.rs).
+    .chain(crate::baked::layout_entries())
     // The atmosphere's tables (`air`), on `High`.
     .chain(air::layout_entries().into_iter().filter(|_| tier >= Tier::High))
     // The probe volume (indirect.wgsl), at `High`.
@@ -115,8 +115,8 @@ pub(crate) fn same_bindings(a: Variant, b: Variant) -> bool {
 ///
 /// The layered group is a layout of its own, so the single-layer scans bind and count three
 /// textures, not six: at `High` with every feature on, the scene's group shows the fragment stage
-/// ten sampled textures (`view_b_entries`: 2, 4, 5, 6, the air's 10..=13, the probes' 16, the hero
-/// shadows' 22), so a textured pipeline's sees 13 and a layered one's exactly 16, WebGPU's default
+/// ten sampled textures (`view_b_entries`: 2, 4, 6, the air's 10..=13, the probes' 16, the baked
+/// maps' 17, the hero shadows' 22), so a textured pipeline's sees 13 and a layered one's exactly 16, WebGPU's default
 /// `maxSampledTexturesPerShaderStage` (the floor `Tier::of` takes for `High`). Acceptable for the
 /// opt-in layered path alone: a texture more in the scene's group would need one of the
 /// overlay's bound elsewhere (scenery.rs `the_layered_pipelines_fit_the_sampled_texture_limit`
@@ -147,17 +147,8 @@ pub(crate) fn create_layouts(device: &wgpu::Device, tier: Tier) -> Layouts {
             &[
                 uniform_entry(0, true),
                 uniform_entry(1, false),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 17,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: float,
-                        view_dimension: wgpu::TextureViewDimension::D2Array,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                sampler_entry(18, wgpu::SamplerBindingType::Filtering),
+                crate::baked::layout_entries()[0],
+                crate::baked::layout_entries()[1],
             ],
         ),
         draw: layout("model draw", &[uniform_entry(0, true)]),
@@ -206,6 +197,7 @@ pub(crate) fn create_layouts(device: &wgpu::Device, tier: Tier) -> Layouts {
             "impostor",
             &[texture_entry(0, float), texture_entry(1, float), sampler_entry(2, wgpu::SamplerBindingType::Filtering)],
         ),
+        land: (tier >= Tier::High).then(|| crate::ground_cache::layout(device)),
         textured: layout("surface maps", &scan_entries(false)),
         layered: layout("layered surface maps", &scan_entries(true)),
         clouds: (tier >= Tier::High).then(|| [clouds::layout(device), clouds::march_layout(device)]),

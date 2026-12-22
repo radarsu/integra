@@ -100,11 +100,13 @@ impl StaticMeshes {
     }
 
     /// What a draw of `mesh` binds as group 1 with `pipelines`: an impostor's atlas always, a
-    /// textured or layered mesh's maps and position/UV decode only where read.
+    /// textured or layered mesh's maps and position/UV decode only where read, for the ground what
+    /// was baked of the map's where it is shaded.
     fn group(&self, mesh: usize, shading: Shading, pipelines: &PassPipelines) -> Option<&wgpu::BindGroup> {
         match shading {
             Shading::Impostor => {}
             Shading::Textured | Shading::Layered if pipelines.scan_group => {}
+            Shading::Ground if pipelines.land_group => return self.land_group.as_ref(),
             _ => return None,
         }
         self.groups.get(&mesh).map(|g| &g.group)

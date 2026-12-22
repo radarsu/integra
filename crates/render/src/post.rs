@@ -155,8 +155,8 @@ pub(crate) struct LensGpu {
     histogram_pipeline: std::cell::OnceCell<wgpu::ComputePipeline>,
     adapt_pipeline: std::cell::OnceCell<wgpu::ComputePipeline>,
     look_pipeline: std::cell::OnceCell<wgpu::ComputePipeline>,
-    /// Over the scene's HDR image (made anew with the targets).
-    compute_group: Option<wgpu::BindGroup>,
+    /// Over each image metered: the scene's HDR image, or each history (made anew with the targets).
+    compute_groups: Vec<wgpu::BindGroup>,
     /// The saturation the look table was baked for.
     baked: Option<f32>,
     /// The frame time last metered, to adapt over the time since.
@@ -321,7 +321,7 @@ impl LensGpu {
             histogram_pipeline: std::cell::OnceCell::new(),
             adapt_pipeline: std::cell::OnceCell::new(),
             look_pipeline: std::cell::OnceCell::new(),
-            compute_group: None,
+            compute_groups: Vec::new(),
             baked: None,
             last_time: None,
             neutral: true,
@@ -348,9 +348,14 @@ impl LensGpu {
         })
     }
 
-    /// Meter the scene's HDR image `hdr` from now on (it is made anew with the targets).
-    pub(crate) fn bind(&mut self, device: &wgpu::Device, hdr: &wgpu::TextureView) {
-        self.compute_group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+    /// Meter the scene's HDR image from now on, one of `metered` a frame (they are made anew with
+    /// the targets: the scene's, or each history temporal anti-aliasing resolves it into).
+    pub(crate) fn bind(&mut self, device: &wgpu::Device, metered: &[&wgpu::TextureView]) {
+        self.compute_groups = metered.iter().map(|hdr| self.meter_group(device, hdr)).collect();
+    }
+
+    fn meter_group(&self, device: &wgpu::Device, hdr: &wgpu::TextureView) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("meter"),
             layout: &self.compute_layout,
             entries: &[
@@ -360,7 +365,7 @@ impl LensGpu {
                 wgpu::BindGroupEntry { binding: 3, resource: self.meter.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.look) },
             ],
-        }));
+        })
     }
 
     /// Before the frame is encoded: what [`LensGpu::encode`] does for it (bake the look table if
@@ -390,15 +395,17 @@ impl LensGpu {
         LensWork { bake, meter: metering.auto }
     }
 
-    /// After the scene, before bloom and the composite: the work [`LensGpu::prepare`] decided on.
+    /// After the scene, before bloom and the composite: the work [`LensGpu::prepare`] decided on,
+    /// metering the `metered`th image bound, of `size`.
     pub(crate) fn encode(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         profiler: &crate::timing::Profiler,
         size: (u32, u32),
         work: LensWork,
+        metered: usize,
     ) {
-        let Some(group) = &self.compute_group else { return };
+        let Some(group) = self.compute_groups.get(metered) else { return };
         if work.bake {
             let look = self.look_pipeline.get_or_init(|| self.compute_pipeline("cs_look"));
             let stamp = profiler.pass("look table");

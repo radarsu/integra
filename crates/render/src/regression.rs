@@ -5,6 +5,7 @@
 use super::*;
 
 mod clouds;
+mod ground;
 mod inset;
 mod materials;
 mod meshes;
@@ -14,6 +15,7 @@ mod settings;
 mod shadows;
 mod skinning;
 mod tags;
+mod temporal;
 mod vertices;
 
 fn renderer(size: u32) -> Option<Renderer> {

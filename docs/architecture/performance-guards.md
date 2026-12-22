@@ -160,6 +160,12 @@ variation. Integra led on camera-only mean interval and on p95 for 1,024 moving 
 Three.js still led on camera-only p95. The frame arena's `--query prewarm=true` prepares
 plain mesh pipelines during loading and counts that time in both first-frame clocks.
 
+**A lit town against Unreal and Godot.** The arenas above measure kernels and a field of cubes. The
+[lit arena](lit-arena.md) draws one textured, shadowed, fogged town with up to 128 lamps in integra,
+Bevy, Godot and Unreal on the same laptop and camera path, and says what could not be matched and
+where integra loses. Run it after a change to the scene pass, the prepass, culling or shadows, with
+Godot in the same run.
+
 **Characters in a town.** `physics.character` (the game's case: it runs with the game) walks 64
 walkers for 300 ticks through the wood city's town as the game plans and builds it, each on a
 fixed script of runs, turns and jumps with the game's walker and tuning. integra sweeps each

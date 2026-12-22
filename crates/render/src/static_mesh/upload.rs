@@ -62,6 +62,7 @@ impl StaticMeshes {
             revision: 0,
             meshes: Vec::new(),
             sways: Vec::new(),
+            land_group: None,
             windy: false,
             rigid: 0,
             leaving: Leaving::NOTHING,

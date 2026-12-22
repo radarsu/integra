@@ -20,6 +20,13 @@ dressed pattern on a box and on a building's face, and the ground's layers, from
 and fails a surface whose detail drops under its floor or a pattern whose bigger module is a
 blur of its smaller one; a new pattern cannot be added without floors there.
 
+The noise all of it is drawn from is read, not hashed (`crates/render/src/baked.rs`): the lattice of
+random values under every octave and every cell pattern is two layers of a 256² texture, written
+once when the renderer is made, and a pixel interpolates between its points as it would between
+hashed ones. A pattern therefore repeats every 256 cells of its noise, and is as smooth and as crisp
+at any distance. A material draws its noise from `common.wgsl`'s `noise`, `fbm` and `cells` (never a
+hash of its own per pixel) and skips it where its weight is zero.
+
 Over the dressing go its **weathering**'s layers (`Weathering` in `crates/surface`; dress.wgsl
 `weather`): each building and piece its own tone, value, hue and age within its material's
 colour; worn arrises (a box's edges, a building mesh's face edges, `BuiltVertex::edges`); dirt and

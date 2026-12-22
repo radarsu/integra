@@ -295,6 +295,10 @@ const INDIRECT_FALLBACK: Source = wgsl!("indirect_fallback.wgsl", Tier::Fallback
 /// `shade_surface` reads them.
 const LIGHTS_HIGH: Source = wgsl!("lights_high.wgsl", Tier::High);
 const LIGHTS_FALLBACK: Source = wgsl!("lights_fallback.wgsl", Tier::Fallback);
+/// Where common.wgsl's noise takes its lattice from: hashed where it is read, or the baked one
+/// (baked.rs), for the modules whose surfaces are made of it (`dressed!`).
+const NOISE_HASHED: Source = wgsl!("noise_hashed.wgsl");
+const NOISE_BAKED: Source = wgsl!("noise_baked.wgsl");
 /// What the VFX's emitters and simulated particles both draw their numbers from, before either's
 /// own file: the hash, the directions it picks, the curl noise's waves.
 const VFX_SAMPLE: Source = wgsl!("vfx_sample.wgsl");
@@ -303,7 +307,7 @@ const VFX_SAMPLE: Source = wgsl!("vfx_sample.wgsl");
 /// shading, and each feature's side of it as the variant has it.
 macro_rules! scene {
     ($($own:expr),* $(,)?) => {
-        scene!(@sources [INDIRECT_HIGH, INDIRECT_FALLBACK, LIGHTS_HIGH, LIGHTS_FALLBACK], $($own),*)
+        scene!(@sources [INDIRECT_HIGH, INDIRECT_FALLBACK, LIGHTS_HIGH, LIGHTS_FALLBACK, NOISE_HASHED], $($own),*)
     };
     (@sources [$($lighting:expr),*], $($own:expr),* $(,)?) => {
         &[
@@ -338,7 +342,7 @@ macro_rules! scene {
 /// The dressings of boxes and meshes: what they share, and the full or the Flat path's.
 macro_rules! dressed {
     ($($own:expr),* $(,)?) => {
-        scene![
+        scene![@sources [INDIRECT_HIGH, INDIRECT_FALLBACK, LIGHTS_HIGH, LIGHTS_FALLBACK, NOISE_BAKED],
             wgsl!("dress.wgsl"),
             wgsl!("dress_full.wgsl").when(When::Flat(false)),
             wgsl!("dress_flat.wgsl").when(When::Flat(true)),
@@ -402,7 +406,7 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
     (
         "mesh directional",
         BOTH,
-        scene![@sources [wgsl!("indirect_fallback.wgsl"), wgsl!("lights_off.wgsl")],
+        scene![@sources [wgsl!("indirect_fallback.wgsl"), wgsl!("lights_off.wgsl"), NOISE_HASHED],
             wgsl!("static_mesh.wgsl"),
             wgsl!("static_mesh/packed.wgsl").when(When::Packed(true)),
             wgsl!("static_mesh/unpacked.wgsl").when(When::Packed(false)),
@@ -424,6 +428,8 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
         dressed![
             wgsl!("static_mesh.wgsl"),
             wgsl!("leaf_cards.wgsl"),
+            // The map's ground read from its bake (ground_cache.rs).
+            wgsl!("land.wgsl", Tier::High),
             // Its waterfalls (`Shading::Fall`).
             wgsl!("static_mesh/falls.wgsl"),
             // Shattered meshes (shatter.rs): their pieces' motion, and how they are drawn.
@@ -506,6 +512,9 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
     ("post", BOTH, POST),
     ("post still", BOTH, POST),
     ("exposure", &[Tier::High], &[wgsl!("hdr.wgsl"), wgsl!("look.wgsl"), wgsl!("exposure.wgsl")]),
+    // Temporal anti-aliasing and upscaling (temporal.rs): the resolve, and the models' motion.
+    (crate::temporal::MODULE, &[Tier::High], &[wgsl!("hdr.wgsl"), wgsl!("temporal.wgsl")]),
+    (crate::temporal::VELOCITY_MODULE, &[Tier::High], &[wgsl!("velocity.wgsl")]),
     ("ui", BOTH, &[wgsl!("ui.wgsl")]),
     // GPU-driven culling and its depth pyramid (cull.rs): compute, so `High` only.
     ("cull", &[Tier::High], &[wgsl!("cull.wgsl")]),
@@ -514,6 +523,17 @@ const MODULES: &[(&str, &[Tier], &[Source])] = &[
     ("impostor mips", BOTH, &[wgsl!("impostor_mips.wgsl")]),
     // What the shadow cache restores and clears (shadow_cache.rs).
     ("shadow cache", BOTH, &[wgsl!("shadow_cache.wgsl")]),
+    // The map's ground baked (ground_cache.rs): the static mesh module's ground, unlit.
+    (
+        crate::ground_cache::MODULE,
+        &[Tier::High],
+        dressed![
+            wgsl!("static_mesh.wgsl"),
+            wgsl!("static_mesh/packed.wgsl").when(When::Packed(true)),
+            wgsl!("static_mesh/unpacked.wgsl").when(When::Packed(false)),
+            wgsl!("land_bake.wgsl", Tier::High),
+        ],
+    ),
     // The leaf cards' shapes, baked once (leaf_cards.rs): common.wgsl for the hash they are drawn
     // from (only what the bake reaches is kept).
     ("leaf cards", BOTH, &[wgsl!("common.wgsl"), wgsl!("leaf_cards.wgsl"), wgsl!("leaf_bake.wgsl")]),
@@ -694,6 +714,7 @@ fn assemble(tier: Tier, variant: Variant, label: &str, sources: &[Source]) -> As
             "fs_mesh_prepass",
         ]),
         "post still" => Some(&["vs_full", "fs_composite_still"]),
+        crate::ground_cache::MODULE => Some(&["cs_land"]),
         _ => None,
     };
     for (keep, (line, origin)) in reached(&lines, entries).into_iter().zip(&body) {

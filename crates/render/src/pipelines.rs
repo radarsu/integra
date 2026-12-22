@@ -46,6 +46,8 @@ pub(crate) struct Layouts {
     pub(crate) water: Option<wgpu::BindGroupLayout>,
     /// An impostor's atlas (impostor.rs), the impostor pipelines' group 1.
     pub(crate) impostor: wgpu::BindGroupLayout,
+    /// `High`: what was baked of the map's ground (ground_cache.rs), the ground pipeline's group 1.
+    pub(crate) land: Option<wgpu::BindGroupLayout>,
     /// A textured mesh's surface maps (`scenery.rs`), the textured pipelines' group 1.
     pub(crate) textured: wgpu::BindGroupLayout,
     /// A layered mesh's: its maps, then its overlay's (`scenery.rs`), the layered pipelines'
@@ -563,7 +565,7 @@ impl Renderer {
     /// Yields between builds on the web. Chromium WebGPU also waits for asynchronous
     /// pipeline compilation. This does not wait for submitted GPU work to finish.
     pub async fn prewarm_mesh_shadings(&mut self, shadings: &[Shading]) {
-        if shadings.contains(&Shading::Foliage) && !self.leaf_cards_ready {
+        if shadings.contains(&Shading::Foliage) && !self.baked.leaves {
             startup::step(|| self.ensure_leaf_cards()).await;
         }
         let mut selected = Vec::new();
@@ -657,6 +659,7 @@ impl Pipelines {
         match pass {
             Pass::Shadow => PassPipelines {
                 scan_group: self.want.packed,
+                land_group: false,
                 rigid: self.rigid_shadow.as_ref(),
                 merged_plain: self.merged_plain_shadow.as_ref(),
                 merged_positions: true,
@@ -677,6 +680,7 @@ impl Pipelines {
             },
             Pass::Prepass => PassPipelines {
                 scan_group: self.want.packed,
+                land_group: false,
                 rigid: None,
                 merged_plain: self.merged_plain_pre.as_ref(),
                 merged_positions: false,
@@ -706,6 +710,7 @@ impl Pipelines {
             },
             Pass::Opaque { clear } => PassPipelines {
                 scan_group: true,
+                land_group: true,
                 rigid: None,
                 merged_plain: Some(if clear { &self.merged_clear } else { &self.merged_main }),
                 merged_positions: false,
@@ -726,6 +731,7 @@ impl Pipelines {
             },
             Pass::Blended => PassPipelines {
                 scan_group: false,
+                land_group: false,
                 rigid: None,
                 merged_plain: None,
                 merged_positions: false,

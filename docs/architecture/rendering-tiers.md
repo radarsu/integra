@@ -23,11 +23,27 @@ and everything written for a tier may use what it promises without checking agai
   vertex shader. The sky's marched clouds are `High`'s to carry between frames
   (`Settings::cloud_reuse`, `crates/render/src/clouds.rs`): marched at half resolution, a quarter
   of the pixels a frame on a 2×2 schedule, the rest reprojected by the camera's turn, and drawn by
-  the sky; nothing else keeps history, and stills march every pixel. A storm's deck under them
+  the sky; stills march every pixel. A storm's deck under them
   (`crates/render/src/storm.rs`) is drawn on every tier, at full resolution every frame.
   The atmosphere's tables and volumetric light ([*Atmosphere and time of day*](atmosphere.md)) are `High`'s too;
   `Fallback` draws the same light from the CPU model's colours.
   So is the tags image, tooling that says which tagged model or guide each pixel shows (`Settings::tags`, [*Tags and picture layers*](tags.md)).
+  Temporal anti-aliasing and upscaling is `High`'s with float targets (`Settings::temporal`,
+  `crates/render/src/temporal.rs`): the scene drawn at the render scale, one sample a pixel,
+  moved within it every frame, and resolved at the output's size into a history reprojected by
+  depth and the camera (and by the skinned models' own motion). Without it the picture is
+  multisampled and upscaled spatially. On `Fallback`, multisampling stands in for it, at a
+  render scale of 1 at least: its render scale is the resolve's, and a spatial upscale from that
+  few pixels is far blurrier. Stills and insets never take it. Where it is weaker than
+  multisampling:
+  - Lines thinner than a pixel fade while the camera steps past them. Their locks hold them only
+    where the camera's move takes them with the surface behind.
+  - Fine texture softens in motion.
+  - What moves by itself without a skinned model's motion (wind sway, rigid and shattered
+    pieces) is reprojected as if only the camera moved, so grass close by blurs in the wind.
+
+  At 1080p on a laptop RTX 3080 the resolve costs 0.25 ms (0.44–0.59 at 1440p). A village frame
+  at two thirds costs 3.6–4.5 ms, against 5.3–8.1 for 4× multisampling at the output's size.
 - **Depth and distance.** Every tier draws with reversed depth in a 32-bit float buffer (the
   renderer's crate docs, *Depth*), so a far plane kilometres away keeps the near field precise;
   WebGL2, without clip control, gets a 24-bit buffer's precision from it, and pipelines name their
@@ -95,6 +111,18 @@ and everything written for a tier may use what it promises without checking agai
   share of light through, rooms showing a share of the sky, exact shapes and the ground met
   through the caller's `Surroundings`). It is run by the caller where the geometry is known: the
   town's on its builders' workers, never on the page. The renderer never sees hulls.
+- **The map's ground is shaded once at `High`** (`Settings::ground_cache`,
+  `crates/render/src/ground_cache.rs`). It is the dearest surface of a frame, up to three layers of
+  noise seen along three axes, and nothing in it changes. A caller hands over the grid its chunks are
+  meshed from (`Renderer::upload_land`, `draw_land`) and draws them as `MeshInstance::of_land`; a
+  compute pass bakes the ground's own shading (`ground_material`, the function the live shader calls)
+  into nine square windows round the eye, from 1 cm a texel over 20 m to 2.56 m over 2.6 km, and a
+  pixel reads the two about its own size. Texels wrap round, so a moving eye bakes only the strips it
+  uncovers, and at most a million texels a frame after a cut. Worked out live as before: whatever is
+  finer than the finest texel (the ground at your feet), steep faces, dug and built-up ground (its
+  meshes are not of the heightfield), stills, and any window not baked yet. Decals, wetness, snow and
+  light go over it either way. About 150 MB. A surface that depends on nothing but where it is belongs
+  in such a bake, not in every pixel of every frame.
 - **Shadows keep what stands still.** Shadow maps keep what static casters drew
   (`Settings::shadow_cache`, `crates/render/src/shadow_cache.rs`): a cascade's static layer is
   cached and restored, moving casters drawn over it every frame, bit for bit what drawing all of
