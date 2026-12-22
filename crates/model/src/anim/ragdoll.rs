@@ -67,6 +67,9 @@
 //! Its pose ([`Ragdoll::pose_into`]) is every bone's rotation rebuilt from the bodies (the bones
 //! that are none as they were), placed in any frame the caller draws it from.
 //!
+//! **Alive** ([`Ragdoll::follow`], [`alive`]): a body struck and still on its feet is one too, following
+//! its animation with its muscles for as long as the blow has it.
+//!
 //! ```json
 //! { "scale": { "joint": "chest", "height": 0.78 },
 //!   "bones": {
@@ -83,6 +86,10 @@
 //! Per body: [`Ragdoll::bind`] once; [`Ragdoll::begin`] (and [`Ragdoll::push`]) as it is felled;
 //! [`Ragdoll::step`] every frame; [`Ragdoll::pose_into`] to draw it.
 
+mod alive;
+#[cfg(test)]
+pub(super) mod tests;
+
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -91,6 +98,8 @@ use super::rig::ScaleSpec;
 use crate::math::{Quat, Rigid, V3};
 use crate::pose::Pose;
 use crate::recipe::Skeleton;
+
+pub use alive::FollowSpec;
 
 /// Kilograms a cubic metre of body weighs (water).
 const DENSITY: f32 = 1000.0;
@@ -312,6 +321,24 @@ struct Body {
     /// The ground under each end this frame.
     floor: [Option<f32>; 2],
     touching: bool,
+    /// Following (see the module docs): how hard its muscles carry it after its pose, how much its
+    /// place is held besides its turn, how much of the simulation is drawn, and where its pose has
+    /// it (its centre and turn, their speeds) as the frame begins.
+    tone: f32,
+    anchor: f32,
+    shown: f32,
+    aim: Aim,
+    /// How far off that it is told to stand (an anchor's step).
+    off: V3,
+}
+
+/// Where a body's pose has it, and how that moves (world).
+#[derive(Clone, Copy, Debug, Default)]
+struct Aim {
+    x: V3,
+    q: Quat,
+    v: V3,
+    w: V3,
 }
 
 /// A joint bound: between body `parent` and body `child` (see the module docs).
@@ -331,6 +358,13 @@ struct Joint {
     stiffness: f32,
     /// The child bone's local turn as it began: what the start's power pulls back to.
     posed: Quat,
+    /// Following: how far past its limits its pose bends it (a ball's cone, its twist or a hinge's
+    /// range, radians), and a hinge's axis and the direction across it as the child's own axes have
+    /// them (a pose that turns it off its axis is no less a pose).
+    past: (f32, [f32; 2]),
+    own: Option<(V3, V3)>,
+    /// The bones between its two bodies, the parent's side first.
+    chain: Vec<usize>,
 }
 
 /// What [`Ragdoll::begin`] starts from.
@@ -394,6 +428,15 @@ pub struct Ragdoll {
     still: f32,
     owed: f32,
     asleep: bool,
+    /// Following its animation, how; and where that has its root (world).
+    follow: Option<FollowSpec>,
+    /// Following, its pose is in the air ([`Ragdoll::aloft`]).
+    flies: bool,
+    rooted: V3,
+    /// Seconds of this frame stepped.
+    into: f32,
+    /// Seconds its tone has been whole.
+    whole: f32,
 }
 
 /// The three-axis mirror of a `.l` bone's spec for its `.r` bone.
@@ -425,6 +468,13 @@ fn turn(q: Quat, r: V3) -> Quat {
 /// The signed angle from `a` to `b` about `n` (all unit; `a` and `b` across `n`).
 fn angle_about(a: V3, b: V3, n: V3) -> f32 {
     a.cross(b).dot(n).atan2(a.dot(b))
+}
+
+/// How far `q` turns about `along` (unit) itself, radians (−π..π).
+fn twist_of(q: Quat, along: V3) -> f32 {
+    let t = q.twist(along);
+    let a = 2.0 * V3::new(t.x, t.y, t.z).dot(along).atan2(t.w);
+    integra_math::trig::wrap_angle(a)
 }
 
 /// A unit direction across `v` (unit).
@@ -590,6 +640,14 @@ impl Ragdoll {
                 return Err(format!("{name}: a body with no body above it (the bodies must be one tree)"));
             }
             let index = bodies.len();
+            // The bones between it and that one.
+            let mut chain = Vec::new();
+            let mut between = parents[b];
+            while let Some(p) = between.filter(|p| body_of[*p].is_none()) {
+                chain.push(p);
+                between = parents[p];
+            }
+            chain.reverse();
             if let Some(pb) = parent {
                 {
                     let along =
@@ -631,11 +689,7 @@ impl Ragdoll {
                             if centre.dot(along).clamp(-1.0, 1.0).acos() > cone {
                                 return Err(format!("{name}: its rest lies outside its cone"));
                             }
-                            Limit::Ball {
-                                cone,
-                                centre,
-                                twist: [twist[0].to_radians(), twist[1].to_radians()],
-                            }
+                            Limit::Ball { cone, centre, twist: [twist[0].to_radians(), twist[1].to_radians()] }
                         }
                     };
                     joints.push(Joint {
@@ -647,6 +701,9 @@ impl Ragdoll {
                         along,
                         stiffness: s.stiffness.unwrap_or(spec.joint.stiffness),
                         posed: Quat::IDENTITY,
+                        past: (0.0, [0.0; 2]),
+                        own: None,
+                        chain,
                     });
                 }
             }
@@ -671,6 +728,11 @@ impl Ragdoll {
                 pq: Quat::IDENTITY,
                 floor: [None; 2],
                 touching: false,
+                tone: 1.0,
+                anchor: 0.0,
+                shown: 0.0,
+                aim: Aim::default(),
+                off: V3::ZERO,
             });
         }
         if bodies.is_empty() {
@@ -710,6 +772,11 @@ impl Ragdoll {
             still: 0.0,
             owed: 0.0,
             asleep: true,
+            follow: None,
+            flies: false,
+            rooted: V3::ZERO,
+            into: 0.0,
+            whole: 0.0,
         })
     }
 
@@ -775,6 +842,8 @@ impl Ragdoll {
             j.anchor = p.q.conjugate().rotate(self.world[child_bone].translation - p.x);
             j.between = (p.q.conjugate() * self.world[up].rotation).normalize();
             j.posed = self.locals[child_bone];
+            j.past = (0.0, [0.0; 2]);
+            j.own = None;
         }
         let first = self.bodies[0].transform().inverse();
         for i in 0..n {
@@ -786,6 +855,8 @@ impl Ragdoll {
         self.still = 0.0;
         self.owed = 0.0;
         self.asleep = false;
+        self.follow = None;
+        self.flies = false;
     }
 
     /// A blow at `at` (world) that would move the whole body by `impulse` (m/s), spread over the
@@ -867,13 +938,24 @@ impl Ragdoll {
             for k in 0..2 {
                 let p = b.x + b.q.rotate(b.ends[k]);
                 b.floor[k] = (around.ground)(p.x, p.z, p.y + b.radius + LOOK_ABOVE);
+                if self.follow.is_some() {
+                    // Its pose may stand it lower than its capsules are thick.
+                    let posed = b.aim.x.y + b.aim.q.rotate(b.ends[k]).y - b.radius;
+                    b.floor[k] = b.floor[k].map(|f| f.min(posed));
+                }
             }
         }
         let h = self.solver.substep.max(1e-4);
         self.owed += dt;
         let mut steps = 0;
         while self.owed >= h && steps < self.solver.max_substeps {
-            self.substep(h, around.gravity);
+            let mut gravity = around.gravity;
+            if let Some(spec) = self.follow {
+                self.into += h;
+                self.muscles(h, &spec);
+                gravity *= 1.0 - self.held_up();
+            }
+            self.substep(h, gravity);
             self.owed -= h;
             steps += 1;
         }
@@ -892,7 +974,7 @@ impl Ragdoll {
         let (moving, turning) =
             self.bodies.iter().fold((0.0, 0.0), |(v, w), b| (v + b.mass * b.v.dot(b.v), w + b.mass * b.w.dot(b.w)));
         let still = (moving / self.mass).sqrt() < s.speed && (turning / self.mass).sqrt() < s.spin && !carried;
-        self.still = if still { self.still + dt } else { 0.0 };
+        self.still = if still && self.follow.is_none() { self.still + dt } else { 0.0 };
         if self.still >= s.seconds && self.age >= s.after {
             self.asleep = true;
             for b in &mut self.bodies {
@@ -916,7 +998,7 @@ impl Ragdoll {
             b.turned = b.q.rotate(b.axis);
             b.touching = false;
         }
-        let power = if self.age < self.power.seconds {
+        let power = if self.age < self.power.seconds && self.follow.is_none() {
             let left = 1.0 - self.age / self.power.seconds.max(1e-4);
             1.0 - (-self.power.rate * h * left * left).exp()
         } else {
@@ -982,7 +1064,7 @@ impl Ragdoll {
                     let opening = centre.cross(d);
                     let s = opening.length();
                     let angle = centre.dot(d).clamp(-1.0, 1.0).acos();
-                    if s > 1e-6 && angle > cone * EDGE {
+                    if s > 1e-6 && angle > (cone + joint.past.0) * EDGE {
                         let n = opening * (1.0 / s);
                         n * rel.dot(n).max(0.0)
                     } else {
@@ -990,7 +1072,9 @@ impl Ragdoll {
                     }
                 }
             };
-            spin_apart(&mut self.bodies, p, c, held + (rel - held) * k);
+            // Following, its pose turns a joint any way it likes: the limits hold only what is limp.
+            let limp = if self.follow.is_some() { 1.0 - self.bodies[c].tone } else { 1.0 };
+            spin_apart(&mut self.bodies, p, c, held * limp + (rel - held * limp) * k);
         }
         let rolling = (-self.ground.rolling * h).exp();
         let (most, spin) = (self.solver.max_speed, self.solver.max_spin);
@@ -1067,6 +1151,8 @@ impl Ragdoll {
                 let c = frame.rotate(centre);
                 let d = child.rotate(joint.along);
                 let angle = c.dot(d).clamp(-1.0, 1.0).acos();
+                let (past, more) = joint.past;
+                let (cone, twist) = (cone + past, [twist[0] + more[0], twist[1] + more[1]]);
                 if angle > cone {
                     let n = c.cross(d);
                     let n = if n.length() > 1e-6 { n.normalize() } else { across(c) };
@@ -1075,13 +1161,7 @@ impl Ragdoll {
                 // Its twist about its own length, of its turn from its parent's frame.
                 let child = self.bodies[ci].q;
                 let local = (frame.conjugate() * child).normalize();
-                let t = local.twist(joint.along);
-                let mut a = 2.0 * V3::new(t.x, t.y, t.z).dot(joint.along).atan2(t.w);
-                if a > std::f32::consts::PI {
-                    a -= std::f32::consts::TAU;
-                } else if a < -std::f32::consts::PI {
-                    a += std::f32::consts::TAU;
-                }
+                let a = twist_of(local, joint.along);
                 let held = a.clamp(twist[0], twist[1]);
                 if a != held {
                     let d = child.rotate(joint.along);
@@ -1089,8 +1169,11 @@ impl Ragdoll {
                 }
             }
             Limit::Hinge { axis, perp, range } => {
+                let (own_axis, own_perp) = joint.own.unwrap_or((axis, perp));
+                let more = joint.past.1;
+                let range = [range[0] + more[0], range[1] + more[1]];
                 // Turning about its axis only...
-                let (a1, a2) = (frame.rotate(axis), child.rotate(axis));
+                let (a1, a2) = (frame.rotate(axis), child.rotate(own_axis));
                 let n = a2.cross(a1);
                 let s = n.length();
                 if s > 1e-6 {
@@ -1101,7 +1184,7 @@ impl Ragdoll {
                 let frame = (self.bodies[pi].q * joint.between).normalize();
                 let child = self.bodies[ci].q;
                 let a1 = frame.rotate(axis);
-                let (b1, b2) = (frame.rotate(perp), child.rotate(perp));
+                let (b1, b2) = (frame.rotate(perp), child.rotate(own_perp));
                 let b2 = (b2 - a1 * b2.dot(a1)).normalize_or(b1);
                 let phi = angle_about(b1, b2, a1);
                 let held = phi.clamp(range[0], range[1]);
@@ -1247,256 +1330,5 @@ impl Ragdoll {
     /// The fastest any body moves, m/s.
     pub fn fastest(&self) -> f32 {
         self.bodies.iter().map(|b| b.v.length()).fold(0.0, f32::max)
-    }
-}
-
-#[cfg(test)]
-pub(super) mod tests {
-    use super::*;
-    use crate::anim::rig::tests::beast;
-
-    /// The small beast of the rig's tests as a ragdoll.
-    const BEAST: &str = r#"{
-        "scale": { "joint": "chest", "height": 0.78 },
-        "bones": {
-            "hips": { "radius": 0.12 },
-            "spine": { "radius": 0.13, "cone": 20, "twist": [-10, 10] },
-            "chest": { "radius": 0.14, "cone": 20, "twist": [-10, 10] },
-            "neck": { "radius": 0.07, "cone": 40 },
-            "head": { "radius": 0.08, "tip": [0, -0.04, 0.22], "cone": 40 },
-            "tail": { "radius": 0.03, "cone": 50 },
-            "upper_arm.l": { "radius": 0.05, "cone": 50 },
-            "forearm.l": { "radius": 0.04, "hinge": [-10, 120] },
-            "fore_paw.l": { "radius": 0.035, "tip": [0, -0.02, 0.08] },
-            "thigh.l": { "radius": 0.06, "cone": 55 },
-            "shin.l": { "radius": 0.045, "hinge": [-10, 110] },
-            "hock.l": { "radius": 0.035, "hinge": [-10, 110] }
-        } }"#;
-
-    pub(super) fn level(_: f32, _: f32, _: f32) -> Option<f32> {
-        Some(0.0)
-    }
-
-    /// The beast's rest pose's bones (model space).
-    fn rest_joints(skeleton: &Skeleton) -> Vec<Rigid> {
-        Pose::rest(skeleton).bone_transforms(skeleton)
-    }
-
-    pub(super) fn begun(lift: f32, velocity: Option<V3>) -> (Ragdoll, Skeleton) {
-        let skeleton = beast();
-        let mut ragdoll = Ragdoll::parse(BEAST, &skeleton).unwrap();
-        let joints = rest_joints(&skeleton);
-        let placement = Rigid::new(Quat::IDENTITY, V3::new(0.0, lift, 0.0));
-        ragdoll.begin(&Start { joints: &joints, placement, before: None, velocity });
-        (ragdoll, skeleton)
-    }
-
-    pub(super) const AROUND: Around = Around { ground: &level, gravity: 9.8, tie: None };
-
-    #[test]
-    fn it_binds_by_the_names_it_declares_mirroring_left_to_right() {
-        let skeleton = beast();
-        let ragdoll = Ragdoll::parse(BEAST, &skeleton).unwrap();
-        assert_eq!(ragdoll.bodies(), 18, "12 named, the 6 `.l` ones mirrored to `.r`");
-        let error = Ragdoll::parse(&BEAST.replace("\"tail\"", "\"tails\""), &skeleton).unwrap_err();
-        assert!(error.contains("tails"), "{error}");
-        let optional = Ragdoll::parse(&BEAST.replace("\"tail\"", "\"tails?\""), &skeleton).unwrap();
-        assert_eq!(optional.bodies(), 17);
-        let broken = BEAST.replace("\"spine\": {", "\"scapula.l\": { \"radius\": 0.03 }, \"spine_x?\": {");
-        assert!(Ragdoll::parse(&broken, &skeleton).is_ok(), "a body between others hangs from the nearest above");
-    }
-
-    #[test]
-    fn it_falls_settles_on_the_ground_and_sleeps() {
-        let (mut ragdoll, _) = begun(1.0, None);
-        let mut slept = None;
-        for frame in 0..600 {
-            ragdoll.step(1.0 / 60.0, &AROUND);
-            if ragdoll.asleep() {
-                slept = Some(frame);
-                break;
-            }
-        }
-        let slept = slept.expect("asleep within ten seconds");
-        assert!(slept > 30, "not before it has fallen: frame {slept}");
-        assert!(ragdoll.deepest() < 0.01, "nothing sunk into the ground: {}", ragdoll.deepest());
-        assert!(ragdoll.centre().y < 0.45, "down on the ground: {:?}", ragdoll.centre());
-        // Asleep it does not move.
-        let at = ragdoll.centre();
-        ragdoll.step(1.0 / 60.0, &AROUND);
-        assert_eq!(ragdoll.centre(), at);
-    }
-
-    #[test]
-    fn its_joints_hold_together_and_within_their_limits() {
-        let (mut ragdoll, _) = begun(1.5, Some(V3::new(2.0, 3.0, 0.0)));
-        ragdoll.push(V3::new(0.0, 2.4, 0.7), V3::new(0.0, 2.0, -5.0), 0.3, 8.0, false);
-        let (mut gap, mut past) = (0.0f32, 0.0f32);
-        for _ in 0..300 {
-            ragdoll.step(1.0 / 60.0, &AROUND);
-            gap = gap.max(ragdoll.widest_gap());
-            past = past.max(ragdoll.worst_limit());
-        }
-        // A little open at the hardest landings (the limits have the last word, and the pose is
-        // built from turns, so a gap never shows).
-        assert!(gap < 0.04, "a joint stood open {gap} m");
-        assert!(past < 8f32.to_radians(), "a joint went {}° past its limit", past.to_degrees());
-    }
-
-    #[test]
-    fn its_pose_puts_each_bone_where_its_body_is() {
-        let (mut ragdoll, skeleton) = begun(1.0, Some(V3::new(0.0, 2.0, 1.0)));
-        for _ in 0..40 {
-            ragdoll.step(1.0 / 60.0, &AROUND);
-        }
-        let frame = Rigid::new(Quat::from_axis_angle(V3::Y, 0.7), V3::new(3.0, 0.0, -2.0));
-        let mut pose = Pose::rest(&skeleton);
-        ragdoll.pose_into(&frame, &mut pose);
-        let joints = pose.bone_transforms(&skeleton);
-        for b in &ragdoll.bodies {
-            let drawn = frame.then(&joints[b.bone]);
-            let body = b.transform();
-            assert!((drawn.translation - body.translation).length() < 0.02, "bone {} drawn off its body", b.bone);
-            assert!(drawn.rotation.dot(body.rotation).abs() > 0.999, "bone {} turned off its body", b.bone);
-        }
-    }
-
-    #[test]
-    fn it_carries_on_moving_as_it_was() {
-        let skeleton = beast();
-        let mut ragdoll = Ragdoll::parse(BEAST, &skeleton).unwrap();
-        let joints = rest_joints(&skeleton);
-        let dt = 1.0 / 60.0;
-        let before = Rigid::new(Quat::IDENTITY, V3::new(0.0, 0.0, -3.0 * dt));
-        ragdoll.begin(&Start {
-            joints: &joints,
-            placement: Rigid::IDENTITY,
-            before: Some((&joints, before, dt)),
-            velocity: None,
-        });
-        assert!((ragdoll.velocity() - V3::new(0.0, 0.0, 3.0)).length() < 1e-3, "{:?}", ragdoll.velocity());
-        // And as the caller says the whole moves, instead.
-        ragdoll.begin(&Start {
-            joints: &joints,
-            placement: Rigid::IDENTITY,
-            before: Some((&joints, before, dt)),
-            velocity: Some(V3::new(4.0, 2.0, 0.0)),
-        });
-        assert!((ragdoll.velocity() - V3::new(4.0, 2.0, 0.0)).length() < 1e-3, "{:?}", ragdoll.velocity());
-    }
-
-    #[test]
-    fn a_blow_bends_and_turns_it_and_keeps_its_centre_where_asked() {
-        let (mut ragdoll, _) = begun(0.0, Some(V3::ZERO));
-        let head = ragdoll.bodies.iter().position(|b| b.bone == 4).unwrap();
-        ragdoll.push(V3::new(0.0, 1.0, 0.75), V3::new(0.0, 0.0, -4.0), 0.25, 8.0, true);
-        assert!(ragdoll.velocity().length() < 1e-3, "the centre kept: {:?}", ragdoll.velocity());
-        assert!(ragdoll.bodies[head].v.z < -2.0, "the head thrown back: {:?}", ragdoll.bodies[head].v);
-        let hips = &ragdoll.bodies[0];
-        assert!(hips.v.z > -0.5, "the far end hardly: {:?}", hips.v);
-        // Not kept: the whole moves with it.
-        let (mut ragdoll, _) = begun(0.0, Some(V3::ZERO));
-        ragdoll.push(V3::new(0.0, 1.0, 0.75), V3::new(0.0, 0.0, -2.0), 0.25, 8.0, false);
-        assert!(ragdoll.velocity().z < -1.0, "{:?}", ragdoll.velocity());
-    }
-
-    #[test]
-    fn a_long_frame_never_blows_it_up() {
-        for dt in [0.25, 1.0, 10.0, f32::NAN, 0.0, 1e-6] {
-            let (mut ragdoll, _) = begun(1.0, Some(V3::new(5.0, 6.0, -3.0)));
-            ragdoll.push(V3::new(0.0, 1.8, 0.7), V3::new(0.0, 5.0, -9.0), 0.3, 12.0, false);
-            for _ in 0..40 {
-                ragdoll.step(dt, &AROUND);
-                assert!(ragdoll.fastest() <= ragdoll.solver.max_speed + 1e-3);
-                let c = ragdoll.centre();
-                assert!(c.x.is_finite() && c.y.is_finite() && c.z.is_finite(), "dt {dt}: {c:?}");
-                assert!(ragdoll.widest_gap() < 0.05, "dt {dt}: a joint stood open {}", ragdoll.widest_gap());
-            }
-            assert!(ragdoll.centre().length() < 40.0, "dt {dt}: flew off to {:?}", ragdoll.centre());
-        }
-        // Frames of every length in turn.
-        let (mut ragdoll, _) = begun(1.0, Some(V3::new(1.0, 4.0, 0.0)));
-        for i in 0..600 {
-            let dt = [0.004, 0.016, 0.033, 0.1, 0.0, 0.25][i % 6];
-            ragdoll.step(dt, &AROUND);
-            assert!(ragdoll.widest_gap() < 0.06, "a joint stood open {}", ragdoll.widest_gap());
-        }
-        assert!(ragdoll.deepest() < 0.02);
-    }
-
-    #[test]
-    fn its_tie_keeps_it_near_and_wakes_it() {
-        let (mut ragdoll, _) = begun(0.5, Some(V3::new(6.0, 0.0, 0.0)));
-        let tie = Tie { at: V3::new(0.0, 0.0, 0.0), slack: 0.4, time: 0.2 };
-        let around = Around { ground: &level, gravity: 9.8, tie: Some(tie) };
-        for _ in 0..600 {
-            ragdoll.step(1.0 / 60.0, &around);
-        }
-        let c = ragdoll.centre();
-        assert!(V3::new(c.x, 0.0, c.z).length() < 0.45, "held within its slack: {c:?}");
-        assert!(ragdoll.asleep());
-        // The rules' body slides on: it follows, and lies down again there.
-        let tie = Tie { at: V3::new(3.0, 0.0, 1.0), ..tie };
-        let around = Around { tie: Some(tie), ..around };
-        ragdoll.step(1.0 / 60.0, &around);
-        assert!(!ragdoll.asleep(), "woken");
-        for _ in 0..600 {
-            ragdoll.step(1.0 / 60.0, &around);
-        }
-        let c = ragdoll.centre() - tie.at;
-        assert!(V3::new(c.x, 0.0, c.z).length() < 0.45, "followed: {c:?}");
-        assert!(ragdoll.deepest() < 0.01);
-    }
-
-    #[test]
-    fn it_rests_on_the_ground_where_the_ground_is() {
-        // A step: half the world a metre up.
-        let ground = |x: f32, _: f32, top: f32| Some(if x > 0.3 && top >= 1.0 { 1.0 } else { 0.0 });
-        let (mut ragdoll, _) = begun(1.6, Some(V3::new(1.0, 0.0, 0.0)));
-        let around = Around { ground: &ground, gravity: 9.8, tie: None };
-        for _ in 0..600 {
-            ragdoll.step(1.0 / 60.0, &around);
-        }
-        assert!(ragdoll.deepest() < 0.02, "{}", ragdoll.deepest());
-    }
-
-    /// A chain of ten segments (a serpent): thrown, it bends along its length within its cones and
-    /// lies down along the ground, never folded on itself.
-    #[test]
-    fn a_chain_whips_and_lies_down_without_folding() {
-        use crate::recipe::Bone;
-        let mut bones = Vec::new();
-        for i in 0..11 {
-            bones.push(Bone {
-                name: format!("seg.{i:02}"),
-                parent: (i > 0).then(|| i - 1),
-                at: V3::new(0.0, 0.3, 1.5 - 0.3 * i as f32),
-            });
-        }
-        let skeleton = Skeleton { bones };
-        let names: Vec<String> = (0..10)
-            .map(|i| {
-                format!("\"seg.{i:02}\": {{ \"radius\": 0.07, \"cone\": 25, \"twist\": [-5, 5], \"stiffness\": 2 }}")
-            })
-            .collect();
-        let json = format!("{{ \"bones\": {{ {} }} }}", names.join(", "));
-        let mut ragdoll = Ragdoll::parse(&json, &skeleton).unwrap();
-        let joints = Pose::rest(&skeleton).bone_transforms(&skeleton);
-        ragdoll.begin(&Start {
-            joints: &joints,
-            placement: Rigid::IDENTITY,
-            before: None,
-            velocity: Some(V3::new(0.0, 4.0, 0.0)),
-        });
-        ragdoll.push(V3::new(0.0, 0.3, 1.5), V3::new(4.0, 0.0, 0.0), 0.5, 10.0, true);
-        let mut past = 0.0f32;
-        for _ in 0..600 {
-            ragdoll.step(1.0 / 60.0, &AROUND);
-            past = past.max(ragdoll.worst_limit());
-        }
-        assert!(past < 6f32.to_radians(), "a joint went {}° past its cone", past.to_degrees());
-        assert!(ragdoll.asleep());
-        let ends = (ragdoll.bodies[0].x - ragdoll.bodies[9].x).length();
-        assert!(ends > 1.8, "lies along the ground, not folded: its ends {ends} m apart");
     }
 }

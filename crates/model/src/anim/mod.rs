@@ -137,8 +137,10 @@
 //! gait.pose_into(&rig, &moveset, &mut pose, &mut scratch); // pose.skinning_into(..) for the GPU
 //! ```
 
+pub mod accent;
 pub mod action;
 pub mod anatomy;
+pub mod bend;
 pub mod body;
 pub mod bvh;
 pub mod chain;
@@ -163,6 +165,7 @@ pub mod rig;
 pub mod secondary;
 pub mod track;
 pub mod tumble;
+pub mod whip;
 
 pub use action::{ActionLayer, ActionSet, ActionSpec, Fit};
 pub use body::Body;

@@ -142,7 +142,14 @@ Pose + placement ─► ClothState::step (XPBD, 120 Hz substeps, world space) �
   `ReactSpec` a game keeps in data. Under it, a `Secondary` (`anim/secondary.rs`) is the inertia of
   being carried: springs following the figure's own acceleration and yaw acceleration (never the
   pose's motion) swing the arms and sway the torso and head, the legs untouched and hands that
-  hold one thing kept together, tuned by a `SecondarySpec`. A replaced action's pose coasts on at
+  hold one thing kept together, tuned by a `SecondarySpec`. A whole body thrown by a blow, of any
+  skeleton, is one of three things laid over its finished pose the same way (`anim/bend.rs`: the
+  parts that turn, the whole carried off its place, the legs solved again so planted feet stay where
+  they stand and step after it when it goes too far): a `Whip` (`anim/whip.rs`: springs in every
+  part, coupled, so the shock runs out from where it was struck), `Accents` (`anim/accent.rs`: struck
+  poses as data, written against the blow, snapped into and held a beat), or a `Ragdoll` alive
+  (`anim/ragdoll/alive.rs`: its muscles carrying it after its animation, let go of where a blow
+  lands and coming back). A replaced action's pose coasts on at
   the velocity it had, dying away under an eased fade, so chains do not stop at each switch. No animation
   state enters the simulation, snapshots, persistence or recordings. Cloth reads the final skinning
   exactly as for gait. `model turnaround --action` renders contact sheets over idle or a moving gait.
