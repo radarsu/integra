@@ -5,6 +5,17 @@ use crate::bound::Bound;
 use crate::shadow_cache::TileWork;
 use crate::static_mesh::Layer;
 
+/// A picture on its way back from the GPU ([`Renderer::start_reading`]).
+pub struct Reading {
+    buffer: wgpu::Buffer,
+    /// Bytes from one row to the next in `buffer`, and of a row's texels.
+    row: usize,
+    line: usize,
+    height: usize,
+    submission: wgpu::SubmissionIndex,
+    mapped: std::sync::mpsc::Receiver<Result<(), wgpu::BufferAsyncError>>,
+}
+
 impl Renderer {
     /// Draw a frame onto the surface; on a headless renderer, into its image (as
     /// [`Renderer::draw`]: [`Renderer::read_image`] reads it back), so a client runs unchanged
@@ -187,6 +198,32 @@ impl Renderer {
         self.read_back(encoder, texture)
     }
 
+    /// Begin reading back what the image holds now ([`Renderer::read_image`]) without waiting for
+    /// it: the next frame may be drawn meanwhile, the picture taken later ([`Renderer::finish_reading`]).
+    pub fn start_reading(&self) -> Result<Reading, RenderError> {
+        let Output::Image { texture } = &self.output else { return Err(RenderError::WrongTarget) };
+        let encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read image") });
+        Ok(self.copy_out(encoder, texture))
+    }
+
+    /// The picture [`Renderer::start_reading`] began to read, waiting for what is left of it.
+    pub fn finish_reading(&self, reading: Reading) -> Result<Vec<u8>, RenderError> {
+        let Reading { buffer, row, line, height, submission, mapped } = reading;
+        self.device
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
+            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        mapped
+            .recv()
+            .map_err(|e| RenderError::Readback(e.to_string()))?
+            .map_err(|e| RenderError::Readback(e.to_string()))?;
+        let mapped = buffer.get_mapped_range(..).map_err(|e| RenderError::Readback(e.to_string()))?;
+        let mut pixels = Vec::with_capacity(line * height);
+        for y in 0..height {
+            pixels.extend_from_slice(&mapped[y * row..y * row + line]);
+        }
+        Ok(pixels)
+    }
+
     /// Wait until the GPU has finished everything submitted.
     pub fn finish(&self) -> Result<(), RenderError> {
         self.device
@@ -318,9 +355,14 @@ impl Renderer {
     /// to bottom (the image's: RGBA8, sRGB).
     pub(crate) fn read_back(
         &self,
-        mut encoder: wgpu::CommandEncoder,
+        encoder: wgpu::CommandEncoder,
         texture: &wgpu::Texture,
     ) -> Result<Vec<u8>, RenderError> {
+        self.finish_reading(self.copy_out(encoder, texture))
+    }
+
+    /// Submit `encoder` with a copy of `texture` appended, on its way to be read.
+    fn copy_out(&self, mut encoder: wgpu::CommandEncoder, texture: &wgpu::Texture) -> Reading {
         let (width, height) = (texture.width(), texture.height());
         let texel = texture.format().block_copy_size(None).expect("a colour format");
         let row = (width * texel).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -347,25 +389,19 @@ impl Renderer {
             },
             wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
         );
-        self.queue.submit([encoder.finish()]);
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let submission = self.queue.submit([encoder.finish()]);
+        let (sender, mapped) = std::sync::mpsc::channel();
         readback.map_async(wgpu::MapMode::Read, .., move |result| {
             let _ = sender.send(result);
         });
-        self.device
-            .poll(wgpu::PollType::Wait { submission_index: None, timeout: None })
-            .map_err(|e| RenderError::Readback(e.to_string()))?;
-        receiver
-            .recv()
-            .map_err(|e| RenderError::Readback(e.to_string()))?
-            .map_err(|e| RenderError::Readback(e.to_string()))?;
-        let mapped = readback.get_mapped_range(..).map_err(|e| RenderError::Readback(e.to_string()))?;
-        let mut pixels = Vec::with_capacity((width * height * texel) as usize);
-        for y in 0..height as usize {
-            let start = y * row as usize;
-            pixels.extend_from_slice(&mapped[start..start + (width * texel) as usize]);
+        Reading {
+            buffer: readback,
+            row: row as usize,
+            line: (width * texel) as usize,
+            height: height as usize,
+            submission,
+            mapped,
         }
-        Ok(pixels)
     }
 
     pub(crate) fn ensure_composite(&mut self, format: wgpu::TextureFormat) {

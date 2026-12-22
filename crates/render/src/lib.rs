@@ -261,6 +261,7 @@ mod decals;
 mod distortion;
 mod effects;
 mod encode;
+pub use encode::Reading;
 #[cfg(test)]
 mod feedback;
 #[cfg(test)]
