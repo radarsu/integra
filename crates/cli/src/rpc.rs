@@ -16,6 +16,9 @@
 //!   `"name"` is who is speaking, empty unless given)
 //! {"id":3,"method":"step","params":{"session":1,"ticks":30,
 //!     "commands":{"1":{"move":[0,1],"aim":[0,0,1],"jump":true}},"bots":true}}
+//!   (`"asks": {"1": [{"game.Trade": {"Buy": {"what": 7}}}]}`: what actors ask of the rules once, in
+//!   the first tick stepped, each by its kind's name (`schema` lists them under `"asks"`); the
+//!   result says what became of each under `"answers"`)
 //! {"id":4,"method":"inspect","params":{"session":1,"components":["game.Player"]}}
 //! {"id":5,"method":"snapshot","params":{"session":1}}               -> {"snapshot":0,...}
 //! {"id":6,"method":"fork","params":{"session":1}}                   -> {"session":2}
@@ -34,8 +37,10 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use integra_host::{Recorder, Run};
+use integra_kernel::ask::ActorAsk;
 use integra_kernel::{
-    ActorId, Bot, EntityId, Event, Filter, Game, Op, Partition, Profile, Record, Snapshot, TickInput, Toolkit, tool,
+    ActorId, Answered, Asked, Bot, EntityId, Event, Filter, Game, Op, Partition, Profile, Record, Schema, Snapshot,
+    TickInput, Toolkit, World, tool,
 };
 use serde_json::{Value, json};
 
@@ -191,6 +196,9 @@ impl<G: Toolkit> Server<G> {
                     }
                 }
                 let session = self.session(p)?;
+                // Made once: in the first tick's input.
+                let mut asks = asks(session.partition.world().schema(), &p["asks"])?;
+                let mut answers = Vec::new();
                 let mut ops = Vec::new();
                 for _ in 0..ticks {
                     let world = session.partition.world();
@@ -199,6 +207,9 @@ impl<G: Toolkit> Server<G> {
                     input.ops = std::mem::take(&mut session.ops);
                     for (&actor, &command) in &commands {
                         input.set_command(actor, command);
+                    }
+                    for (actor, ask) in std::mem::take(&mut asks) {
+                        input.add_ask(actor, ask);
                     }
                     if use_bots {
                         for seat in G::last_commands(world) {
@@ -215,6 +226,7 @@ impl<G: Toolkit> Server<G> {
                     if let Some(recorder) = &mut session.recorder {
                         recorder.record(&input, &session.partition).map_err(|e| e.to_string())?;
                     }
+                    answers.extend(input.asks.iter().map(|a| answered(session.partition.world(), a)));
                     for (op, report) in input.ops.iter().zip(reports) {
                         ops.push(match report {
                             Ok(result) => json!({ "tool": op.tool, "tick": input.tick, "ok": true, "result": result }),
@@ -229,6 +241,9 @@ impl<G: Toolkit> Server<G> {
                 let mut result = json!({ "tick": partition.tick(), "hash": partition.hash(), "summary": G::summary(partition.world()) });
                 if !ops.is_empty() {
                     result["ops"] = ops.into();
+                }
+                if !answers.is_empty() {
+                    result["answers"] = answers.into();
                 }
                 Ok(result)
             }
@@ -298,6 +313,37 @@ impl<G: Toolkit> Server<G> {
         let id = p["session"].as_u64().ok_or("`session` is required")?;
         self.sessions.get_mut(&id).ok_or_else(|| format!("no session {id}"))
     }
+}
+
+/// The asks `value` says (`{ "<actor>": [{ "<kind's name>": <the ask> }] }`; null: none), each
+/// actor's numbered from 1.
+fn asks(schema: &Schema, value: &Value) -> Result<Vec<(ActorId, Asked)>, String> {
+    let mut asks = Vec::new();
+    for (actor, made) in value.as_object().into_iter().flatten() {
+        let actor = ActorId(actor.parse().map_err(|_| format!("`{actor}` is not an actor id"))?);
+        let made = made.as_array().ok_or("`asks` holds a list for each actor")?;
+        for (at, ask) in made.iter().enumerate() {
+            let one = ask.as_object().filter(|o| o.len() == 1).and_then(|o| o.iter().next());
+            let (name, ask) = one.ok_or_else(|| format!("an ask is `{{ \"<name>\": … }}`, not {ask}"))?;
+            let kind = schema.asks().iter().find(|k| k.name == name).ok_or_else(|| {
+                let names: Vec<&str> = schema.asks().iter().map(|k| k.name).collect();
+                format!("no ask `{name}` (asks: {})", names.join(", "))
+            })?;
+            asks.push((actor, kind.parse(at as u32 + 1, ask)?));
+        }
+    }
+    Ok(asks)
+}
+
+/// What the tick `world` was just stepped to made of `ask`: done, refused and why, or nothing
+/// (nobody to carry it out for).
+fn answered(world: &World, ask: &ActorAsk) -> Value {
+    let kind = world.schema().asks().iter().find(|k| k.kind == ask.ask.kind).expect("parsed as one");
+    let answer = world.emitted::<Answered>().find(|a| a.kind == ask.ask.kind && a.serial == ask.ask.serial);
+    let mut said = answer.map_or_else(|| json!({ "done": false }), |a| kind.answer(&a));
+    said["actor"] = ask.actor.0.into();
+    said["ask"] = kind.name.into();
+    said
 }
 
 fn strings(value: &Value) -> Vec<String> {

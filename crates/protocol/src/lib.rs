@@ -68,6 +68,14 @@
 //!   Words to a home are passed on at most once and kept nowhere: whoever is not playing as they
 //!   are said never hears them, and a node too busy to take them drops them.
 //!
+//! ## Asks
+//!
+//! What a player asks of the rules once (`integra_kernel::ask`) rides the commands
+//! ([`Sent::asks`]), numbered from 1 for the actor who asks. The server takes each number once, in
+//! order, whatever became of the command it came with, and says the last it took with every state
+//! ([`StateMsg::asked`]); the client sends one again whose command was applied without it. What
+//! became of an ask is a signal to whoever asked alone (`integra_kernel::Answered`).
+//!
 //! ## Signals
 //!
 //! What a tick emitted for whoever shows it (`integra_kernel::signal`: an explosion, a blow, words)
@@ -166,7 +174,7 @@ pub use replication::{
     StateDecoder, StateEncoder, StateInbox, StateUpdate, Taken,
 };
 
-use integra_kernel::{ActorId, Participant, Profile};
+use integra_kernel::{ActorId, Participant, Profile, Sent};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -192,9 +200,10 @@ use serde::{Deserialize, Serialize};
 /// [`ServerMsg::NotSecured`], `provisional` in `Welcome` and `Characters`). 26: words said to a
 /// home ([`Audience`] in [`ClientMsg::Say`], [`ServerMsg::Heard`], [`ServerMsg::Unsaid`]). 27: how a new
 /// character begins (`start` in [`Play::New`]). 28: packet-local compression of input datagrams.
-/// 29: no choice of how a new character begins (`start` gone from [`Play::New`]).
+/// 29: no choice of how a new character begins (`start` gone from [`Play::New`]). 30: asks ride the
+/// commands ([`Sent`], [`StateMsg::asked`]).
 /// Clients and servers must be updated together.
-pub const PROTOCOL_VERSION: u32 = 29;
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// The longest message a client may send after its `Hello`, in bytes. Inputs are a handful of
 /// bytes.
@@ -304,7 +313,7 @@ pub enum ClientMsg<C> {
     Input {
         epoch: u8,
         seq: u32,
-        command: C,
+        command: Sent<C>,
     },
     /// Commands as datagrams (WebTransport): the one numbered `seq` and, before it, those the
     /// server had not acknowledged when it went, oldest first (`commands` ends with `seq`'s), up
@@ -316,7 +325,7 @@ pub enum ClientMsg<C> {
     Inputs {
         epoch: u8,
         seq: u32,
-        commands: Vec<C>,
+        commands: Vec<Sent<C>>,
         ack: Option<u64>,
     },
     /// The client decoded the state numbered `state` (`StateUpdate::id`), the newest it has
@@ -720,6 +729,8 @@ pub enum Refusal {
 pub struct StateMsg {
     /// The last of this client's commands the server has applied (0 before the first).
     pub ack: u32,
+    /// The last of this client's asks the server has taken (0 before the first; see *Asks*).
+    pub asked: u32,
     /// How many of this client's commands wait in the server's queue.
     pub queued: u16,
     /// The smallest wait on the server, in ms, of the commands applied since the state before
@@ -785,7 +796,7 @@ const PACKED_INPUTS: u8 = 127;
 /// [`ClientMsg::Inputs`] as a datagram, encoded: the newest of `commands` (oldest first, numbered
 /// one after another up to `seq`; at least one) and before it as many of the others as fit in
 /// [`MAX_CLIENT_DATAGRAM`] bytes, [`INPUT_REDUNDANCY`] in all at most; with `ack`.
-pub fn inputs_datagram<C: Serialize + Clone>(epoch: u8, seq: u32, commands: &[C], ack: Option<u64>) -> Vec<u8> {
+pub fn inputs_datagram<C: Serialize + Clone>(epoch: u8, seq: u32, commands: &[Sent<C>], ack: Option<u64>) -> Vec<u8> {
     let mut from = commands.len().saturating_sub(INPUT_REDUNDANCY);
     loop {
         let mut bytes = encode(&ClientMsg::Inputs { epoch, seq, commands: commands[from..].to_vec(), ack });

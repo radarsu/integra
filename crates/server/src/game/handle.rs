@@ -65,7 +65,7 @@ pub(crate) struct Input<C> {
     pub(crate) session: u64,
     pub(crate) epoch: u8,
     pub(crate) seq: u32,
-    pub(crate) command: C,
+    pub(crate) command: Sent<C>,
     pub(crate) arrived: Instant,
 }
 
@@ -155,7 +155,7 @@ impl<C: Command> GameHandle<C> {
     /// A command, stamped with when it came off the socket (the simulation thread only looks at
     /// its inbox once per tick, so it could not tell). Dropped unless `epoch` is the session's
     /// current one, and dropped (counted: `input_overflows`) while the inbox, everyone's, is full.
-    pub fn input(&self, session: u64, epoch: u8, seq: u32, command: C) {
+    pub fn input(&self, session: u64, epoch: u8, seq: u32, command: Sent<C>) {
         if self.inputs.try_send(Input { session, epoch, seq, command, arrived: Instant::now() }).is_err() {
             self.metrics.input_overflows.fetch_add(1, Ordering::Relaxed);
         }

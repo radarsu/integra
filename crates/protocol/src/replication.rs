@@ -132,6 +132,7 @@ pub struct StateUpdate {
     /// ([`Baseline::Acknowledged`]).
     pub base: Option<u64>,
     pub ack: u32,
+    pub asked: u32,
     pub queued: u16,
     pub buffered_ms: f32,
     pub travel: Travel,
@@ -190,6 +191,7 @@ struct Decoded {
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Head {
     pub ack: u32,
+    pub asked: u32,
     pub queued: u16,
     pub buffered_ms: f32,
     pub travel: Travel,
@@ -319,6 +321,7 @@ impl StateEncoder {
             id: self.id,
             base,
             ack: head.ack,
+            asked: head.asked,
             queued: head.queued,
             buffered_ms: head.buffered_ms,
             travel: head.travel,
@@ -364,7 +367,7 @@ impl StateEncoder {
 impl Head {
     /// What `state` says, with how it travelled.
     pub fn of(state: &StateMsg, travel: Travel) -> Head {
-        Head { ack: state.ack, queued: state.queued, buffered_ms: state.buffered_ms, travel }
+        Head { ack: state.ack, asked: state.asked, queued: state.queued, buffered_ms: state.buffered_ms, travel }
     }
 }
 
@@ -427,6 +430,7 @@ struct Update<'a> {
     id: u64,
     base: Option<u64>,
     ack: u32,
+    asked: u32,
     queued: u16,
     buffered_ms: f32,
     travel: Travel,
@@ -572,6 +576,7 @@ impl StateDecoder {
         self.id = Some(update.id);
         Ok(ServerMsg::State(StateMsg {
             ack: update.ack,
+            asked: update.asked,
             queued: update.queued,
             buffered_ms: update.buffered_ms,
             travel: update.travel,
@@ -660,6 +665,7 @@ mod tests {
     fn state(world: &World) -> StateMsg {
         StateMsg {
             ack: 0,
+            asked: 0,
             queued: 0,
             buffered_ms: 0.0,
             travel: Travel::default(),

@@ -7,6 +7,7 @@ use integra_math::hash::{Fnv64, fnv64};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::ask::{Answered, Ask, AskInfo, Asker};
 use crate::closure::Needs;
 use crate::edge::{Edge, EdgeInfo};
 use crate::column::{AnyColumn, Column};
@@ -79,6 +80,9 @@ pub struct Schema {
     arrival_needs: Vec<fn(&Record, &mut Needs)>,
     /// Kinds of letter ([`crate::mail`]), in registration order.
     letters: Vec<LetterInfo>,
+    /// Kinds of ask ([`crate::ask`]), in registration order, and whom one is carried out for.
+    asks: Vec<AskInfo>,
+    asker: Option<Asker>,
     /// What features do to a world loaded from storage ([`crate::hosting::restore`]), each by its
     /// name, in registration order.
     restores: Vec<(&'static str, Restore)>,
@@ -189,6 +193,24 @@ impl Schema {
         &self.letters
     }
 
+    /// The kinds of ask actors may make of a world of this schema ([`crate::ask`]), in order.
+    pub fn asks(&self) -> &[AskInfo] {
+        &self.asks
+    }
+
+    /// Whom an actor's asks are carried out for ([`SchemaBuilder::askers`]).
+    pub(crate) fn asker(&self) -> Option<Asker> {
+        self.asker
+    }
+
+    /// A JSON description of every kind of ask: its name, its version and what it may say (its
+    /// variants, or its fields).
+    pub fn describe_asks(&self) -> serde_json::Value {
+        serde_json::Value::Array(
+            self.asks.iter().map(|a| serde_json::json!({ "name": a.name, "version": a.version, "says": a.says })).collect(),
+        )
+    }
+
     /// What the features of this schema do to a world loaded from storage, each by its name, in
     /// order ([`SchemaBuilder::restored`]).
     pub fn restores(&self) -> &[(&'static str, Restore)] {
@@ -276,6 +298,8 @@ pub struct SchemaBuilder {
     needs: Vec<ComponentNeeds>,
     arrival_needs: Vec<fn(&Record, &mut Needs)>,
     letters: Vec<LetterInfo>,
+    asks: Vec<AskInfo>,
+    asker: Option<Asker>,
     restores: Vec<(&'static str, Restore)>,
     instances: Vec<BuildInstance>,
 }
@@ -422,6 +446,31 @@ impl SchemaBuilder {
         self
     }
 
+    /// A kind of ask ([`crate::ask`]): what an actor may ask of the rules once. A schema with asks
+    /// also has the signal that answers them ([`Answered`]), and says who asks
+    /// ([`SchemaBuilder::askers`]).
+    pub fn ask<T: Ask>(mut self) -> Self {
+        let info = AskInfo::of::<T>();
+        assert!(
+            self.asks.iter().all(|a| a.kind != info.kind),
+            "ask `{}` is registered twice (or its name hashes as another's)",
+            T::NAME
+        );
+        if self.asks.is_empty() {
+            self = self.signal::<Answered>();
+        }
+        self.asks.push(info);
+        self
+    }
+
+    /// Whom an actor's asks are carried out for: the entity it plays, or none while none may be
+    /// (it plays nobody, the world is held still).
+    pub fn askers(mut self, asker: Asker) -> Self {
+        assert!(self.asker.is_none(), "who asks is said twice");
+        self.asker = Some(asker);
+        self
+    }
+
     /// An edge ([`crate::edge`]): what the rules emit when a component of `E::Of` changes over a
     /// step. Its component must be registered too (before or after).
     pub fn edge<E: Edge>(mut self) -> Self {
@@ -483,6 +532,13 @@ impl SchemaBuilder {
             hash.write(l.name.as_bytes());
             hash.write(&(l.size as u64).to_le_bytes());
         }
+        for a in &self.asks {
+            a.fingerprint(&mut hash);
+        }
+        assert!(
+            self.asks.is_empty() || self.asker.is_some(),
+            "asks are registered, but not whom one is carried out for (`askers`)"
+        );
         for (edge, component) in &self.edges {
             assert!(
                 self.by_name.contains_key(component),
@@ -518,6 +574,8 @@ impl SchemaBuilder {
             needs: self.needs,
             arrival_needs: self.arrival_needs,
             letters: self.letters,
+            asks: self.asks,
+            asker: self.asker,
             restores: self.restores,
             instances: self.instances,
         }

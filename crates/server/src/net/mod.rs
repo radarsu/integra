@@ -113,7 +113,7 @@ use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use integra_cluster::{ControlReply, ControlRequest, Founder, Kept, Location, Routed, SignedIn, Traveller};
 use integra_analytics::{self as analytics, Event as AnalyticsEvent};
 use integra_host::Link;
-use integra_kernel::{Command, Hosting, Profile, Record};
+use integra_kernel::{Command, Hosting, Profile, Record, Sent};
 use integra_protocol::{
     Audience, Auth, Character, ClientMsg, Head, INPUT_REDUNDANCY, MAX_CLIENT_MESSAGE, MAX_FOUND_BYTES,
     MAX_HELLO_MESSAGE, MAX_KNOWN_CONTENT, MAX_SAY_BYTES, MAX_STATE_INTERVAL, PARTITION_NAME_LENGTH, PROTOCOL_VERSION,
@@ -1039,8 +1039,17 @@ pub(crate) async fn session<G: Hosting>(
                     break Some(ServerMsg::Refused { kind: Refusal::Misbehaved, reason: "malformed messages".into() });
                 }
             }
+            Ok(ClientMsg::Input { command, .. }) if !command.fits() => {
+                garbage += 1;
+                if garbage > MAX_GARBAGE {
+                    break Some(ServerMsg::Refused { kind: Refusal::Misbehaved, reason: "malformed messages".into() });
+                }
+            }
             Ok(ClientMsg::Inputs { seq, commands, .. })
-                if commands.is_empty() || commands.len() > INPUT_REDUNDANCY || (seq as usize) < commands.len() =>
+                if commands.is_empty()
+                    || commands.len() > INPUT_REDUNDANCY
+                    || (seq as usize) < commands.len()
+                    || !commands.iter().all(Sent::fits) =>
             {
                 garbage += 1;
                 if garbage > MAX_GARBAGE {

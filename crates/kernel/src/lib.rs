@@ -57,6 +57,7 @@
 
 pub mod analytics;
 pub mod closure;
+pub mod ask;
 mod column;
 mod component;
 pub mod content;
@@ -90,6 +91,7 @@ pub mod view;
 mod world;
 pub mod words;
 
+pub use ask::{Answered, Ask, Asked, Sent};
 pub use component::{Component, ComponentInfo, Schema, SchemaBuilder};
 pub use closure::{Curator, Needed, Needs};
 pub use def::{Def, DefId, Definition, Defs, Draft, Library, Provenance};

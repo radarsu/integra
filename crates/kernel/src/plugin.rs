@@ -221,6 +221,21 @@ impl<C> Rules<C> {
         self
     }
 
+    /// Something actors may ask of this feature once ([`crate::ask`]): what `T` says it is, carried
+    /// out by a system of its own named [`Ask::NAME`](crate::Ask::NAME); place it with the
+    /// [`Placement`] returned.
+    pub fn ask<T: crate::Ask>(&mut self) -> Placement<'_, C> {
+        self.schema = Some(self.builder().ask::<T>());
+        self.system(T::NAME, crate::ask::carry_out::<T, C>)
+    }
+
+    /// Whom an actor's asks are carried out for ([`crate::ask`]): the entity it plays, or none while
+    /// none may be (it plays nobody here, the world is held still). A game with asks says it once.
+    pub fn askers(&mut self, asker: crate::ask::Asker) -> &mut Self {
+        self.schema = Some(self.builder().askers(asker));
+        self
+    }
+
     /// Components registered by a library, through its own registration function (one that takes
     /// a [`SchemaBuilder`] and returns it).
     pub fn components(&mut self, register: impl FnOnce(SchemaBuilder) -> SchemaBuilder) -> &mut Self {

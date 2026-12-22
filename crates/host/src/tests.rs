@@ -256,3 +256,207 @@ fn a_node_file_naming_too_many_children_is_refused() {
     let error = crate::content_files::decode_node(&file).unwrap_err();
     assert!(error.contains("more than a node may name"), "{error}");
 }
+
+mod asks {
+    //! What a player asks once (`integra_kernel::ask`), from a client's prediction to the tick that
+    //! carries it out, however the commands it rides fare on the way.
+
+    use std::collections::VecDeque;
+
+    use integra_client::{Outcome, Predictor};
+    use integra_kernel::{Ask, Asked, Hosting, Origin, Profile, Record, Sent, Signals};
+    use integra_protocol::{ClientMsg, StateMsg, Travel};
+    use integra_toy::{Gift, NotGiven};
+
+    use super::*;
+
+    /// A square with two players of records of their own: the actors and the presses each has.
+    fn square() -> (Authority<Toy>, ActorId, ActorId) {
+        let mut authority = Authority::new(Partition::new(0));
+        let mut join = |identity: u64, presses: u64| {
+            let record = Record(presses.to_le_bytes().to_vec());
+            authority.join_as(identity, "", 0, Profile::NONE, record, Origin::UNKNOWN, false)
+        };
+        let (giver, taker) = (join(11, 5), join(12, 0));
+        authority.step();
+        (authority, giver, taker)
+    }
+
+    /// The presses of the character `identity`, as the last tick's records say, if they changed.
+    fn told(authority: &Authority<Toy>, identity: u64) -> Option<u64> {
+        let records = Toy::records(authority.partition().world());
+        let (_, record) = records.into_iter().find(|(i, _)| *i == identity)?;
+        Some(u64::from_le_bytes(record.0.try_into().expect("eight bytes")))
+    }
+
+    fn gift(serial: u32, to: ActorId, presses: u64) -> Asked {
+        Asked::new(serial, &Gift { to: to.0, presses })
+    }
+
+    fn sent(asks: Vec<Asked>) -> Sent<Press> {
+        Sent { command: Press::default(), asks }
+    }
+
+    #[test]
+    fn an_ask_is_carried_out_once_however_often_it_comes() {
+        let (mut authority, giver, taker) = square();
+        authority.submit(giver, 1, sent(vec![gift(1, taker, 2)]), 0.0);
+        assert_eq!(authority.step().asks.len(), 1);
+        assert_eq!((told(&authority, 11), told(&authority, 12)), (Some(3), Some(2)));
+        assert_eq!(authority.asked(giver), 1);
+        // The next commands carry it again (the client had not heard yet), and then none comes and
+        // the last is repeated.
+        authority.submit(giver, 2, sent(vec![gift(1, taker, 2)]), 0.0);
+        for _ in 0..4 {
+            assert!(authority.step().asks.is_empty(), "never twice");
+        }
+        assert_eq!(told(&authority, 12), None, "nothing changed since");
+    }
+
+    #[test]
+    fn a_backlog_folded_away_keeps_every_ask_in_order() {
+        let (mut authority, giver, taker) = square();
+        for seq in 1..=MAX_QUEUE as u32 + 1 {
+            let asks = if seq % 5 == 0 { vec![gift(seq / 5, taker, 1)] } else { Vec::new() };
+            authority.submit(giver, seq, sent(asks), 0.0);
+        }
+        assert_eq!(authority.queued(giver) as usize, KEEP_AFTER_COLLAPSE);
+        let mut serials = Vec::new();
+        for _ in 0..KEEP_AFTER_COLLAPSE {
+            serials.extend(authority.step().asks.iter().map(|a| a.ask.serial));
+        }
+        assert_eq!(serials, [1, 2, 3], "none lost with the commands dropped, none twice, in the order asked");
+        assert_eq!(told(&authority, 12).or(Some(3)), Some(3));
+    }
+
+    #[test]
+    fn what_is_no_ask_or_nobodys_does_nothing_and_is_taken() {
+        let (mut authority, giver, taker) = square();
+        let garbled = Asked { body: vec![0xFF; 3], ..gift(1, taker, 1) };
+        let unknown = Asked { kind: 7, ..gift(2, taker, 1) };
+        authority.submit(giver, 1, sent(vec![garbled, unknown]), 0.0);
+        authority.step();
+        assert_eq!(authority.asked(giver), 2, "taken, so the client stops sending them");
+        assert!(authority.partition().world().signals().is_empty(), "and not answered");
+        assert_eq!(told(&authority, 12), None);
+    }
+
+    /// A client and its server, `drop_up` saying which of the client's messages (by the number of
+    /// their command) are lost on the way; its states all arrive, a trip later.
+    struct Link {
+        authority: Authority<Toy>,
+        client: Predictor<Toy>,
+        states: VecDeque<StateMsg>,
+        signals: Vec<u8>,
+        drop_up: fn(u32) -> bool,
+        carried_out: Vec<u32>,
+    }
+
+    impl Link {
+        fn new(drop_up: fn(u32) -> bool) -> (Link, ActorId) {
+            let (authority, giver, taker) = square();
+            let mut link = Link {
+                authority,
+                client: Predictor::new(giver),
+                states: VecDeque::new(),
+                signals: Vec::new(),
+                drop_up,
+                carried_out: Vec::new(),
+            };
+            for _ in 0..4 {
+                link.tick();
+            }
+            (link, taker)
+        }
+
+        fn tick(&mut self) {
+            if let Some(ClientMsg::Input { seq, command, .. }) = self.client.local_tick(Press::default())
+                && !(self.drop_up)(seq)
+            {
+                self.authority.submit(self.client.actor(), seq, command, 0.0);
+            }
+            let input = self.authority.step();
+            self.carried_out.extend(input.asks.iter().map(|a| a.ask.serial));
+            let (world, me) = (self.authority.partition().world(), self.client.actor());
+            world.signals().clone().own_to(world.schema(), Toy::actor_entity(world, me)).encode(&mut self.signals);
+            self.states.push_back(StateMsg {
+                ack: self.authority.acked(me),
+                asked: self.authority.asked(me),
+                queued: self.authority.queued(me),
+                buffered_ms: 1.0,
+                travel: Travel::default(),
+                snapshot: self.authority.partition().view_snapshot(me).into_bytes(),
+                signals: std::mem::take(&mut self.signals),
+            });
+            if self.states.len() > 2 {
+                let state = self.states.pop_front().expect("checked");
+                self.client.on_state(&state).expect("a state of this world");
+            }
+        }
+    }
+
+    #[test]
+    fn an_ask_is_predicted_at_once_and_settled_by_the_server() {
+        let (mut link, taker) = Link::new(|_| false);
+        let serial = link.client.ask(&Gift { to: taker.0, presses: 2 });
+        let asked = |link: &Link| link.client.asks().last::<Gift>().expect("asked");
+        assert_eq!((asked(&link).outcome, asked(&link).settled), (Outcome::Unknown, false));
+        link.tick();
+        let predicted = asked(&link);
+        assert_eq!((predicted.serial, predicted.outcome, predicted.settled), (serial, Outcome::Done, false));
+        assert!(link.client.asks().pending::<Gift>());
+        for _ in 0..4 {
+            link.tick();
+        }
+        assert_eq!((asked(&link).outcome, asked(&link).settled), (Outcome::Done, true));
+        assert_eq!(link.client.asks().unsettled(), 0);
+
+        // Refused, with the reason itself; a refusal counts once the server said it.
+        link.client.ask(&Gift { to: taker.0, presses: 9 });
+        link.tick();
+        assert_eq!(asked(&link).outcome, Outcome::Refused(NotGiven::TooFew { has: 3 }));
+        assert_eq!(link.client.asks().refused::<Gift>(), None, "predicted, not said yet");
+        for _ in 0..4 {
+            link.tick();
+        }
+        assert_eq!(link.client.asks().refused::<Gift>(), Some(NotGiven::TooFew { has: 3 }));
+        link.client.asks_mut().forget::<Gift>();
+        assert!(link.client.asks().last::<Gift>().is_none());
+    }
+
+    #[test]
+    fn an_ask_whose_command_is_lost_goes_with_the_next_and_in_order() {
+        // Every other command never arrives (a link with nothing to send one again), so half the
+        // asks lose the command they went with.
+        let (mut link, taker) = Link::new(|seq| seq % 2 == 0);
+        for _ in 0..3 {
+            link.client.ask(&Gift { to: taker.0, presses: 1 });
+            link.tick();
+        }
+        for _ in 0..20 {
+            link.tick();
+        }
+        assert_eq!(link.carried_out, [1, 2, 3], "each once, in the order asked");
+        assert_eq!(link.client.asks().unsettled(), 0);
+        let last = link.client.asks().last::<Gift>().expect("asked");
+        assert_eq!((last.outcome, last.settled), (Outcome::Done, true));
+    }
+
+    #[test]
+    fn an_answer_is_for_whoever_asked_alone() {
+        let (mut authority, giver, taker) = square();
+        authority.submit(giver, 1, sent(vec![gift(1, taker, 1)]), 0.0);
+        authority.step();
+        let world = authority.partition().world();
+        let to = |actor| world.signals().clone().own_to(world.schema(), Toy::actor_entity(world, actor));
+        assert_eq!((to(giver).len(), to(taker).len()), (1, 0));
+        assert!(world.signals().clone().own_to(world.schema(), None).is_empty());
+        let (who, done) = world.answers::<Gift>().next().expect("answered");
+        assert_eq!((Some(who), done), (Toy::actor_entity(world, giver), Ok(())));
+        let read = |bytes: &[u8]| Signals::decode(world.schema(), bytes).expect("read back");
+        let mut bytes = Vec::new();
+        to(giver).encode(&mut bytes);
+        assert_eq!(read(&bytes)[0].len(), 1);
+        assert_eq!(Gift::NAME, world.schema().asks()[0].name);
+    }
+}

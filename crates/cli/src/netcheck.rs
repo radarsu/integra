@@ -199,7 +199,7 @@ struct Transport<C> {
     connection: wtransport::Connection,
     send: wtransport::SendStream,
     messages: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
-    inputs: VecDeque<(u8, u32, C)>,
+    inputs: VecDeque<(u8, u32, integra_kernel::Sent<C>)>,
     _readers: Vec<tokio::task::AbortHandle>,
 }
 
@@ -223,7 +223,7 @@ impl<C: serde::Serialize + Clone> Wire<C> {
                     }
                     let first = seq + 1 - t.inputs.len() as u32;
                     let unbroken = t.inputs.iter().zip(first..).all(|((_, s, _), n)| *s == n);
-                    let commands: Vec<C> = if unbroken {
+                    let commands: Vec<integra_kernel::Sent<C>> = if unbroken {
                         t.inputs.iter().map(|(_, _, c)| c.clone()).collect()
                     } else {
                         vec![command.clone()]

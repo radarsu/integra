@@ -113,6 +113,7 @@ impl Encoder {
             id: self.id,
             base,
             ack: state.ack,
+            asked: state.asked,
             queued: state.queued,
             buffered_ms: state.buffered_ms,
             travel,

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::ask::ActorAsk;
 use crate::id::ActorId;
 use crate::tool::Op;
 
@@ -20,6 +21,9 @@ pub struct TickInput<C> {
     pub ops: Vec<Op>,
     /// At most one command per actor, sorted by actor.
     pub commands: Vec<ActorCommand<C>>,
+    /// What actors asked once ([`crate::ask`]), each in this one tick of all: sorted by actor, each
+    /// actor's in the order asked.
+    pub asks: Vec<ActorAsk>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,7 +266,7 @@ pub struct ActorCommand<C> {
 
 impl<C> TickInput<C> {
     pub fn new(tick: u64) -> Self {
-        TickInput { tick, events: Vec::new(), ops: Vec::new(), commands: Vec::new() }
+        TickInput { tick, events: Vec::new(), ops: Vec::new(), commands: Vec::new(), asks: Vec::new() }
     }
 
     pub fn command(&self, actor: ActorId) -> Option<&C> {

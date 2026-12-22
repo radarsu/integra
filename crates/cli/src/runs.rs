@@ -373,6 +373,7 @@ pub fn schema<G: Toolkit>() -> Value {
         "fingerprint": format!("{:016x}", schema.fingerprint()),
         "components": schema.describe(),
         "tables": schema.describe_tables(),
+        "asks": schema.describe_asks(),
         "systems": G::schedule().systems().iter().map(|s| s.name).collect::<Vec<_>>(),
         "command": G::describe_command(),
         "levels": G::levels(),

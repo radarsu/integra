@@ -492,7 +492,8 @@ fn present<G: Game>(world: &World, actor: ActorId) -> bool {
 /// ticks of it (a replay played fast shows what it can, not a flood).
 fn keep_signals(said: &mut Vec<Signals>, world: &World) {
     if !world.signals().is_empty() {
-        said.push(world.signals().without_private(world.schema()));
+        // Nor what one player's client alone is told: a watcher is none of theirs.
+        said.push(world.signals().without_private(world.schema()).own_to(world.schema(), None));
     }
     if said.len() > MAX_STEPS {
         said.remove(0);

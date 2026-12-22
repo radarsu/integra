@@ -16,6 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use integra_kernel::Sent;
 use integra_protocol::framing::{self, Frames};
 use integra_protocol::{ClientMsg, INPUT_REDUNDANCY, MAX_SNAPSHOT_BYTES, encode, inputs_datagram};
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
@@ -91,7 +92,7 @@ struct Datagrams<C> {
     writer: JsValue,
     /// The commands the server has not acknowledged (epoch, number, command), oldest first, the
     /// newest [`INPUT_REDUNDANCY`] of them: each datagram carries them again.
-    inputs: VecDeque<(u8, u32, C)>,
+    inputs: VecDeque<(u8, u32, Sent<C>)>,
     /// A command came since the last datagram that carried commands.
     unsent: bool,
     /// The newest state decoded and not yet acknowledged.
@@ -110,7 +111,7 @@ fn flush<C: Serialize + Clone + 'static>(datagrams: &Rc<RefCell<Datagrams<C>>>) 
     let bytes = match d.inputs.back() {
         Some(&(epoch, seq, _)) if d.unsent => {
             // Only an unbroken run ending with the newest: the server numbers them from the last.
-            let mut commands: Vec<C> = Vec::with_capacity(d.inputs.len());
+            let mut commands: Vec<Sent<C>> = Vec::with_capacity(d.inputs.len());
             let mut expected = seq;
             for (_, s, command) in d.inputs.iter().rev() {
                 if *s != expected {
@@ -231,7 +232,7 @@ impl<C: Serialize + Clone + 'static> Transport<C> {
     }
 
     /// Send the command numbered `seq`, with those before it in its epoch.
-    pub(super) fn input(&self, epoch: u8, seq: u32, command: C) {
+    pub(super) fn input(&self, epoch: u8, seq: u32, command: Sent<C>) {
         let mut datagrams = self.datagrams.borrow_mut();
         let inputs = &mut datagrams.inputs;
         inputs.retain(|(e, s, _)| *e == epoch && *s < seq);

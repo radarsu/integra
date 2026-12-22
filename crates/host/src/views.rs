@@ -158,8 +158,11 @@ impl Views {
             job.marks = job.cache.take_marks(&snapshot).unwrap_or_default();
             job.snapshot = snapshot;
             let mut signals = Vec::new();
+            // What is one client's alone goes to nobody else, whatever the game's view lets by.
+            let world = worlds[job.world];
+            let avatar = G::actor_entity(world, viewer);
             for batch in &job.batches {
-                let seen = view.signals(viewer, batch);
+                let seen = view.signals(viewer, batch).own_to(world.schema(), avatar);
                 if !seen.is_empty() {
                     seen.encode(&mut signals);
                 }

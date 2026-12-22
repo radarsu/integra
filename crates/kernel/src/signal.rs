@@ -52,6 +52,9 @@ pub trait Signal: Pod + Serialize + DeserializeOwned + Send + Sync + 'static {
     /// Whether it is for the driver alone (analytics: [`crate::analytics::Fact`]), never sent to a
     /// client ([`Signals::without_private`]).
     const PRIVATE: bool = false;
+    /// Whether it is for whoever plays its first [party](Signal::parties) and no other client,
+    /// whatever a game's view says ([`Signals::own_to`]).
+    const OWN: bool = false;
     /// The entities it is about (who struck and who was struck, who set it off), or
     /// [`EntityId::NONE`]: part of its [`SignalKey`], and what a client asks to tell whether it is
     /// its own to predict. Must depend on nothing but the value.
@@ -65,6 +68,8 @@ pub struct SignalInfo {
     pub size: usize,
     /// [`Signal::PRIVATE`].
     pub private: bool,
+    /// [`Signal::OWN`].
+    pub own: bool,
     pub(crate) type_id: TypeId,
     pub(crate) parties: fn(&[u8]) -> [EntityId; 2],
     pub(crate) json: fn(&[u8]) -> serde_json::Value,
@@ -77,6 +82,7 @@ impl SignalInfo {
             version: T::VERSION,
             size: size_of::<T>(),
             private: T::PRIVATE,
+            own: T::OWN,
             type_id: TypeId::of::<T>(),
             parties: |bytes| bytemuck::pod_read_unaligned::<T>(bytes).parties(),
             json: |bytes| serde_json::to_value(bytemuck::pod_read_unaligned::<T>(bytes)).unwrap_or(serde_json::Value::Null),
@@ -268,6 +274,17 @@ impl Signals {
             return self.clone();
         }
         self.filtered(|s| !signals[s.key.kind as usize].private)
+    }
+
+    /// Of the signals that are one client's alone ([`Signal::OWN`]), only those of the client
+    /// playing `avatar` (none: of nobody's), and of the others every one: what a driver sends a
+    /// client, after the game's view.
+    pub fn own_to(self, schema: &Schema, avatar: Option<EntityId>) -> Signals {
+        let signals = schema.signals();
+        if self.records.iter().all(|r| !signals[r.kind as usize].own) {
+            return self;
+        }
+        self.filtered(|s| !signals[s.key.kind as usize].own || avatar == Some(s.key.parties[0]))
     }
 
     /// These, each value of kind `T` (registered in `schema`) changed by `edit`: what a view tells

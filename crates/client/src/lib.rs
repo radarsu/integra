@@ -120,14 +120,15 @@
 //! - [`EntityMap`] ([`entities`]) keeps presentation's state per entity, forgetting what is gone
 //!   and every world but the one drawn by itself.
 //!
-//! **Asks made once** ride the commands: [`Riding`] ([`riding`]) carries what the player asked on
-//! the next commands sent, under a [`Serial`] where the rules must tell a new ask from the same
-//! one again.
+//! **Asks made once** (`integra_kernel::ask`) go with the commands: [`Predictor::ask`] makes one,
+//! and [`Asks`] ([`asks`]) sends it until the server took it and keeps what became of it. A button
+//! pressed by the program itself rides the next commands ([`Riding`], [`riding`]).
 //!
 //! Content nodes (`integra_kernel::content`) arrive before the states that name them and are
 //! kept by the protocol's decoder; [`Predictor::collect_content`] drops, about once a second,
 //! those no world the client keeps names any more.
 
+pub mod asks;
 pub mod entities;
 pub mod history;
 pub mod moments;
@@ -145,9 +146,11 @@ use std::sync::Arc;
 
 use integra_kernel::content::{self, ContentHash};
 use integra_kernel::{
-    ActorId, Differences, EntityId, Game, Partition, Schedule, Sections, Signals, SnapshotError, Subset, TickInput, World,
+    ActorId, Ask, Asked, Differences, EntityId, Game, Partition, Schedule, Sections, Sent, Signals, SnapshotError, Subset,
+    TickInput, World,
 };
 use integra_protocol::{ClientMsg, StateMsg};
+pub use asks::{Answer, Asks, Outcome};
 pub use pace::{AHEAD_CEILING, AHEAD_FLOOR, Pace};
 pub use entities::{EntityMap, PerWorld, Presence};
 pub use history::History;
@@ -170,6 +173,8 @@ const COLLECT_EVERY: f64 = 1.0;
 struct Pending<C> {
     seq: u32,
     command: C,
+    /// What was asked with it.
+    asks: Vec<Asked>,
     /// The predicted world right after this command, as its snapshot's sections: what the state
     /// acknowledging it holds if the prediction was right.
     after: Sections,
@@ -282,6 +287,7 @@ pub struct Predictor<G: Game> {
     replayed_at: u64,
     /// The signals to show ([`signals`]).
     feed: Feed,
+    asks: Asks,
 }
 
 impl<G: Game> Predictor<G> {
@@ -311,7 +317,23 @@ impl<G: Game> Predictor<G> {
             settings: Settings::default(),
             replayed_at: 0,
             feed: Feed::default(),
+            asks: Asks::default(),
         }
+    }
+
+    /// Ask `ask` of the rules, once ([`asks`]): it goes with the next local tick's command. Returns
+    /// its number, as [`Answer::serial`] says it.
+    pub fn ask<T: Ask>(&mut self, ask: &T) -> u32 {
+        self.asks.ask(ask)
+    }
+
+    /// What was asked, and what became of it.
+    pub fn asks(&self) -> &Asks {
+        &self.asks
+    }
+
+    pub fn asks_mut(&mut self) -> &mut Asks {
+        &mut self.asks
     }
 
     /// Predict with `schedule` instead of the game's (`Partition::with_schedule`): for an
@@ -462,6 +484,8 @@ impl<G: Game> Predictor<G> {
         let margin = (state.ack > 0).then_some(state.buffered_ms);
         self.pace.report(margin, state.queued, G::TICK_HZ, self.settings.interval);
         self.acked = state.ack;
+        self.asks.said(confirmed.world(), &said);
+        self.asks.taken(state.asked, state.ack);
         // What the state says happened: shown unless it is the player's own and was shown.
         if !said.is_empty() {
             Self::with_own(self.actor, confirmed.world(), |own| self.feed.confirmed(&said, own));
@@ -551,8 +575,9 @@ impl<G: Game> Predictor<G> {
         let mut done = 0;
         while done < fits {
             let i = done;
-            let input = Self::input_for(self.actor, predicted.world(), self.pending[i].command);
+            let input = Self::input_for(self.actor, predicted.world(), self.pending[i].command, &self.pending[i].asks);
             predicted.step(&input);
+            self.asks.predicted(predicted.world(), &self.pending[i].asks);
             self.show_predicted(predicted.world());
             let before = if i == 0 { &self.pending[0].after } else { &self.pending[i - 1].after };
             self.pending[i].after = predicted.world().sections(Some(before));
@@ -608,6 +633,7 @@ impl<G: Game> Predictor<G> {
         let Some(confirmed) = self.confirmed.as_ref() else { return Ok(()) };
         let world = confirmed.world();
         let said = Signals::decode(world.schema(), &state.signals).map_err(|e| SnapshotError::Corrupt(e.to_string()))?;
+        self.asks.said(world, &said);
         if !said.is_empty() {
             Self::with_own(self.actor, world, |own| self.feed.confirmed(&said, own));
         }
@@ -679,20 +705,22 @@ impl<G: Game> Predictor<G> {
             return None;
         }
         let predicted = self.predicted.as_mut()?;
-        let input = Self::input_for(self.actor, predicted.world(), command);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let asks = self.asks.go(seq);
+        let input = Self::input_for(self.actor, predicted.world(), command, &asks);
         predicted.step(&input);
         let world = predicted.world();
+        self.asks.predicted(world, &asks);
         if !world.signals().is_empty() {
             Self::with_own(self.actor, world, |own| self.feed.predicted(world.schema(), world.signals(), own));
         }
-        let seq = self.next_seq;
-        self.next_seq += 1;
         let after = predicted.world().sections(self.pending.back().map(|p| &p.after));
         let scope = match self.settings.prediction {
             Prediction::Lite => Self::scope_of(self.actor, predicted.world()),
             Prediction::Full => None,
         };
-        self.pending.push_back(Pending { seq, command, after, scope });
+        self.pending.push_back(Pending { seq, command, asks: asks.clone(), after, scope });
         if !self.taken.is_empty()
             && let Some(confirmed) = self.confirmed.take()
         {
@@ -706,7 +734,7 @@ impl<G: Game> Predictor<G> {
             }
             self.confirmed = Some(confirmed);
         }
-        Some(ClientMsg::Input { epoch: self.epoch, seq, command })
+        Some(ClientMsg::Input { epoch: self.epoch, seq, command: Sent { command, asks } })
     }
 
     /// The worst (smallest) margin by which recent commands beat the server's deadline, in ms;
@@ -754,7 +782,7 @@ impl<G: Game> Predictor<G> {
 
     /// This tick's input as the client best knows it: its own command, and every other actor
     /// continuing what it last did (as far as `Game::extrapolate` says is safe to guess).
-    fn input_for(actor: ActorId, world: &World, command: G::Command) -> TickInput<G::Command> {
+    fn input_for(actor: ActorId, world: &World, command: G::Command, asks: &[Asked]) -> TickInput<G::Command> {
         let mut input = TickInput::new(world.tick());
         for other in G::last_commands(world) {
             if other.actor != actor {
@@ -762,6 +790,9 @@ impl<G: Game> Predictor<G> {
             }
         }
         input.set_command(actor, command);
+        for ask in asks {
+            input.add_ask(actor, ask.clone());
+        }
         input
     }
 }

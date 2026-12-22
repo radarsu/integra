@@ -8,7 +8,8 @@
 //! - **[`Game`]**: players seated as they join, their commands ([`Press`]: buttons as bits, each an
 //!   action, with an argument) acting once, when one differs from the player's last;
 //!   [`Game::coalesce`] keeps every press of a command dropped unapplied, and [`Game::stalled`]
-//!   lets go of every button. Its bots ([`Wander`]) press nothing, but every command, theirs too,
+//!   lets go of every button. What they ask once is a [`Gift`]: presses given away, refused when
+//!   they have too few or give to nobody. Its bots ([`Wander`]) press nothing, but every command, theirs too,
 //!   stirs the world ([`State::stir`]), so a replay that loses one shows.
 //! - **[`Hosting`]**: its own partition is [`SQUARE`]; its places are founded by players, named
 //!   as they ask, and home to their founder and to whoever settles there ([`SETTLE`]); its
@@ -30,8 +31,9 @@
 
 use bytemuck::{Pod, Zeroable};
 use integra_kernel::{
-    ActorCommand, ActorId, Admission, Bot, Charter, Departure, Episode, Event, Game, Hosting, Instance, Listed,
-    Message, Observed, Participant, Profile, Record, Schedule, Schema, TickInput, Toolkit, View, Watching, World,
+    ActorCommand, ActorId, Admission, Ask, Bot, Charter, Departure, EntityId, Episode, Event, Game, Hosting, Instance,
+    Listed, Message, Observed, Participant, Profile, Record, Rules, Schedule, Schema, TickInput, Toolkit, View, Watching,
+    World,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -146,6 +148,58 @@ impl Bot<Press> for Wander {
     fn think(&mut self, world: &World, _: ActorId) -> Press {
         Press { buttons: 0, arg: mix(self.seed, world.tick()) as u32 }
     }
+}
+
+/// What a player asks once: to give `presses` of its count to the player of actor `to`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Gift {
+    pub to: u32,
+    pub presses: u64,
+}
+
+/// Why a [`Gift`] is not given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotGiven {
+    /// No such player is seated.
+    Nobody,
+    /// The giver has only so many.
+    TooFew { has: u64 },
+}
+
+impl Ask for Gift {
+    const NAME: &'static str = "toy.Gift";
+    type Refused = NotGiven;
+
+    fn carry_out(self, world: &mut World, who: EntityId) -> Result<(), NotGiven> {
+        let state = world.resource_mut::<State>();
+        let from = seat_of(who);
+        let to = state.actors.iter().position(|&a| a == self.to as u64 + 1).ok_or(NotGiven::Nobody)?;
+        let has = state.presses[from];
+        if has < self.presses {
+            return Err(NotGiven::TooFew { has });
+        }
+        state.presses[from] -= self.presses;
+        state.presses[to] += self.presses;
+        state.changed |= 1 << from | 1 << to;
+        Ok(())
+    }
+}
+
+/// The entity standing for seat `seat` of [`State`] (the toy keeps its players in one resource), and
+/// the seat it stands for: whom a player's asks are carried out for.
+fn avatar(seat: usize) -> EntityId {
+    EntityId(seat as u64 + 1)
+}
+
+fn seat_of(avatar: EntityId) -> usize {
+    avatar.0 as usize - 1
+}
+
+fn register(rules: &mut Rules<Press>) {
+    rules.component::<State>(View::Always);
+    rules.askers(|world, actor| state(world).actors.iter().position(|&a| a == actor.0 as u64 + 1).map(avatar));
+    rules.system("rules", self::rules);
+    rules.ask::<Gift>().after("rules");
 }
 
 /// `a` and `b` mixed into one number, every bit of each telling.
@@ -268,10 +322,10 @@ impl Game for Toy {
     const TICK_HZ: u32 = 10;
 
     fn schema() -> Schema {
-        Schema::builder().component::<State>(View::Always).build()
+        Rules::of(&[register]).schema()
     }
     fn schedule() -> Schedule<Press> {
-        Schedule::new().add("rules", rules)
+        Rules::of(&[register]).schedule()
     }
     fn init(world: &mut World, _: u64) {
         world.insert_resource(State::default());
@@ -296,6 +350,9 @@ impl Game for Toy {
                 command: Press { buttons: (state.last[seat] >> 32) as u32, arg: state.last[seat] as u32 },
             })
             .collect()
+    }
+    fn actor_entity(world: &World, actor: ActorId) -> Option<EntityId> {
+        state(world).actors.iter().position(|&a| a == actor.0 as u64 + 1).map(avatar)
     }
     /// Cut off, a player lets go of every button.
     fn stalled(command: Press) -> Press {

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// The current recording format. Any change to the layout, or to what a recorded value means,
 /// requires a new version. 9: `index.log`. 12: the state hashes of `hashes.log` are the
 /// kernel's hash of section digests (`StateHash`), no longer a hash of the snapshot bytes whole.
-pub(crate) const FORMAT: u32 = 12;
+pub(crate) const FORMAT: u32 = 13;
 
 /// How often a recording keeps a snapshot, in seconds of play: what a replay, a seek or a fork
 /// steps from at most this far.

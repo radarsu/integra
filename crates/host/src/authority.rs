@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
 use integra_kernel::{
-    ActorId, Bot, Curator, Event, Game, Op, Origin, Partition, Profile, Record, StepCosts, TickInput,
+    ActorId, Bot, Curator, Event, Game, Op, Origin, Partition, Profile, Record, Sent, StepCosts, TickInput,
 };
 use serde_json::Value;
 
@@ -54,11 +54,13 @@ pub struct Authority<G: Game> {
 }
 
 struct Seat<C> {
-    /// `(seq, command, arrival time)`.
-    queue: VecDeque<(u32, C, f64)>,
+    /// `(seq, command with its asks, arrival time)`.
+    queue: VecDeque<(u32, Sent<C>, f64)>,
     last: C,
     last_queued: u32,
     acked: u32,
+    /// The last of its asks handed to a tick ([`Authority::asked`]).
+    asked: u32,
     /// When the command applied in the last step arrived; `None` if none had (it was repeated).
     applied_arrival: Option<f64>,
     /// Steps in a row with no command of its own to apply.
@@ -90,7 +92,7 @@ struct Driver<C> {
     wire: Option<Wire<C>>,
 }
 
-impl<C: Copy> Seat<C> {
+impl<C: Copy + Default> Seat<C> {
     /// After ticks that found nothing waiting and repeated the last command (`missed` of them in
     /// a row), the commands meant for them come late, together (a link that held them back hands
     /// them over at once; over datagrams, the next carries the one lost again): applied one a
@@ -107,10 +109,19 @@ impl<C: Copy> Seat<C> {
         if stale == 0 {
             return;
         }
-        let carried = self.queue.drain(..stale).map(|(_, command, _)| command).reduce(G::coalesce);
+        self.fold::<G>(stale);
+    }
+
+    /// The oldest `stale` commands waiting folded into the one after them, oldest first: their
+    /// presses carry over ([`Game::coalesce`]), and their asks go with it.
+    fn fold<G: Game<Command = C>>(&mut self, stale: usize) {
         self.counts.dropped += stale as u64;
-        if let (Some(carried), Some(kept)) = (carried, self.queue.front_mut()) {
-            kept.1 = G::coalesce(carried, kept.1);
+        let mut dropped = self.queue.drain(..stale).map(|(_, command, _)| command);
+        let Some(first) = dropped.next() else { return };
+        let carried = dropped.fold(first, |a, b| Sent::fold(a, b, G::coalesce));
+        if let Some((_, kept, _)) = self.queue.front_mut() {
+            let next = std::mem::replace(kept, Sent::from(C::default()));
+            *kept = Sent::fold(carried, next, G::coalesce);
         }
     }
 }
@@ -122,6 +133,7 @@ impl<C: Default> Default for Seat<C> {
             last: C::default(),
             last_queued: 0,
             acked: 0,
+            asked: 0,
             applied_arrival: None,
             missed: 0,
             counts: SeatCounts::default(),
@@ -289,22 +301,17 @@ impl<G: Game> Authority<G> {
     /// caller steps by; only differences matter). Duplicates and stale sequence numbers are
     /// ignored. A queue that grows past [`MAX_QUEUE`] collapses to its newest
     /// [`KEEP_AFTER_COLLAPSE`], the older ones folded into the first kept ([`Game::coalesce`],
-    /// oldest first): their presses carry over, and the acked sequence number jumps past them.
-    pub fn submit(&mut self, actor: ActorId, seq: u32, command: G::Command, arrived: f64) {
+    /// oldest first): their presses carry over and their asks go on with it, and the acked sequence
+    /// number jumps past them.
+    pub fn submit(&mut self, actor: ActorId, seq: u32, command: impl Into<Sent<G::Command>>, arrived: f64) {
         let Some(seat) = self.seats.get_mut(&actor) else { return };
         if seq <= seat.last_queued {
             return;
         }
         seat.last_queued = seq;
-        seat.queue.push_back((seq, command, arrived));
+        seat.queue.push_back((seq, command.into(), arrived));
         if seat.queue.len() > MAX_QUEUE {
-            let dropped: Vec<_> = seat.queue.drain(..seat.queue.len() - KEEP_AFTER_COLLAPSE).collect();
-            seat.counts.dropped += dropped.len() as u64;
-            let kept = &mut seat.queue[0].1;
-            let carried = dropped.into_iter().map(|(_, command, _)| command).reduce(G::coalesce);
-            if let Some(carried) = carried {
-                *kept = G::coalesce(carried, *kept);
-            }
+            seat.fold::<G>(seat.queue.len() - KEEP_AFTER_COLLAPSE);
         }
     }
 
@@ -322,6 +329,12 @@ impl<G: Game> Authority<G> {
     /// The last of this actor's commands that has been applied.
     pub fn acked(&self, actor: ActorId) -> u32 {
         self.seats.get(&actor).map_or(0, |s| s.acked)
+    }
+
+    /// The last of this actor's asks a tick was handed (`integra_kernel::ask`): every one numbered up
+    /// to it was carried out, or came to nothing.
+    pub fn asked(&self, actor: ActorId) -> u32 {
+        self.seats.get(&actor).map_or(0, |s| s.asked)
     }
 
     /// How many of this actor's commands are waiting.
@@ -399,9 +412,16 @@ impl<G: Game> Authority<G> {
                 }
                 None => {
                     seat.repay::<G>();
-                    seat.queue.pop_front().map(|(seq, command, arrived)| {
+                    seat.queue.pop_front().map(|(seq, Sent { command, asks }, arrived)| {
                         seat.acked = seq;
                         seat.applied_arrival = Some(arrived);
+                        // Each once, however many commands carried it.
+                        for ask in asks {
+                            if ask.serial > seat.asked {
+                                seat.asked = ask.serial;
+                                input.add_ask(actor, ask);
+                            }
+                        }
                         command
                     })
                 }

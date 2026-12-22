@@ -196,6 +196,7 @@ fn send_state<G: Game>(
     }
     let head = Head {
         ack: authority.acked(session.actor),
+        asked: authority.asked(session.actor),
         queued: authority.queued(session.actor),
         buffered_ms: margin.unwrap_or(integra_protocol::LATE_MARGIN_MS),
         travel: Travel::default(),
