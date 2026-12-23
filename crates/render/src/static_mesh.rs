@@ -66,7 +66,7 @@
 //! | layered mesh | 56 B: the overlay's UV in (occlusion, sway), occlusion in `params[2]` | 24 B: a textured mesh's, occlusion in the position's fourth component, the overlay's UV float16x2 in (occlusion, sway) |
 //! | merged ground, stone | 56 B, all f32 | 32 B: position f32x3, normal snorm16x2, (colour, occlusion) float16x4, (params, gloss) float16x4 |
 //! | merged plain, 4 streams | 12 + 12 + 12 + 8 B | 12 + 4 + 8 + 4 B: position f32x3; normal snorm16x2; colour float16x4 (the fourth unused); (occlusion, gloss) float16x2 |
-//! | built ([`BuiltVertex`]) | 84 B | 60 B: position f32x3, normal snorm16x2, colour unorm8x4, (u, rise) f32x2, edges float16x4, (unit, emissive, ground) f32x3, codes u32x3 |
+//! | built ([`BuiltVertex`]) | 80 B | 60 B: position f32x3, normal snorm16x2, colour unorm8x4, (u, rise, height) f32x3, ends float16x2, (unit, emissive, ground) f32x3, codes u32x3 |
 //!
 //! Instances (`MeshInstance`) are not packed: GPU culling reads them as they are.
 //!
@@ -78,15 +78,15 @@
 //!   be. A merged set's colours carry its instances' tints, which may take them past 1: half
 //!   floats.
 //! - Occlusion, sway (which may exceed 1), gloss, a merged set's params (ground's layer weights,
-//!   stone's moss, each 0..1) and a building's edges (metres, [`BuiltVertex::SMOOTH`] exact) are
+//!   stone's moss, each 0..1) and a building's ends (metres, [`BuiltVertex::SMOOTH`] exact) are
 //!   half floats (`packed::half`), finest where they matter (near 0).
 //! - Textured meshes quantize their local position box and UV rectangle to 16 bits per axis.
 //!   Each coordinate moves at most half a quantization step (plus float32 roundoff); the culling
 //!   sphere includes that displacement. Flat axes and UVs outside 0..1 are supported.
 //! - What needs every bit stays f32: other positions (world positions too, merged), `params` of an
 //!   unmerged mesh (bark's metres, foliage's card offsets and blade codes,
-//!   [`with_blade_partners`]), a building's frame on its face (metres along a whole wall), module
-//!   and ground height; its codes stay u32.
+//!   [`with_blade_partners`]), a building's frame on its face (metres along a whole wall) and the
+//!   face's height (every vertex of a face holds the same bits), module and ground height; its codes stay u32.
 //!
 //! Every format is one WebGPU and integra-webgl both read (WebGL2's normalized `BYTE`/`SHORT`
 //! attributes and `HALF_FLOAT`). Packing costs a little CPU at upload and in [`write_merged`]
@@ -277,11 +277,17 @@ pub struct BuiltVertex {
     /// unrolled) and metres up the face from its lowest edge, where tile courses and thatch start.
     pub u: f32,
     pub rise: f32,
-    /// Metres to the face's edges: back along `u` to its first, on along `u` to its last, down to
-    /// its lowest and up to its highest; [`BuiltVertex::SMOOTH`] for an edge that does not wear
-    /// (where the surface runs on smoothly into the next face: round a tube, a round wall).
-    /// What its arrises are worn by and its streaks hang from.
-    pub edges: [f32; 4],
+    /// Metres up the face from its lowest edge to its highest, the same for every vertex of the face
+    /// (drawn flat: how many boards or courses fit the face is worked out from it, and a value
+    /// rebuilt from interpolated ones is a rounding error off from pixel to pixel, so a face where
+    /// 37 and 38 boards fit alike would be drawn with both); [`BuiltVertex::SMOOTH`] where the
+    /// surface runs on smoothly past them (round a tube). What courses are fitted to, its level
+    /// arrises are worn by and its streaks hang from.
+    pub height: f32,
+    /// Metres along `u` to the face's ends: back to its first, on to its last;
+    /// [`BuiltVertex::SMOOTH`] for one that does not wear (where the surface runs on smoothly into
+    /// the next face: round a tube, a round wall).
+    pub ends: [f32; 2],
     /// The pattern's module, metres.
     pub unit: f32,
     /// Glow, as a multiple of the colour (where the dressing glows: a lattice's paper).
@@ -356,8 +362,19 @@ pub struct Built {
 
 impl Built {
     /// A vertex of a face dressed so: at `position`, shaded with `normal`, `u` and `rise` along
-    /// and up its face, `edges` its distances to the face's edges ([`BuiltVertex::edges`]).
-    pub fn vertex(&self, position: [f32; 3], normal: [f32; 3], color: [f32; 3], u: f32, rise: f32, edges: [f32; 4]) -> BuiltVertex {
+    /// and up its face, the face `height` tall ([`BuiltVertex::height`]: the same for every vertex
+    /// of it), `ends` its distances to the face's ends ([`BuiltVertex::ends`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn vertex(
+        &self,
+        position: [f32; 3],
+        normal: [f32; 3],
+        color: [f32; 3],
+        u: f32,
+        rise: f32,
+        height: f32,
+        ends: [f32; 2],
+    ) -> BuiltVertex {
         let roughness = (self.roughness.clamp(0.0, 1.0) * 255.0).round() as u32;
         let dressing =
             self.pattern as u32 | roughness << 8 | self.weathering.index() << 16 | (self.along_level as u32) << 24;
@@ -367,7 +384,8 @@ impl Built {
             color,
             u,
             rise,
-            edges,
+            height,
+            ends,
             unit: self.unit.max(0.02),
             emissive: self.emissive,
             ground: self.ground,

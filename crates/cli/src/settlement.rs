@@ -89,7 +89,7 @@ pub(crate) fn meshes(town: &Settlement, land: &Land, renderer: &mut Renderer) ->
                         seed: v.seed,
                         ground: v.ground,
                     };
-                    dressing.vertex(v.position, v.normal, v.color, v.u, v.rise, v.edges)
+                    dressing.vertex(v.position, v.normal, v.color, v.u, v.rise, v.height, v.ends)
                 })
                 .collect();
             (vertices, indices)

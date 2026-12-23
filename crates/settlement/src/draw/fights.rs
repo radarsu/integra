@@ -14,6 +14,9 @@
 //!   [`Dressed::drawn`]: pieces are rules data, their hulls never change); of two decor shapes
 //!   the one dressed first gives way (what is dressed later lies over what was dressed before,
 //!   as layers do), and of two pieces the one built first.
+//!
+//! What is built as one mesh of many shapes (a kit) is settled the same way as it is built
+//! ([`settle_mesh`]), its faces found from its triangles ([`shared`]).
 
 use std::collections::HashMap;
 
@@ -23,6 +26,9 @@ use integra_spatial::{Hull, Plane};
 
 use super::{beam_corners, face_frame};
 use crate::{Decor, Dressed, Settlement, Shape};
+
+mod meshes;
+pub use meshes::{Shared, settle_mesh, shared, told_apart};
 
 /// Two faces facing the same way nearer each other than this, metres, are one surface to a depth
 /// buffer, and fight: a 24-bit buffer's step (the least precise depth a renderer draws a town

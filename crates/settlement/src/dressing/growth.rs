@@ -152,7 +152,7 @@ impl Patches {
 }
 
 fn vertex(position: [f32; 3], normal: [f32; 3], material: u16, ground: f32) -> MeshVertex {
-    MeshVertex { position, normal, color: [1.0; 3], material, u: 0.0, rise: 0.0, edges: [SMOOTH; 4], along_level: false, seed: 0, ground, indoors: false }
+    MeshVertex { position, normal, color: [1.0; 3], material, u: 0.0, rise: 0.0, height: SMOOTH, ends: [SMOOTH; 2], along_level: false, seed: 0, ground, indoors: false }
 }
 
 /// A leaf: a diamond across its tip's direction, facing out.

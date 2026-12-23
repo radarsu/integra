@@ -14,6 +14,7 @@ mod restore;
 mod settings;
 mod shadows;
 mod skinning;
+mod steady;
 mod tags;
 mod temporal;
 mod vertices;
@@ -166,7 +167,7 @@ fn built_quad(built: &Built) -> (Vec<BuiltVertex>, Vec<u32>) {
         .iter()
         .map(|&[x, y]| {
             let (u, rise) = (x, y + 1.5);
-            built.vertex([x, y, 0.0], [0.0, 0.0, 1.0], [0.3, 0.3, 0.3], u, rise, [u + 3.0, 3.0 - u, rise, 6.0 - rise])
+            built.vertex([x, y, 0.0], [0.0, 0.0, 1.0], [0.3, 0.3, 0.3], u, rise, 6.0, [u + 3.0, 3.0 - u])
         })
         .collect();
     (vertices, vec![0u32, 1, 2, 0, 2, 3])

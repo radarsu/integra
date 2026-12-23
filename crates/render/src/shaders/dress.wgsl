@@ -77,9 +77,21 @@ struct WeatheringTable {
 };
 @group(0) @binding(7) var<uniform> weatherings: WeatheringTable;
 
+// The height from which a mesh face has no level edges: it runs on round into the next
+// (static_mesh.rs `BuiltVertex::SMOOTH`), and the distance such an edge is then said to be at.
+const FACE_ROUND: f32 = 1000.0;
+const FAR_EDGE: f32 = 1.0e4;
+
 // The face a fragment is on, as a 2D frame: `uv` runs along `t` and along `b` (down the face:
 // down a wall, down a roof's slope; on a top, along z), in metres from the face's corner (a box)
 // or so that `uv.y` reaches `size.y` at the face's lowest edge (a mesh: see `mesh_face`).
+//
+// `size` is the same bits in every pixel of the face: it comes from flat inputs, never from
+// interpolated ones. What is fitted to the face is counted from it (`round(size / unit)` boards,
+// courses, flags), and a count is a step: 6 m of 0.16 m boards is 37.5 of them, so a size a rounding
+// error off from pixel to pixel draws 37 boards in one and 38 in the next, a speckle along every
+// joint that boils as the camera moves. (`uv`, `plane` and `world` do vary: they only say where on
+// the layout a pixel is, never what the layout is.)
 struct Face {
     t: vec3<f32>,
     b: vec3<f32>,
@@ -98,9 +110,10 @@ struct Face {
 
 // A mesh face's frame from its normal `n`: `t` level, along the face (along a roof's eaves), `b`
 // down it; `u` metres along `t` and `rise` metres up the face from its lowest edge (both from
-// the vertices, so round walls unroll), `top` metres up to its highest edge (`BuiltVertex::edges`:
-// far, where it runs on smoothly), `world` the point.
-fn mesh_face(n: vec3<f32>, u: f32, rise: f32, top: f32, world: vec3<f32>, along_t: bool) -> Face {
+// the vertices, so round walls unroll), `height` the face's own from its lowest edge to its highest
+// (`BuiltVertex::height`, a flat input; `FACE_ROUND` and more where it runs on smoothly), `world` the
+// point.
+fn mesh_face(n: vec3<f32>, u: f32, rise: f32, height: f32, world: vec3<f32>, along_t: bool) -> Face {
     var f: Face;
     let level = vec3<f32>(n.z, 0.0, -n.x);
     let l = length(level);
@@ -109,7 +122,7 @@ fn mesh_face(n: vec3<f32>, u: f32, rise: f32, top: f32, world: vec3<f32>, along_
     f.n = n;
     // Along it, far enough from the corner that no face reaches it; down it, the face's own
     // height (from its top edge), so courses fit it and streaks hang from its top.
-    f.size = vec2<f32>(8192.0, select(4096.0, rise + top, top < 1000.0));
+    f.size = vec2<f32>(8192.0, select(height, 4096.0, height >= FACE_ROUND));
     f.uv = vec2<f32>(u + 4096.0, f.size.y - rise);
     f.plane = vec2<f32>(u, dot(world, f.b));
     f.up = select(select(0.0, -1.0, n.y < -0.25), 1.0, n.y > 0.25);
@@ -496,7 +509,9 @@ fn aging(e: WeatheringEntry, own: f32, seed: u32) -> Aging {
 // A face's distances to its edges (metres): x to the one at -t, y to +t, z to -b, w to +b.
 // How far its arrises are worn: the lean of the shading normal there in the face's (t, b) frame
 // (xy) and how near the pixel is to an arris, 0..1 (z). Never thinner than a pixel or two, so
-// silhouettes catch the light and edges read at a glance.
+// silhouettes catch the light and edges read at a glance; but a face itself narrower than that (a
+// chamfer, a board's end) leans both ways within a pixel, which is neither: by the nearer edge alone
+// each pixel would come out lit or dark by which half its middle fell in, and boil as the camera moves.
 fn arris(f: Face, e: vec4<f32>, wear: f32, edges: f32, bevel: f32, footprint: f32) -> vec3<f32> {
     let radius = (0.012 + 0.05 * wear) * bevel * (1.0 + 0.8 * edges);
     if (min(min(e.x, e.y), min(e.z, e.w)) >= max(radius * 1.45, footprint * 1.5)) {
@@ -505,12 +520,11 @@ fn arris(f: Face, e: vec4<f32>, wear: f32, edges: f32, bevel: f32, footprint: f3
     let chip = vec2<f32>(noise(vec2<f32>(f.plane.y * 4.0, f.plane.x * 0.5)), noise(vec2<f32>(f.plane.x * 4.0, f.plane.y * 0.5))) * 0.5 + 0.5;
     let rt = max(radius * (0.55 + 0.9 * chip.x), footprint * 1.5);
     let rb = max(radius * (0.55 + 0.9 * chip.y), footprint * 1.5);
-    let dt = min(e.x, e.y);
-    let db = min(e.z, e.w);
-    let kt = clamp(1.0 - dt / rt, 0.0, 1.0);
-    let kb = clamp(1.0 - db / rb, 0.0, 1.0);
-    let lean = vec2<f32>(select(-1.0, 1.0, e.y < e.x) * kt, select(-1.0, 1.0, e.w < e.z) * kb);
-    return vec3<f32>(lean, max(kt, kb));
+    // Near each of the four edges.
+    let k = clamp(1.0 - e / vec4<f32>(rt, rt, rb, rb), vec4<f32>(0.0), vec4<f32>(1.0));
+    let pixels = vec2<f32>(e.x + e.y, e.z + e.w) / footprint;
+    let lean = (k.yw - k.xz) * clamp((pixels - 1.0) * 0.5, vec2<f32>(0.0), vec2<f32>(1.0));
+    return vec3<f32>(lean, max(max(k.x, k.y), max(k.z, k.w)));
 }
 
 // The shading normal of a dressed face whose arrises lean `a.xy` (`arris`), its dressing leaning

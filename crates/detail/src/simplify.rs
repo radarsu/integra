@@ -332,7 +332,7 @@ fn positions_shared(vertices: &[MeshVertex]) -> (Vec<u32>, Vec<u32>) {
 #[test]
 fn shared_positions_keep_exact_bits_and_wedge_order() {
     let positions = [0.0, 3.0, -0.0, 3.0, 0.0, 1.0, 3.0, -0.0];
-    let vertices = positions.map(|x| crate::vertex([x, 0.0, 0.0], [0.0, 1.0, 0.0], 0, x, 0.0, true, crate::SMOOTH));
+    let vertices = positions.map(|x| crate::round_vertex([x, 0.0, 0.0], [0.0, 1.0, 0.0], 0, x, 0.0, true));
     let (first, next) = positions_shared(&vertices);
     assert_eq!(first, [0, 1, 2, 1, 0, 5, 1, 2]);
     assert_eq!(next, [4, 3, 7, 6, 0, 5, 1, 2]);

@@ -31,13 +31,15 @@ struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) color: vec3<f32>,
-    @location(3) material: vec3<f32>,
+    // What is the instance's is flat, the same bits in every pixel: a layout is fitted to it
+    // (dress.wgsl `Face`).
+    @location(2) @interpolate(flat) color: vec3<f32>,
+    @location(3) @interpolate(flat) material: vec3<f32>,
     // x: pattern; y: unit (m); z: wear; w: 0..1 how strongly to draw the grid
-    @location(4) surface: vec4<f32>,
+    @location(4) @interpolate(flat) surface: vec4<f32>,
     // The point relative to the box's centre, and the box's half extents (zero for spheres).
     @location(5) local: vec3<f32>,
-    @location(6) half: vec3<f32>,
+    @location(6) @interpolate(flat) half: vec3<f32>,
     @location(7) @interpolate(flat) codes: vec2<u32>,
     @location(8) @interpolate(flat) ground: f32,
     // the face's baked occlusion and sky
@@ -200,10 +202,8 @@ fn fs_scene(in: VertexOut) -> @location(0) vec4<f32> {
     var glow = 1.0;
     let dressed = pattern >= PATTERN_DRESSED_FIRST && pattern <= PATTERN_DRESSED_LAST;
     if ((dressed || in.codes.x != 0u) && in.half.x > 0.0) {
-        // Per-instance values arrive interpolated, a rounding error off: snap them back so a
-        // layout fitted to the box (2.5 m of 1 m flags) is the same in every pixel.
-        let half = round(in.half * 4096.0) / 4096.0;
-        let unit = max(round(in.surface.y * 4096.0) / 4096.0, 0.02);
+        let half = in.half;
+        let unit = max(in.surface.y, 0.02);
         let entry = weatherings.entries[min(in.codes.x, 255u)];
         let age = aging(entry, in.surface.z, in.codes.y);
         let face = box_face(geometric, in.local, half, in.world);

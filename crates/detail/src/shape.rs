@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use integra_math::vec::*;
 use integra_settlement::draw::face_frame;
 
-use crate::{Mesh, vertex};
+use crate::{Mesh, SMOOTH, vertex};
 
 /// How a [`Shaper::loft`] joins its rings.
 #[derive(Clone, Debug, Default)]
@@ -34,6 +34,7 @@ pub struct Shaper<'m> {
 }
 
 impl Shaper<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn push(
         &mut self,
         position: [f32; 3],
@@ -41,9 +42,10 @@ impl Shaper<'_> {
         u: f32,
         rise: f32,
         along_level: bool,
-        edges: [f32; 4],
+        height: f32,
+        ends: [f32; 2],
     ) -> u32 {
-        self.mesh.vertices.push(vertex(position, normal, self.material, u, rise, along_level, edges));
+        self.mesh.vertices.push(vertex(position, normal, self.material, u, rise, along_level, height, ends));
         self.mesh.vertices.len() as u32 - 1
     }
 
@@ -74,7 +76,7 @@ impl Shaper<'_> {
         let r1 = rises.iter().copied().fold(f32::MIN, f32::max);
         for (k, &p) in points.iter().enumerate() {
             let (u, rise) = (us[k], rises[k]);
-            self.push(p, n, u, rise, along_level, [u - u0, u1 - u, rise, r1 - rise]);
+            self.push(p, n, u, rise, along_level, r1, [u - u0, u1 - u]);
         }
         let flat: Vec<[f32; 2]> = points.iter().map(|&p| [dot(p, t), -dot(p, b)]).collect();
         for [a, b, c] in triangulate(&flat) {
@@ -238,7 +240,7 @@ impl Shaper<'_> {
                 normals.len() - 1
             });
             let (u, rise) = if o.around_is_u { (around[i][j], along[i][j]) } else { (along[i][j], around[i][j]) };
-            let v = s.push(point(i, j), [0.0, 1.0, 0.0], u, rise, o.along_level, crate::SMOOTH);
+            let v = s.push(point(i, j), [0.0, 1.0, 0.0], u, rise, o.along_level, SMOOTH, [SMOOTH; 2]);
             group_of.push(g);
             vertices.insert(key, v);
             v

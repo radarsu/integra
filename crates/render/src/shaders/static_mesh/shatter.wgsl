@@ -159,8 +159,8 @@ struct ShatterBuiltOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
-    @location(3) frame: vec2<f32>,
-    @location(4) edges: vec4<f32>,
+    @location(3) frame: vec4<f32>,
+    @location(4) @interpolate(flat) height: f32,
     @location(5) @interpolate(flat) surface: vec4<f32>,
     @location(6) @interpolate(flat) codes: vec2<u32>,
     @location(7) light: vec2<f32>,
@@ -179,8 +179,8 @@ fn vs_shatter_built(raw: ShatterBuiltIn, f: FragmentIn, launch: LaunchIn) -> Sha
     out.world = p.world;
     out.normal = quat_rotate(p.turn, quat_rotate(l.turn, v.normal));
     out.color = v.color;
-    out.frame = v.frame;
-    out.edges = v.edges;
+    out.frame = vec4<f32>(v.frame.xy, v.ends);
+    out.height = v.frame.z;
     out.surface = vec4<f32>(l.ground.z, v.surface.z + l.place.y, v.surface.x, v.surface.y);
     out.codes = v.codes.xy;
     out.light = vec2<f32>(f32(v.codes.z & 65535u), f32(v.codes.z >> 16u)) / 65535.0;
@@ -206,7 +206,7 @@ fn fs_shatter_built(in: ShatterBuiltOut) -> @location(0) vec4<f32> {
     rest.normal = quat_rotate(unturn(in.turn), in.normal);
     rest.color = in.color;
     rest.frame = in.frame;
-    rest.edges = in.edges;
+    rest.height = in.height;
     rest.surface = in.surface;
     rest.codes = in.codes;
     rest.light = in.light;

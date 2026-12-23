@@ -110,15 +110,15 @@ pub(super) fn merged_bytes(vertices: &[MeshVertex], source: &MergeSource, out: &
     }
 }
 
-/// A [`BuiltVertex`]: position, normal, colour, (u, rise), edges, (unit, emissive, ground),
+/// A [`BuiltVertex`]: position, normal, colour, (u, rise, height), ends, (unit, emissive, ground),
 /// (dressing, seed, light); then the instance's transform and tint.
 const BUILT_VERTEX: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
-    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2, 4 => Float32x4, 5 => Float32x3, 6 => Uint32x3
+    0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x3, 4 => Float32x2, 5 => Float32x3, 6 => Uint32x3
 ];
-/// [`packed::PackedBuilt`]: position, octahedral normal, sRGB colour, (u, rise), edges, (unit,
+/// [`packed::PackedBuilt`]: position, octahedral normal, sRGB colour, (u, rise, height), ends, (unit,
 /// emissive, ground), (dressing, seed, light).
 const PACKED_BUILT_VERTEX: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
-    0 => Float32x3, 1 => Snorm16x2, 2 => Unorm8x4, 3 => Float32x2, 4 => Float16x4, 5 => Float32x3, 6 => Uint32x3
+    0 => Float32x3, 1 => Snorm16x2, 2 => Unorm8x4, 3 => Float32x3, 4 => Float16x2, 5 => Float32x3, 6 => Uint32x3
 ];
 const BUILT_INSTANCE: [wgpu::VertexAttribute; 5] =
     wgpu::vertex_attr_array![7 => Float32x4, 8 => Float32x4, 9 => Float32x4, 10 => Float32x4, 11 => Float32x4];

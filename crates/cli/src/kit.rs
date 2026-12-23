@@ -196,7 +196,7 @@ pub fn run(args: KitArgs) -> Result<Value, String> {
                     seed: v.seed,
                     ground: v.ground,
                 };
-                dressing.vertex(v.position, v.normal, look.color, v.u, v.rise, v.edges)
+                dressing.vertex(v.position, v.normal, look.color, v.u, v.rise, v.height, v.ends)
             })
             .collect();
         let id = renderer.upload_built(&vertices, &mesh.indices);

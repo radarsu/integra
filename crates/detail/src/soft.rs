@@ -9,13 +9,13 @@ use integra_kernel::Random;
 use integra_math::vec::{UP, add, cross, dot, normalize_or, perpendicular, scale, sub};
 use serde::Deserialize;
 
-use crate::{Generator, Lod, Mesh, SMOOTH, vertex};
+use crate::{Generator, Lod, Mesh, round_vertex};
 
 /// Two triangles a–b–c–d (round the quad), wound to face `n`, each vertex its own normal.
 fn quad(m: &mut Mesh, p: [[f32; 3]; 4], n: [[f32; 3]; 4], material: u16) {
     let base = m.vertices.len() as u32;
     for k in 0..4 {
-        m.vertices.push(vertex(p[k], n[k], material, p[k][0] + p[k][2], p[k][1], false, SMOOTH));
+        m.vertices.push(round_vertex(p[k], n[k], material, p[k][0] + p[k][2], p[k][1], false));
     }
     let facing = dot(cross(sub(p[1], p[0]), sub(p[2], p[0])), add(add(n[0], n[1]), add(n[2], n[3])));
     if facing >= 0.0 {
@@ -29,7 +29,7 @@ fn quad(m: &mut Mesh, p: [[f32; 3]; 4], n: [[f32; 3]; 4], material: u16) {
 fn tri(m: &mut Mesh, p: [[f32; 3]; 3], n: [[f32; 3]; 3], material: u16) {
     let base = m.vertices.len() as u32;
     for k in 0..3 {
-        m.vertices.push(vertex(p[k], n[k], material, p[k][0] + p[k][2], p[k][1], false, SMOOTH));
+        m.vertices.push(round_vertex(p[k], n[k], material, p[k][0] + p[k][2], p[k][1], false));
     }
     let facing = dot(cross(sub(p[1], p[0]), sub(p[2], p[0])), add(add(n[0], n[1]), n[2]));
     if facing >= 0.0 {
@@ -55,7 +55,9 @@ fn sheet(m: &mut Mesh, p: &[Vec<[f32; 3]>], material: u16) {
             for i in 0..cols - 1 {
                 let corners = [(j, i), (j, i + 1), (j + 1, i + 1), (j + 1, i)];
                 let ns = corners.map(|(a, b)| scale(normal(a, b), side));
-                let ps = corners.map(|(a, b)| add(p[a][b], scale(ns[0], 0.002)));
+                // Each corner off its own normal, so cells meet: off one normal a cell, a fold's would part
+                // by a hair, and what is behind would sparkle through as the camera moves.
+                let ps = [0, 1, 2, 3].map(|k| add(p[corners[k].0][corners[k].1], scale(ns[k], 0.002)));
                 quad(m, ps, ns, material);
             }
         }
@@ -255,9 +257,10 @@ impl Generator for Foliage {
         let (rings, around) = lod.pick([(8usize, 14usize), (6, 10), (4, 8)]);
         let grid: Vec<Vec<([f32; 3], [f32; 3])>> = (0..=rings)
             .map(|j| {
-                (0..=around)
-                    .map(|i| self.at(j as f32 / rings as f32, i as f32 / around as f32 * std::f32::consts::TAU, phase))
-                    .collect()
+                // The last column is the first again, and a pole one point, so the mass is closed.
+                let column = |i: usize| if j == 0 || j == rings { 0 } else { i % around };
+                let turn = |i: usize| column(i) as f32 / around as f32 * std::f32::consts::TAU;
+                (0..=around).map(|i| self.at(j as f32 / rings as f32, turn(i), phase)).collect()
             })
             .collect();
         for j in 0..rings {

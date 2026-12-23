@@ -163,12 +163,11 @@ impl Leaf {
             .collect();
         for k in 0..n {
             let x = x0 + bw * (k as f32 + 0.5);
-            let board = self.timber(
-                [x, y0, 0.0],
-                [x, tops[k as usize], 0.0],
-                [bw - 0.006, bt],
-                Some(if framed { 0.0 } else { 0.008 }),
-            );
+            // Edge to edge and square, their joints drawn by their worn arrises (dress.wgsl `arris`), which
+            // are never thinner than a pixel: a slit between them would show what is lit behind, and a
+            // groove of a few millimetres is under a pixel from a few metres off, a dashed line that crawls
+            // as the camera moves.
+            let board = self.timber([x, y0, 0.0], [x, tops[k as usize], 0.0], [bw, bt], Some(0.0));
             put(if tops[k as usize] < y1 {
                 Timber { snapped: [false, true], splinter: Some(0.12), slivers: 4, seed: self.seed + k, ..board }
             } else {

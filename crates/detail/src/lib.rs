@@ -23,8 +23,9 @@
 //! edge, `along_level` for grain), so the renderer's `Shading::Built` dresses a detail mesh
 //! exactly as it dresses a piece: tile courses from a roof's eaves, masonry on a stone's face,
 //! planks along a rail. Curved surfaces carry arc lengths, so patterns follow the curve. Colour
-//! is white until bound ([`bind`]). Flat faces carry the distances to their edges (`edges`: what
-//! the renderer wears arrises by); curved surfaces are smooth. Vertices are made in one place
+//! is white until bound ([`bind`]). Flat faces carry their height and the
+//! distances to their ends (`height`, `ends`: what the renderer fits courses to and wears arrises
+//! by); curved surfaces are smooth. Vertices are made in one place
 //! ([`vertex`]): when the town's vertex grows a field, only that function changes.
 //!
 //! ## Levels of detail
@@ -122,7 +123,7 @@ pub mod vault;
 
 use integra_math::vec;
 
-pub use integra_settlement::draw::MeshVertex;
+pub use integra_settlement::draw::{MeshVertex, SMOOTH};
 pub use integra_settlement::dress::{Lods, Mesh, Placement};
 pub use kit::{Kit, Library, Parts};
 pub use shape::Shaper;
@@ -159,9 +160,11 @@ pub trait Generator {
     }
 }
 
-/// A vertex of a detail mesh, its face's edges `edges` metres away (`draw::SMOOTH` where the
-/// surface runs on round): the one place they are made. Its seed is none (an instanced mesh is
-/// one mesh) and it stands on no ground (instances stand at any height), so no dirt rises on it.
+/// A vertex of a detail mesh, its face `height` metres tall (the same for every vertex of the face)
+/// and its ends `ends` metres away (`draw::SMOOTH`, all of them, where the surface runs on round:
+/// [`round_vertex`]): the one place they are made. Its seed is none (an instanced mesh is one mesh)
+/// and it stands on no ground (instances stand at any height), so no dirt rises on it.
+#[allow(clippy::too_many_arguments)]
 pub fn vertex(
     position: [f32; 3],
     normal: [f32; 3],
@@ -169,16 +172,19 @@ pub fn vertex(
     u: f32,
     rise: f32,
     along_level: bool,
-    edges: [f32; 4],
+    height: f32,
+    ends: [f32; 2],
 ) -> MeshVertex {
-    MeshVertex { position, normal, color: [1.0; 3], material, u, rise, edges, along_level, seed: 0, ground: NO_GROUND, indoors: false }
+    MeshVertex { position, normal, color: [1.0; 3], material, u, rise, height, ends, along_level, seed: 0, ground: NO_GROUND, indoors: false }
 }
 
 /// The ground height a detail vertex stands on: far below anything.
 pub const NO_GROUND: f32 = -1.0e4;
 
-/// Round: no worn arris.
-pub const SMOOTH: [f32; 4] = [integra_settlement::draw::SMOOTH; 4];
+/// A vertex of a surface that runs on round ([`vertex`]): no edge of its face is an arris.
+pub fn round_vertex(position: [f32; 3], normal: [f32; 3], material: u16, u: f32, rise: f32, along_level: bool) -> MeshVertex {
+    vertex(position, normal, material, u, rise, along_level, SMOOTH, [SMOOTH; 2])
+}
 
 /// `mesh` with each vertex's material (a slot index) turned into a town material and its colour,
 /// by `slots[material] = (material, colour)`.
@@ -220,7 +226,7 @@ pub fn from_triangles(positions: &[[f32; 3]], normals: &[[f32; 3]], indices: &[u
         .zip(normals)
         .map(|(&p, &n)| {
             let (t, b) = integra_settlement::draw::face_frame(vec::normalize_or(n, vec::UP));
-            vertex(p, n, material, vec::dot(p, t), -vec::dot(p, b), true, SMOOTH)
+            round_vertex(p, n, material, vec::dot(p, t), -vec::dot(p, b), true)
         })
         .collect();
     Mesh { vertices, indices: indices.to_vec() }

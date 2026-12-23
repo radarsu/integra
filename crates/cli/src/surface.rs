@@ -88,7 +88,7 @@ fn material(args: &SurfaceArgs) -> Result<Material, String> {
 }
 
 /// A box from `min` to `max` as a building's mesh: each face's vertices with where they are on
-/// it and how far from its edges (all arrises), as integra-settlement's `draw::mesh` makes them.
+/// it and how tall it is and how far from its ends (all arrises), as integra-settlement's `draw::mesh` makes them.
 fn built_box(min: [f32; 3], max: [f32; 3], built: &Built, color: [f32; 3]) -> (Vec<BuiltVertex>, Vec<u32>) {
     let c = |x: usize, y: usize, z: usize| [[min[0], max[0]][x], [min[1], max[1]][y], [min[2], max[2]][z]];
     // Each face counter-clockwise seen from outside, with its normal.
@@ -115,7 +115,7 @@ fn built_box(min: [f32; 3], max: [f32; 3], built: &Built, color: [f32; 3]) -> (V
         let base = vertices.len() as u32;
         for (&p, &(u, up)) in points.iter().zip(&frame) {
             let rise = up - lowest;
-            vertices.push(built.vertex(p, n, color, u, rise, [u - u0, u1 - u, rise, top - rise]));
+            vertices.push(built.vertex(p, n, color, u, rise, top, [u - u0, u1 - u]));
         }
         indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
     }

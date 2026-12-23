@@ -49,12 +49,28 @@ and everything written for a tier may use what it promises without checking agai
   WebGL2, without clip control, gets a 24-bit buffer's precision from it, and pipelines name their
   depth test by what passes (nearer, farther), never by a comparison. Depth breaks no ties, so
   content keeps coplanar faces apart: a town is settled as it is dressed, so nothing it draws
-  z-fights (`integra_settlement::draw::fights`, held by a test over every biome's town). How far things are drawn is
+  z-fights (`integra_settlement::draw::fights`, held by a test over every biome's town), and a kit's
+  parts as it is built (`settle_mesh`, held by a test over every kit). How far things are drawn is
   the caller's: the sun's shadow reach is a setting (`Settings::shadow_distance`), and a frame's
   `Handover` is a band where near geometry dissolves, by an ordered dither, into stand-ins drawn
   for it from far off (a town's chunk proxies), so a client hands detail over without pops.
   Contact shadows (`Settings::contact_shadows`, a march through the prepass's depth towards the
   sun) are `High`'s.
+- **Still under a moving camera.** Multisampling smooths the edges of geometry and nothing else, so what
+  a shader decides per pixel must not turn on a rounding error. A count or a choice (how many boards
+  fit a face, which way they run) is made only from flat inputs (`@interpolate(flat)`, the same bits
+  in every vertex of the face): a value rebuilt from interpolated ones differs in its last bits from
+  pixel to pixel, and where two counts fit alike each pixel picks its own. `dress.wgsl`'s `Face::size`
+  states the rule; `a_face_two_counts_fit_alike_holds_still` holds every pattern to it, on boxes and
+  buildings. Nor may it turn on which half of something thinner than a pixel the pixel's middle falls on:
+  a line is as wide as the pixels it is seen in or fades (`arris`, `line_coverage`;
+  `a_face_narrower_than_a_pixel_holds_still`). Shading is sampled at the pixel's middle, never `centroid`:
+  measured on a castle's gates, that flickers more, a flat face's triangles no longer meeting
+  evenly. Geometry itself thinner than a pixel still breaks into dashes under four samples; only temporal
+  anti-aliasing or supersampling (`Settings::temporal`, `render_scale`) steadies it, so it is left to the
+  surface to draw ([detail-meshes.md](detail-meshes.md)). Flicker of any cause is measured, not
+  looked for: `integra_render::steady` draws a view along a move of one pixel and finds the pixels that
+  turn back more than once (`integra scenery --steady` in the game).
 - **GPU-driven culling is `High`'s; impostors are every tier's.** Retained placement sets of static meshes are
   culled in compute against every view of the frame, the camera's also against a depth pyramid of
   the frame's own prepass (so nothing is culled by where the camera was a frame ago), and drawn

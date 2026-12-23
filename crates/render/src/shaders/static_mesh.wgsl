@@ -387,10 +387,10 @@ struct BuiltVertex {
     position: vec3<f32>,
     normal: vec3<f32>,
     color: vec3<f32>,
-    // u, rise
-    frame: vec2<f32>,
-    // to the edge at -t, +t (along u), the lowest, the highest
-    edges: vec4<f32>,
+    // u, rise, the face's height (the same for every vertex of it)
+    frame: vec3<f32>,
+    // to the face's ends along u: at -t, +t
+    ends: vec2<f32>,
     // unit, emissive, ground
     surface: vec3<f32>,
     // dressing, seed, light (occlusion, sky in 16 bits each)
@@ -407,8 +407,10 @@ struct BuiltOut {
     @location(0) world: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) color: vec3<f32>,
-    @location(3) frame: vec2<f32>,
-    @location(4) edges: vec4<f32>,
+    // u, rise; to the face's ends along u: at -t, +t
+    @location(3) frame: vec4<f32>,
+    // The face's height: flat, as everything a layout is fitted to (dress.wgsl `Face::size`).
+    @location(4) @interpolate(flat) height: f32,
     // x: wear 0..1 (the instance's gloss channel); y: the ground's height (moved with the
     // instance); z: unit; w: emissive
     @location(5) @interpolate(flat) surface: vec4<f32>,
@@ -427,8 +429,8 @@ fn vs_built(raw: BuiltIn) -> BuiltOut {
     out.world = world;
     out.normal = normalize(mat3x3<f32>(v.m0.xyz, v.m1.xyz, v.m2.xyz) * v.normal);
     out.color = v.color * v.tint.rgb;
-    out.frame = v.frame;
-    out.edges = v.edges;
+    out.frame = vec4<f32>(v.frame.xy, v.ends);
+    out.height = v.frame.z;
     out.surface = vec4<f32>(clamp(v.tint.a, 0.0, 1.0), v.surface.z + v.m3.y, v.surface.x, v.surface.y);
     out.codes = v.codes.xy;
     out.light = vec2<f32>(f32(v.codes.z & 65535u), f32(v.codes.z >> 16u)) / 65535.0;
@@ -484,7 +486,11 @@ fn built_surface(in: BuiltOut) -> BuiltSurface {
     let along_t = ((dressing >> 24u) & 1u) == 1u;
     let unit = max(in.surface.z, 0.02);
     let age = aging(entry, in.surface.x, in.codes.y);
-    let f = mesh_face(geometric, in.frame.x, in.frame.y, in.edges.w, in.world, along_t);
+    let f = mesh_face(geometric, in.frame.x, in.frame.y, in.height, in.world, along_t);
+    // Up to its highest edge and down to its lowest: neither where it runs on round.
+    let round = in.height >= FACE_ROUND;
+    let top = select(in.height - in.frame.y, FAR_EDGE, round);
+    let foot = select(in.frame.y, FAR_EDGE, round);
     var d: Dressing;
     d.tone = vec3<f32>(1.0);
     d.tilt = vec2<f32>(0.0);
@@ -496,9 +502,9 @@ fn built_surface(in: BuiltOut) -> BuiltSurface {
         d = dress(pattern, f, unit, age.wear, footprint, in.world);
     }
     // `b` runs down the face: its lowest edge is at +b, its highest at -b.
-    let a = arris(f, vec4<f32>(in.edges.x, in.edges.y, in.edges.w, in.edges.z), age.wear, entry.a.y, d.bevel, footprint);
+    let a = arris(f, vec4<f32>(in.frame.zw, top, foot), age.wear, entry.a.y, d.bevel, footprint);
     var n = arris_normal(f, a, d.tilt);
-    let w = weather(entry, age, in.color * d.tone, f, geometric, in.world, in.world.y - in.surface.y, a.z, in.edges.w, footprint);
+    let w = weather(entry, age, in.color * d.tone, f, geometric, in.world, in.world.y - in.surface.y, a.z, top, footprint);
     n = normalize(n + w.lean);
     var roughness = clamp(rough + d.roughness + w.roughness, 0.04, 1.0);
     let decal = decals_on(w.base, roughness, n, geometric, in.world, footprint);

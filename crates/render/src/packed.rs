@@ -125,8 +125,8 @@ pub(crate) struct PackedMerged {
 }
 
 /// A [`BuiltVertex`] packed: position (f32), octahedral normal (snorm16), sRGB colour (unorm8,
-/// the fourth byte unused), its frame on the face (f32: metres along a whole wall), its edges
-/// (f16: the distances wear and streaks read are near 0, where f16 is finest, and
+/// the fourth byte unused), its frame on the face and the face's height (f32: metres along a whole
+/// wall), its ends (f16: the distances wear reads are near 0, where f16 is finest, and
 /// [`BuiltVertex::SMOOTH`] is exact), unit, emissive and ground (f32), its codes (u32).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
@@ -134,8 +134,8 @@ pub(crate) struct PackedBuilt {
     position: [f32; 3],
     normal: [i16; 2],
     color: [u8; 4],
-    frame: [f32; 2],
-    edges: [u16; 4],
+    frame: [f32; 3],
+    ends: [u16; 2],
     surface: [f32; 3],
     codes: [u32; 3],
 }
@@ -165,8 +165,8 @@ pub(crate) fn built(v: &BuiltVertex) -> PackedBuilt {
         position: v.position,
         normal: octahedral(v.normal),
         color: srgb8(v.color),
-        frame: [v.u, v.rise],
-        edges: v.edges.map(half),
+        frame: [v.u, v.rise, v.height],
+        ends: v.ends.map(half),
         surface: [v.unit, v.emissive, v.ground],
         codes: [v.dressing, v.seed, v.light],
     }
@@ -411,7 +411,7 @@ mod tests {
         assert_eq!(size_of::<PackedVertex>(), 36);
         assert_eq!(size_of::<PackedMerged>(), 32);
         assert_eq!(PLAIN_STRIDES.iter().sum::<usize>(), 28);
-        assert_eq!(size_of::<BuiltVertex>(), 84);
+        assert_eq!(size_of::<BuiltVertex>(), 80);
         assert_eq!(size_of::<PackedBuilt>(), 60);
     }
 }

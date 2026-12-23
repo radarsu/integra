@@ -398,7 +398,7 @@ fn simplifying_keeps_a_border_where_it_was() {
         for i in 0..=n {
             let (x, z) = (i as f32 / n as f32 * 2.0 - 1.0, j as f32 / n as f32 * 2.0 - 1.0);
             let y = 0.15 * (1.0 - x * x) * (1.0 - z * z);
-            mesh.vertices.push(crate::vertex([x, y, z], [0.0, 1.0, 0.0], 0, x, z, true, crate::SMOOTH));
+            mesh.vertices.push(crate::round_vertex([x, y, z], [0.0, 1.0, 0.0], 0, x, z, true));
         }
     }
     let at = |i: usize, j: usize| (j * (n + 1) + i) as u32;
@@ -535,4 +535,41 @@ fn triangulation_with_repeated_points() {
         assert!(a < poly.len() && b < poly.len() && c < poly.len());
         assert!(cross2(poly[a], poly[b], poly[c]) <= 1e-6, "triangle wound against the polygon");
     }
+}
+
+/// Two faces meeting along an edge meet exactly: an edge each has to itself, a hair from the
+/// other's, is a crack, through which what is behind sparkles as the camera moves.
+#[test]
+fn no_face_parts_from_its_neighbour_by_a_hair() {
+    const HAIR: f32 = 0.005;
+    let mut cracked = Vec::new();
+    for (name, g) in all() {
+        for lod in Lod::ALL {
+            let mesh = g.mesh(lod, 0);
+            // The edges only one triangle has, with the way it faces.
+            let mut edges: std::collections::BTreeMap<[[u32; 3]; 2], Vec<([[f32; 3]; 2], [f32; 3])>> = Default::default();
+            for t in mesh.indices.as_chunks::<3>().0 {
+                let p = t.map(|v| mesh.vertices[v as usize].position);
+                let n = cross(sub(p[1], p[0]), sub(p[2], p[0]));
+                for k in 0..3 {
+                    let (a, b) = (p[k], p[(k + 1) % 3]);
+                    let mut key = [a, b].map(|q| q.map(|c| (c + 0.0).to_bits()));
+                    key.sort_unstable();
+                    edges.entry(key).or_default().push(([a, b], n));
+                }
+            }
+            let open: Vec<_> = edges.into_values().filter(|e| e.len() == 1).map(|e| e[0]).collect();
+            let near = |a: [f32; 3], b: [f32; 3]| dot(sub(a, b), sub(a, b)) < HAIR * HAIR;
+            let long = |e: &[[f32; 3]; 2]| !near(e[0], e[1]);
+            // Its neighbour runs along it the other way and faces the same way.
+            let cracks = open.iter().enumerate().flat_map(|(i, x)| open[i + 1..].iter().map(move |y| (x, y))).filter(|((e, n), (f, m))| {
+                near(e[0], f[1]) && near(e[1], f[0]) && long(e) && dot(*n, *m) > 0.5 * (dot(*n, *n) * dot(*m, *m)).sqrt()
+            });
+            let count = cracks.count();
+            if count > 0 {
+                cracked.push(format!("{name} {lod:?}: {count}"));
+            }
+        }
+    }
+    assert!(cracked.is_empty(), "cracks: {cracked:?}");
 }

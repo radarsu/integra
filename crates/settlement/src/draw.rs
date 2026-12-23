@@ -18,7 +18,7 @@ use integra_math::vec::{UP, add, cross, dot, face_normal, normalize_or, perpendi
 use crate::{Decor, Dressed, Hull, Plane, Settlement, Shape};
 
 mod fights;
-pub use fights::{APART, COPLANAR, Drawn, Fight, LEAST_OVERLAP, fights};
+pub use fights::{APART, COPLANAR, Drawn, Fight, LEAST_OVERLAP, Shared, fights, settle_mesh, shared, told_apart};
 pub(crate) use fights::settle;
 
 /// How a material is drawn.
@@ -597,10 +597,14 @@ pub struct MeshVertex {
     /// unrolled), and metres up the face (along `-b`) from the face's lowest edge.
     pub u: f32,
     pub rise: f32,
-    /// Metres to its face's edges where they are arrises (worn): back along `u` to the face's
-    /// first, on along `u` to its last, down to its lowest, up to its highest; [`SMOOTH`] for an
-    /// edge where the surface runs on round into the next face (round a tube, a round wall).
-    pub edges: [f32; 4],
+    /// Metres up its face from the face's lowest edge to its highest, the same for every vertex of
+    /// the face (what courses are fitted to: a renderer counts them from it), where they are
+    /// arrises (worn); [`SMOOTH`] where the surface runs on round past them (round a tube).
+    pub height: f32,
+    /// Metres to its face's ends where they are arrises (worn): back along `u` to its first, on
+    /// along `u` to its last; [`SMOOTH`] for one where the surface runs on round into the next face
+    /// (round a round wall).
+    pub ends: [f32; 2],
     /// Grain runs along the face's level direction (boards along the eaves, along a beam lying
     /// down); else down the face (a post).
     pub along_level: bool,
@@ -681,7 +685,7 @@ pub fn light_samples(vertices: &[MeshVertex], indices: &[u32]) -> Vec<[f32; 3]> 
         .collect()
 }
 
-/// An edge of a face that is not an arris ([`MeshVertex::edges`]).
+/// An edge of a face that is not an arris ([`MeshVertex::height`], [`MeshVertex::ends`]).
 pub const SMOOTH: f32 = 1.0e4;
 
 /// The frame a face with unit normal `n` is laid out in: `t` level along it (along a roof's eaves;
@@ -809,16 +813,12 @@ impl MeshBuilder {
                 (lo, hi, frame.iter().map(|&(_, rise)| rise).fold(0.0, f32::max))
             }
         };
+        let [across_u, across_rise] = f.arrises;
+        let height = if across_rise { top } else { SMOOTH };
         for ((&position, &normal), &(u, rise)) in f.points.iter().zip(f.normals).zip(&frame) {
-            let [across_u, across_rise] = f.arrises;
-            let edges = [
-                if across_u { u - u_min } else { SMOOTH },
-                if across_u { u_max - u } else { SMOOTH },
-                if across_rise { rise } else { SMOOTH },
-                if across_rise { top - rise } else { SMOOTH },
-            ];
+            let ends = if across_u { [u - u_min, u_max - u] } else { [SMOOTH; 2] };
             let (color, material, seed, ground, indoors) = (f.color, f.material, self.seed, self.ground, self.indoors);
-            self.vertices.push(MeshVertex { position, normal, color, material, u, rise, edges, along_level, seed, ground, indoors });
+            self.vertices.push(MeshVertex { position, normal, color, material, u, rise, height, ends, along_level, seed, ground, indoors });
         }
         for k in 1..f.points.len() as u32 - 1 {
             self.indices.extend([base, base + k, base + k + 1]);

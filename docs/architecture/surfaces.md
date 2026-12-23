@@ -29,7 +29,7 @@ hash of its own per pixel) and skips it where its weight is zero.
 
 Over the dressing go its **weathering**'s layers (`Weathering` in `crates/surface`; dress.wgsl
 `weather`): each building and piece its own tone, value, hue and age within its material's
-colour; worn arrises (a box's edges, a building mesh's face edges, `BuiltVertex::edges`); dirt and
+colour; worn arrises (a box's edges, a building mesh's face edges, `BuiltVertex::height` and `ends`); dirt and
 damp rising from the ground; moss and lichen on faces turned up or from the sun, or bleaching and
 drifted sand; streaks under top edges. Strengths are data, a town's own and a material's
 (`"weathering"` in a settlement recipe), interned once in the renderer's weathering table

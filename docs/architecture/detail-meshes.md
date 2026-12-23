@@ -25,6 +25,14 @@ client: kit generated once (models baked off the frame) ─► bound once per sl
   its mid and far levels by quadric edge collapse (`integra_detail::simplify`: normals weighed,
   borders and seams kept, no flips), held to a share of its triangles and a most error
   (`kit::KEEP`, `kit::ERROR`).
+- **No shared faces.** Two parts flush with each other (a rail let into a board) would z-fight: as a
+  kit is built, the face of the part made first goes a few millimetres behind the other's
+  (`integra_settlement::draw::settle_mesh`), so an author sets parts flush without a thought for it.
+- **Nothing finer than a pixel, no cracks.** A groove or a slit of a few millimetres is under a pixel from
+  a few metres off, a dashed line that crawls as the camera moves: boards lie edge to edge, square, and
+  their joints are the surface's to draw (worn arrises, a pattern's joints, never thinner than a pixel). Two
+  faces meeting along an edge share its very points, or what is lit behind sparkles through
+  (`no_face_parts_from_its_neighbour_by_a_hair` holds every generator to it).
 - **Drawing order.** Every finished mesh (a kit's levels, a prop's parts, a baked model) leaves
   its producer with its triangles ordered for the GPU's vertex cache and its vertices numbered by
   first use (`integra_mesh::order`); a run

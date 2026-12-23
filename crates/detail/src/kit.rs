@@ -42,6 +42,7 @@
 use std::collections::BTreeMap;
 
 use integra_kernel::Pattern;
+use integra_settlement::draw::{COPLANAR, settle_mesh, told_apart};
 use serde::Deserialize;
 
 use crate::block::Block;
@@ -321,6 +322,13 @@ impl Kit {
         self.recipe.lods
     }
 
+    /// How near each other two of its faces are one to a depth buffer, at the farthest each level is drawn
+    /// (`integra_settlement::draw::told_apart`), metres.
+    pub fn told_apart(&self) -> [f32; 3] {
+        let [near, mid] = self.until().map(told_apart);
+        [near, mid, COPLANAR]
+    }
+
     /// The model recipes it bakes (its `model` parts' paths).
     pub fn models(&self) -> Vec<&str> {
         self.recipe
@@ -354,6 +362,8 @@ impl Kit {
     fn assemble(&self, model: &dyn Fn(&str) -> Option<Mesh>, take: &dyn Fn(&Part) -> bool) -> Result<(Lods, [Vec<f32>; 3]), String> {
         let mut levels: [Mesh; 3] = Default::default();
         let mut sway: [Vec<f32>; 3] = Default::default();
+        // The first vertex of every copy of every part, by level.
+        let mut firsts: [Vec<u32>; 3] = Default::default();
         for part in &self.recipe.parts {
             if !take(part) {
                 continue;
@@ -381,10 +391,15 @@ impl Kit {
                 let weights = sway_of(&mesh, part.sway);
                 for copy in copies(part) {
                     let m = if copy.1 { mirrored_x(&mesh) } else { mesh.clone() };
+                    firsts[k].push(levels[k].vertices.len() as u32);
                     levels[k].append(&m.placed(&copy.0));
                     sway[k].extend_from_slice(&weights);
                 }
             }
+        }
+        // No two parts are left sharing a face: a depth buffer would show now one, now the other.
+        for ((mesh, firsts), within) in levels.iter_mut().zip(&firsts).zip(self.told_apart()) {
+            settle_mesh(mesh, firsts, within);
         }
         // Each level leaves in drawing order, its sway beside its vertices.
         for (mesh, weights) in levels.iter_mut().zip(&mut sway) {

@@ -90,8 +90,8 @@ struct BuiltIn {
     @location(1) normal: vec2<f32>,
     // rgb: sRGB; a unused
     @location(2) color: vec4<f32>,
-    @location(3) frame: vec2<f32>,
-    @location(4) edges: vec4<f32>,
+    @location(3) frame: vec3<f32>,
+    @location(4) ends: vec2<f32>,
     @location(5) surface: vec3<f32>,
     @location(6) codes: vec3<u32>,
     @location(7) m0: vec4<f32>,
@@ -102,7 +102,7 @@ struct BuiltIn {
 };
 fn built_in(v: BuiltIn) -> BuiltVertex {
     return BuiltVertex(
-        v.position, octahedral_decode(v.normal), srgb_decode(v.color.rgb), v.frame, v.edges, v.surface, v.codes,
+        v.position, octahedral_decode(v.normal), srgb_decode(v.color.rgb), v.frame, v.ends, v.surface, v.codes,
         v.m0, v.m1, v.m2, v.m3, v.tint,
     );
 }
@@ -130,15 +130,15 @@ struct ShatterBuiltIn {
     @location(1) normal: vec2<f32>,
     // rgb: sRGB; a unused
     @location(2) color: vec4<f32>,
-    @location(3) frame: vec2<f32>,
-    @location(4) edges: vec4<f32>,
+    @location(3) frame: vec3<f32>,
+    @location(4) ends: vec2<f32>,
     @location(5) surface: vec3<f32>,
     @location(6) codes: vec3<u32>,
 };
 fn shatter_built_in(v: ShatterBuiltIn) -> BuiltVertex {
     let none = vec4<f32>(0.0);
     return BuiltVertex(
-        v.position, octahedral_decode(v.normal), srgb_decode(v.color.rgb), v.frame, v.edges, v.surface, v.codes,
+        v.position, octahedral_decode(v.normal), srgb_decode(v.color.rgb), v.frame, v.ends, v.surface, v.codes,
         none, none, none, none, vec4<f32>(1.0),
     );
 }

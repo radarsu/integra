@@ -198,6 +198,9 @@
 //! (without MSAA: a dithered alpha test); strands are solid where they are a third of a pixel
 //! wide or more (partial strands under alpha to coverage share sample masks and never add up to
 //! an opaque mass), partial only at their fine tips.
+//! None of these steady what a shader decides per pixel: a count or a choice made there (boards
+//! fitted to a face) comes from flat inputs, never interpolated ones (dress.wgsl `Face`), and
+//! [`steady`] measures what flickers in any view as the camera moves by less than a pixel.
 //!
 //! **Backends and tiers**: natively Vulkan, Metal, DX12 or GL; in the browser WebGPU when the
 //! browser offers an adapter, else WebGL2 through `integra-webgl`, the engine's own wgpu backend
@@ -322,6 +325,7 @@ mod sort;
 mod startup;
 mod storm;
 pub use startup::{Compile, hold_while};
+pub mod steady;
 mod static_mesh;
 mod strands;
 mod tags;

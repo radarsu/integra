@@ -478,8 +478,8 @@ impl Attributes for BuiltVertex {
         self.position
     }
 
-    /// Its frame on its face, its distances to the face's edges, its module, glow and ground
-    /// interpolated; its dressing, seed and baked light its own.
+    /// Its frame on its face, its distances to the face's ends, its module, glow and ground
+    /// interpolated; the face's height, its dressing, seed and baked light its own.
     fn lerp(&self, to: &Self, t: f32) -> Self {
         let mix3 = |a: [f32; 3], b: [f32; 3]| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t);
         let mix = |a: f32, b: f32| a + (b - a) * t;
@@ -489,7 +489,7 @@ impl Attributes for BuiltVertex {
             color: mix3(self.color, to.color),
             u: mix(self.u, to.u),
             rise: mix(self.rise, to.rise),
-            edges: std::array::from_fn(|i| mix(self.edges[i], to.edges[i])),
+            ends: std::array::from_fn(|i| mix(self.ends[i], to.ends[i])),
             unit: mix(self.unit, to.unit),
             emissive: mix(self.emissive, to.emissive),
             ground: mix(self.ground, to.ground),
