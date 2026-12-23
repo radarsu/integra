@@ -51,6 +51,9 @@ pub(crate) const LOD_STEP: f32 = 2.0;
 /// (as a merged set is: a few instances are cheaper to clip than to draw in pieces); a larger one
 /// draws at most [`LOD_DIRECT_RANGES`] runs of itself in a view, else a compacted copy.
 const LOD_WHOLE: usize = 128;
+/// ... unless its instances come to more triangles than this: a stand of trees is told instance by
+/// instance, so that those behind the camera cost nothing, still in one draw.
+const LOD_WHOLE_TRIANGLES: usize = 16_384;
 const LOD_DIRECT_RANGES: usize = 8;
 /// How far either eye may move before an LOD set's bounds on its levels are worked out again,
 /// metres: they are worked out this much wider.
@@ -116,6 +119,10 @@ pub struct Lods {
     /// Instances nearer than this give way to the picture's subject
     /// ([`MeshInstance::giving_way`]); beyond it they keep their own. 0: none is made to.
     pub gives_way: f32,
+    /// Whether it is drawn in the depth views (the sun's cascades, the shelter map, hero shadows):
+    /// without, it casts no shadow of its own there and takes none of their cost, and what grounds
+    /// it is the picture's (ambient occlusion, contact shadows, which march the prepass it is in).
+    pub casts: bool,
 }
 
 impl Lods {
@@ -124,7 +131,7 @@ impl Lods {
 
     /// `levels`, as far as they go, whatever an instance's size.
     pub fn new(levels: Vec<Level>) -> Lods {
-        Lods { levels, size: Lods::FIXED, reach: f32::INFINITY, gives_way: 0.0 }
+        Lods { levels, size: Lods::FIXED, reach: f32::INFINITY, gives_way: 0.0, casts: true }
     }
 
     /// The nearest to the eye any instance is drawn at `level` (or fading into it), metres: with
@@ -148,6 +155,11 @@ impl Lods {
     /// Instances within `metres` of the eye give way to the subject ([`Lods::gives_way`]).
     pub fn giving_way_within(self, metres: f32) -> Lods {
         Lods { gives_way: metres, ..self }
+    }
+
+    /// Drawn in the depth views or, not `casts`, in the camera's alone ([`Lods::casts`]).
+    pub fn casting(self, casts: bool) -> Lods {
+        Lods { casts, ..self }
     }
 
     /// Whether it is one the renderer takes: 1 to [`MAX_LEVELS`] levels, their `until`s in order,
@@ -327,15 +339,18 @@ impl Sub {
         self.keys.clear();
     }
 
-    /// What each of `views` draws of it: whole where it is small ([`LOD_WHOLE`]), else its runs in
-    /// view, compacted past [`LOD_DIRECT_RANGES`] of them.
-    fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, views: &[MeshView]) {
+    /// What each of `views` draws of it, `triangles` an instance: whole where it is small
+    /// ([`LOD_WHOLE`], [`LOD_WHOLE_TRIANGLES`]), else its runs in view, compacted past
+    /// [`LOD_DIRECT_RANGES`] of them (a few heavy instances past one: never more draws than whole).
+    fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, views: &[MeshView], triangles: usize) {
         if self.keys == views {
             return;
         }
         self.keys.clear();
         self.keys.extend_from_slice(views);
-        let small = self.set.len() <= LOD_WHOLE;
+        let few = self.set.len() <= LOD_WHOLE;
+        let small = few && self.set.len() * triangles <= LOD_WHOLE_TRIANGLES;
+        let direct = if few { 1 } else { LOD_DIRECT_RANGES };
         self.views.resize_with(views.len(), ViewPlan::default);
         self.scratch.clear();
         for (view, plan) in views.iter().zip(&mut self.views) {
@@ -345,7 +360,7 @@ impl Sub {
             if small && plan.ranges.len() > 1 {
                 plan.ranges.clear();
                 plan.ranges.push(0..self.set.len() as u32);
-            } else if plan.ranges.len() > LOD_DIRECT_RANGES {
+            } else if plan.ranges.len() > direct {
                 let start = self.scratch.len() as u32;
                 for range in &plan.ranges {
                     self.scratch.extend_from_slice(&self.set.data[range.start as usize..range.end as usize]);
@@ -523,8 +538,8 @@ impl LodSet {
 
     /// The CPU's picks of `set`'s instances from the renderer's anchor (`anchor`: where it is and
     /// how many times it moved) brought up to date (once it moved, or anything changed), each
-    /// level's set written where what it holds changed, then planned for `views`. Whether any
-    /// level's set was written.
+    /// level's set written where what it holds changed, then planned for `views`, an instance at
+    /// each level `triangles` of its. Whether any level's set was written.
     pub(super) fn prepare(
         &mut self,
         device: &wgpu::Device,
@@ -532,6 +547,7 @@ impl LodSet {
         set: &InstanceSet,
         anchor: ([f32; 3], u64),
         views: &[MeshView],
+        triangles: [usize; MAX_LEVELS],
     ) -> bool {
         let (eye, moves) = anchor;
         let mut written = false;
@@ -578,8 +594,8 @@ impl LodSet {
             }
             self.picked_from = Some(moves);
         }
-        for sub in &mut self.subs {
-            sub.prepare(device, queue, views);
+        for (sub, triangles) in self.subs.iter_mut().zip(triangles) {
+            sub.prepare(device, queue, views, triangles);
         }
         written
     }
@@ -712,6 +728,35 @@ mod tests {
     impl Mat {
         const IDENTITY: [[f32; 4]; 4] =
             [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    }
+
+    #[test]
+    fn a_few_heavy_instances_are_drawn_only_where_they_are_seen_and_light_ones_whole() {
+        let Ok(gpu) = pollster::block_on(crate::Gpu::headless(1, 1)) else { return };
+        let data: Vec<MeshInstance> = (0..100)
+            .map(|i| {
+                let mut transform = Mat::IDENTITY;
+                transform[3] = [(i % 10) as f32 * 10.0 - 45.0, 0.0, (i / 10) as f32 * 10.0 - 45.0, 1.0];
+                MeshInstance { transform, color: [i as f32; 4] }
+            })
+            .collect();
+        // What is at x > 0, wherever it is stored.
+        let view = MeshView::new([[1.0, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4]]);
+        let drawn = |triangles: usize| {
+            let mut sub = Sub::new(&gpu.device, ([0.0; 3], 1.0));
+            sub.replace(&gpu.device, &gpu.queue, &data);
+            sub.prepare(&gpu.device, &gpu.queue, &[view], triangles);
+            let plan = &sub.views[0];
+            assert_eq!(plan.ranges.len(), 1, "one draw");
+            let from = if plan.packed { &sub.scratch } else { &sub.set.data };
+            let range = plan.ranges[0].start as usize..plan.ranges[0].end as usize;
+            let mut seen: Vec<u32> = from[range].iter().map(|i| i.color[0] as u32).collect();
+            seen.sort_unstable();
+            seen
+        };
+        assert_eq!(drawn(100).len(), 100, "light ones are cheaper to clip than to tell apart");
+        let right: Vec<u32> = (0..100).filter(|i| i % 10 >= 5).collect();
+        assert_eq!(drawn(1000), right);
     }
 
     #[test]

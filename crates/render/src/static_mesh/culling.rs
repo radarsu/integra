@@ -185,8 +185,15 @@ impl StaticMeshes {
                         });
                         if let Some(set) = set {
                             self.plans[i] = Plan::Gpu(set);
-                        } else if lod.prepare(device, queue, &r.set, (camera.depth_eye, self.lod_moves), views) {
-                            self.revision = self.revision.wrapping_add(1);
+                        } else {
+                            let mut triangles = [0; MAX_LEVELS];
+                            for &(level, mesh) in &lod.draws {
+                                triangles[level] += index_count(mesh) as usize / 3;
+                            }
+                            let anchor = (camera.depth_eye, self.lod_moves);
+                            if lod.prepare(device, queue, &r.set, anchor, views, triangles) {
+                                self.revision = self.revision.wrapping_add(1);
+                            }
                         }
                         for (d, &(_, mesh)) in lod.draws.iter().enumerate() {
                             if let Some(Some((gpu, shading))) = self.meshes.get(mesh.0)
@@ -347,6 +354,11 @@ impl StaticMeshes {
                         }
                     }
                     MeshBatch::Retained(id) => {
+                        // A set that casts nothing is in the camera's views alone.
+                        let casts = |r: &Retained| r.lods.as_ref().is_none_or(|lod| lod.lods.casts);
+                        if v > 0 && v < prepass && !self.retained[id.0].as_ref().is_some_and(casts) {
+                            continue;
+                        }
                         let whole = |set: &InstanceSet| v == 0 && whole(shading, mesh, set.fades, set.root);
                         if let Plan::Single(slot) = self.plans[index] {
                             if self.singles.masks[slot] & (1 << seen) != 0 {

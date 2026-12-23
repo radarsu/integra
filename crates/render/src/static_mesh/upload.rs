@@ -407,6 +407,11 @@ impl StaticMeshes {
         (out, sphere)
     }
 
+    /// The radius of the sphere round mesh `id`, as uploaded.
+    pub(crate) fn radius(&self, id: MeshId) -> f32 {
+        self.bounds[id.0].1
+    }
+
     /// Whether an impostor's bake draws mesh `id` ([`StaticMeshes::parts`]).
     pub(crate) fn drawn_in_bakes(&self, id: MeshId) -> bool {
         matches!(self.meshes.get(id.0), Some(Some((mesh, shading)))

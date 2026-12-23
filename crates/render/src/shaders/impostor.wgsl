@@ -162,6 +162,17 @@ struct ImpostorFragment {
     @builtin(frag_depth) depth: f32,
 };
 
+// The least cosine an impostor's normal keeps to the eye.
+const IMPOSTOR_FACING: f32 = 0.35;
+
+// The normal `baked` in a texel, as light sees it from `world`. A texel stands for a handful of
+// leaves whose own normals scatter, so none is ever quite edge-on: left as baked, the outline of
+// every crown between the eye and a low sun is a grazing mirror, and a far wood looks frosted.
+fn impostor_facing(baked: vec3<f32>, world: vec3<f32>) -> vec3<f32> {
+    let v = normalize(view.eye.xyz - world);
+    return normalize(baked + v * max(IMPOSTOR_FACING - dot(baked, v), 0.0));
+}
+
 @fragment
 fn fs_impostor(in: ImpostorOut) -> ImpostorFragment {
     let s = impostor_sample(in);
@@ -170,7 +181,7 @@ fn fs_impostor(in: ImpostorOut) -> ImpostorFragment {
     }
     let world = impostor_world(in, s);
     let rotate = mat3x3<f32>(in.x_axis, in.y_axis, in.z_axis);
-    let n = normalize(rotate * octahedral_decode(s.detail.xy * 2.0 - 1.0));
+    let n = impostor_facing(normalize(rotate * octahedral_decode(s.detail.xy * 2.0 - 1.0)), world);
     let surface = base_surface(s.albedo.rgb * in.tint.rgb, n, n, 0.85, s.detail.w);
     var out: ImpostorFragment;
     out.color = vec4<f32>(finish_weathered(surface, world, in.clip.xy, 0.6, 0.8).rgb, s.albedo.a);

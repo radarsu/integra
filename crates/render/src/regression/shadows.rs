@@ -297,3 +297,30 @@ fn cascades_cut_down_to_what_is_looked_up_draw_the_same_picture() {
     // (The far cascades are held, and drawn whole.)
     assert!(triangles[0] * 20 < triangles[1] * 19, "casters are left out: {triangles:?}");
 }
+
+/// An LOD set that casts nothing (`Lods::casts`) is drawn in the camera's view and in no shadow
+/// map, picked on the CPU or on the GPU; one that casts is drawn in both.
+#[test]
+fn a_set_that_casts_nothing_is_in_the_cameras_view_alone() {
+    let settings = Settings { shadow_resolution: 64, image_samples: 1, shadows: true, shadow_cache: false, ..all_off(Settings::default()) };
+    let Ok(mut renderer) = pollster::block_on(Renderer::headless(64, 64, settings)) else { return };
+    let renderer = &mut renderer;
+    renderer.capture_errors();
+    let mesh = cube_mesh(renderer, Shading::Bark);
+    for count in [8usize, crate::static_mesh::lods::LOD_GPU_MIN + 40] {
+        let grid: Vec<MeshInstance> = (0..count).map(|i| placed((i % 8) as f32 * 0.7 - 2.5, 0.5, (i / 8) as f32 * -0.1)).collect();
+        for casts in [true, false] {
+            let lods = Lods::new(vec![Level::new(vec![mesh], 50.0)]).casting(casts);
+            let set = renderer.upload_lod_instances(&lods, &grid);
+            let batches = [MeshBatch::Retained(set)];
+            renderer.draw(&Frame { meshes: &batches, ..frame(&[]) }).expect("draws");
+            let draws = |pass: &str| -> u32 {
+                renderer.frame_stats().passes.iter().filter(|p| p.pass == pass).map(|p| p.draws).sum()
+            };
+            assert!(draws("scene") > 0, "{count} cubes, casting {casts}: seen");
+            assert_eq!(draws("shadows") > 0, casts, "{count} cubes, casting {casts}: in the shadow maps");
+            renderer.remove_mesh_instances(set);
+        }
+    }
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}

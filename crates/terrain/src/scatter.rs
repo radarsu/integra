@@ -49,6 +49,12 @@ pub struct PropLayer {
     pub solid: bool,
     /// Crown radius at scale 1, metres (drawing: the ground beneath is shaded); 0 for none.
     pub canopy: f32,
+    /// How many seeds its model is built from (drawing).
+    pub variants: u32,
+    /// What the reach of its near levels of detail is multiplied by (drawing).
+    pub detail: f32,
+    /// Whether it casts shadows (drawing).
+    pub shadows: bool,
 }
 
 /// One placed prop.
@@ -212,6 +218,9 @@ pub fn scatter(land: &Land, recipe: &Recipe, seed: u64, keep_clear: &[Clearing],
             height: l.height,
             solid: l.solid,
             canopy: l.canopy,
+            variants: l.variants,
+            detail: l.detail,
+            shadows: l.shadows,
         })
         .collect();
     let frame = land.ground.frame;

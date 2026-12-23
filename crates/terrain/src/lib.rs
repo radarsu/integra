@@ -163,7 +163,9 @@
 //!   from earlier layers (beyond both radii), `radius` and `height` at scale 1, `solid`, `scale`
 //!   range, `max_slope`, `shore` range, `clumping` (`scale`, `amount`: groves and clearings),
 //!   `sink` (how far the base sits in the ground), `model` (an integra-model recipe to draw it),
-//!   `ramp` (density weights `[at 0, at 1]` of the ramp), and how it grows (see [`scatter`]):
+//!   `variants` (how many seeds an integra-props model is built from), `detail` (a multiplier on how
+//!   far out its full and far levels of detail are drawn), `shadows` (whether it casts any), `ramp` (density weights `[at 0, at 1]` of the
+//!   ramp), and how it grows (see [`scatter`]):
 //!   `fall` (talus and stream beds: `from`, `repose`, `runout`, `full`, `beds`, `stray`, `sort`),
 //!   `niche` (bands of `moisture`, `slope`, `height`, `above`, `shore`, `drained`), `groves`
 //!   (`spacing`, `chance`, `radius`, `open`, `group`), `edge` (`trees`, `boost`, `tall`) and

@@ -943,6 +943,21 @@ pub struct ScatterLayer {
     /// (drawing only; not part of the fingerprint).
     #[serde(default, skip_serializing)]
     pub canopy: f32,
+    /// How many seeds its integra-props model is built from, neighbours picking different ones
+    /// (1..=8): each is drawn apart from the others, so a map growing many kinds together draws
+    /// fewer of each (drawing only; not part of the fingerprint).
+    #[serde(default = "scatter_variants", skip_serializing)]
+    pub variants: u32,
+    /// What the distances its model's near levels of detail (full and far) reach are multiplied by
+    /// (over 0, at most 2): under 1 for what nobody comes near, a wood behind a wall, whose
+    /// coarsest level may then hand over to an impostor as soon as that is as sharp (drawing only;
+    /// not part of the fingerprint).
+    #[serde(default = "one", skip_serializing)]
+    pub detail: f32,
+    /// Whether it casts shadows: undergrowth standing by the thousand in a wood's shade need not
+    /// (drawing only; not part of the fingerprint).
+    #[serde(default = "yes", skip_serializing)]
+    pub shadows: bool,
     /// Density weight where the ramp is 0 and where it is 1 (none: 1 everywhere).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ramp: Option<[f32; 2]>,
@@ -1180,6 +1195,9 @@ pub struct DetailLayer {
     /// Drawn on the fallback renderer too (its reduced set).
     #[serde(default)]
     pub fallback: bool,
+    /// Whether it casts shadows (as a scatter layer's).
+    #[serde(default = "yes")]
+    pub shadows: bool,
     /// Density weight where the ramp is 0 and where it is 1 (none: 1 everywhere).
     #[serde(default)]
     pub ramp: Option<[f32; 2]>,
@@ -1235,6 +1253,12 @@ fn clump_radius() -> [f32; 2] {
 }
 fn vigour_scale() -> f32 {
     12.0
+}
+fn yes() -> bool {
+    true
+}
+fn scatter_variants() -> u32 {
+    4
 }
 fn detail_variants() -> u32 {
     3
@@ -1798,6 +1822,12 @@ impl Recipe {
                 }
             }
             growth::check(layer).map_err(|e| format!("`{n}`: {e}"))?;
+            if !(1..=8).contains(&layer.variants) {
+                return Err(format!("`{n}`: scatter `{}`.variants must be 1..=8", layer.name));
+            }
+            if !(layer.detail > 0.0 && layer.detail <= 2.0) {
+                return Err(format!("`{n}`: scatter `{}`.detail must be over 0, at most 2", layer.name));
+            }
         }
         if self.scatter.len() > u16::MAX as usize {
             return Err(format!("`{n}`: too many scatter layers"));

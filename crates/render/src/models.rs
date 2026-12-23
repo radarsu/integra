@@ -801,6 +801,12 @@ impl Renderer {
         Some(id)
     }
 
+    /// The radius (metres, at scale 1) of the sphere each frame of impostor `mesh` spans
+    /// ([`Renderer::bake_impostor`]): over [`IMPOSTOR_FRAME_TEXELS`] texels, how fine a picture it is.
+    pub fn impostor_radius(&self, mesh: MeshId) -> f32 {
+        self.meshes.radius(mesh)
+    }
+
     /// How many impostors there are, and the bytes their atlases take on the GPU.
     pub fn impostor_stats(&self) -> ImpostorStats {
         self.impostors.as_ref().map_or_else(ImpostorStats::default, impostor::Impostors::stats)
