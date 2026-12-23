@@ -24,7 +24,7 @@
 //!   column, a cone of breath, a ring), played where the renderer draws volumes
 //!   ([`Output::volumetric`]), a layer marked `"without": "volumes"` standing in where it does not;
 //! - **decal**: a mark projected onto the ground where the effect meets it (a scorch glowing with
-//!   embers as it cools, fissures, frost, a wet patch: `integra_render::Decal`), fading in, holding
+//!   embers as it cools, fissures, frost, a wet patch, a splatter: `integra_render::Decal`), fading in, holding
 //!   and fading out by curves, played where the renderer draws decals ([`Output::draws_decals`]),
 //!   a layer marked `"without": "decals"` (a disc mesh) standing in where it does not.
 //!

@@ -544,7 +544,7 @@ pub struct DecalLayer {
 }
 
 impl DecalLayer {
-    /// Whether it gives off light: a scorch's or fissures' glow (frost and a wet patch have none).
+    /// Whether it gives off light: a scorch's or fissures' glow (frost, a wet patch and a splatter have none).
     pub fn glows(&self) -> bool {
         matches!(self.kind, DecalKind::Scorch | DecalKind::Fissures) && self.glow.most() > 0.0
     }
@@ -580,7 +580,7 @@ fn gradient(g: Gradient, inputs: &[Input]) -> Result<Gradient, String> {
 
 /// The marks a decal layer may leave (its `mark`), each with the colour it has where the layer
 /// writes none.
-pub const MARKS: [(Named, DecalKind, [f32; 3]); 4] = [
+pub const MARKS: [(Named, DecalKind, [f32; 3]); 5] = [
     (
         ("scorch", "the ground charred black at its heart through browning soot to a ragged rim, streaked outward, flecked with ash; with `glow`, embers in the cracks of its char that go out from the rim inwards as the glow falls. `color`: the char's"),
         DecalKind::Scorch,
@@ -593,6 +593,11 @@ pub const MARKS: [(Named, DecalKind, [f32; 3]); 4] = [
     ),
     (("frost", "rime over the ground, pale and crystalline, feathered at its rim, glossier towards its middle. `color`: the ice's"), DecalKind::Frost, [0.78, 0.86, 0.95]),
     (("wet", "the ground soaked: darker and glossy, damp blotches at its rim, standing water at its heart. `color`: what it darkens the ground to"), DecalKind::Wet, [0.42, 0.4, 0.38]),
+    (
+        ("splatter", "a thick liquid flung down: a lopsided wet pool with fingers thrown out of it, heavy drops and a finer spray round it, drawn out along the way they flew. `color`: the liquid's where it stands thick"),
+        DecalKind::Splatter,
+        [0.05, 0.003, 0.003],
+    ),
 ];
 
 /// A name a file may write and what it stands for: the lists below are what the format reads

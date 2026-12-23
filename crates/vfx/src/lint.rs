@@ -109,14 +109,16 @@ fn ignored(library: &Library, effect: &Effect, index: usize, layer: &Layer) -> V
         What::Sprites(e) => {
             match e.look {
                 Look::Book { liquid: false, .. } if e.distort.is_some() => all(&["ramp", "glow", "color", "lit", "param"], BENT),
-                Look::Book { book, ramp, .. } => {
+                Look::Book { book, ramp, liquid, .. } => {
                     if !glows(library, book, ramp) {
                         all(
                             &["ramp", "glow"],
                             "its flipbook gives off no light (smoke baked alone, or water): it has no hot gas for a ramp to colour or `glow` to brighten",
                         );
                     }
-                    all(&["param"], "it is a soft particle's own number (a `glow`'s core, how ragged a `puff`): a flipbook has none");
+                    if !liquid {
+                        all(&["param"], "it is a soft particle's own number (a `glow`'s core, how ragged a `puff`), or how dense a liquid book's liquid is: another flipbook has none");
+                    }
                     if e.flat {
                         all(&["stretch"], "a `flat` sprite lies on the ground: it is not drawn out along its flight");
                     }
@@ -215,7 +217,7 @@ fn ignored(library: &Library, effect: &Effect, index: usize, layer: &Layer) -> V
         }
         What::Decal(d) => {
             if !matches!(d.kind, integra_render::DecalKind::Scorch | integra_render::DecalKind::Fissures) {
-                all(&["glow", "glow_color"], "only a `scorch` and `fissures` glow from within: frost and a wet patch give off no light");
+                all(&["glow", "glow_color"], "only a `scorch` and `fissures` glow from within: frost, a wet patch and a splatter give off no light");
             } else if d.glow.most() <= 0.0 {
                 all(&["glow_color"], "it never glows (its `glow` is 0)");
             }

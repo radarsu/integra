@@ -5,6 +5,10 @@
 // screens over what is behind it (`s + d·(1 - s)` in the stored range, so stacked fire burns
 // towards white without overflowing it), what it reflects is laid over it as much as it is there.
 
+// The light a dense liquid keeps of its own: nothing beside a day's, but by night it still shows its
+// colour, as blood must, and not a black hole in the picture.
+const DENSE_FLOOR: f32 = 0.1;
+
 // A liquid book's frame shaded as water, as it is seen: mostly clear. What draws it is what it does to
 // light: it bends what is behind it (its refraction, a distorting copy of each sprite the effect draws
 // beside it at `High`, bending by its thickness), mirrors the sky above or the ground's light below
@@ -13,11 +17,18 @@
 // is broken into foam (B.r), lit as a surface. Its body hides only a little of what is behind it, as
 // much as it is thick (A.b), tinted by the sprite's colour: a thin sheet is nearly clear, a deep one
 // greener. The sky, the shadow and the lamps are there as much as the sprite is `lit`.
+//
+// As `dense` as the sprite says its liquid is (look.y: a liquid gives off no light), it turns from
+// clear water into one that hides what is behind it (blood, mud): its body stands wherever there is
+// any of it, shaded as a surface in its colour, darker where it is thick, and what breaks up is drops
+// of itself, not foam. Its skin is duller than water's, mirroring and glinting a third as much, and
+// light carries inside it, so it keeps its colour in the shade.
 fn vfx_water(in: SpriteOut, texels: VfxTexels) -> vec4<f32> {
     let opacity = texels.a.a * texels.keep * in.look.w;
     let nxy = texels.a.xy * 2.0 - 1.0;
     let n = vec3<f32>(nxy, sqrt(max(1.0 - dot(nxy, nxy), 0.0)));
     let thick = texels.a.b;
+    let dense = clamp(in.look.y, 0.0, 1.0);
     let eye = vec3<f32>(0.0, 0.0, 1.0);
     let fresnel = 0.02 + 0.98 * pow(1.0 - clamp(n.z, 0.0, 1.0), 5.0);
     let sun_way = normalize(in.sun.xyz + vec3<f32>(0.0, 0.0, 1e-5));
@@ -37,11 +48,12 @@ fn vfx_water(in: SpriteOut, texels: VfxTexels) -> vec4<f32> {
     // water too, so its edges still catch the eye in the dark).
     let up = clamp(n.z * n.y + 0.5, 0.0, 1.0);
     let sky = mix(in.sky_down, in.sky_up, up) * (2.5 / PI) + lamps * 0.08;
-    let mirrored = (sky * fresnel + glint * max(fresnel, 0.06)) * opacity;
+    let mirrored = (sky * fresnel + glint * max(fresnel, 0.06)) * opacity * (1.0 - 0.65 * dense);
     let around = (in.sky_up + in.sky_down) * 0.5 + lamps * 0.5;
-    let body_alpha = opacity * (0.06 + 0.34 * thick * thick);
-    let body = in.tint_lit.rgb * (sun * (0.1 + 0.2 * facing) + around) * thick;
-    let foam = clamp(texels.c.r * opacity, 0.0, 1.0);
+    let body_alpha = opacity * mix(0.06 + 0.34 * thick * thick, clamp(0.55 + thick * 1.5, 0.0, 1.0), dense);
+    let body_light = sun * mix(0.1 + 0.2 * facing, 0.2 + 0.5 * facing, dense) + around * (1.0 + 0.8 * dense) + DENSE_FLOOR * dense;
+    let body = in.tint_lit.rgb * body_light * mix(thick, 1.2 - 0.7 * thick, dense);
+    let foam = clamp(texels.c.r * opacity, 0.0, 1.0) * (1.0 - dense);
     let foam_light = (sun * (0.4 + 0.6 * facing) + around * 1.3) * 0.9;
     let light = (body * body_alpha + mirrored) * (1.0 - foam) + foam_light * foam;
     let alpha = foam + (1.0 - foam) * body_alpha;

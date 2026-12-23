@@ -458,7 +458,8 @@ pub struct EmitterFile {
     /// Drawn longer along its velocity, seconds of travel (sparks, streaks).
     #[serde(default)]
     pub stretch: f32,
-    /// A procedural sprite's own parameter (its core, how ragged).
+    /// A procedural sprite's own parameter (its core, how ragged); on a liquid book, how dense the
+    /// liquid is: 0 clear water (the default), 1 one that hides what is behind it (blood, mud).
     #[serde(default)]
     pub param: Option<f32>,
     /// Held by the effect: what it spawned goes when the effect is let go (a shot's heart, gone as
@@ -806,27 +807,27 @@ pub struct LightFile {
 
 /// `"kind": "decal"`: a mark projected onto the ground where the effect meets it, and onto what
 /// stands there (`integra_render::Decal`): a scorch glowing with embers as it cools, fissures,
-/// frost, a wet patch. Laid on the ground under its place (the ground whoever plays it says:
+/// frost, a wet patch, a splatter. Laid on the ground under its place (the ground whoever plays it says:
 /// `Instance::ground`), round, turned by its seed. Drawn only where the renderer draws decals
 /// (WebGPU): give it a stand-in beside it marked `"without": "decals"`.
 #[derive(Deserialize, Debug)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DecalFile {
-    /// scorch, fissures, frost, wet (`crate::MARKS`).
+    /// scorch, fissures, frost, wet, splatter (`crate::MARKS`).
     pub mark: String,
     /// Metres from its middle to its ragged rim, over its window.
     pub radius: Curve,
     /// How much of it there is over its window (0..1): how it comes, holds and goes.
     #[serde(default = "one_curve")]
     pub opacity: Curve,
-    /// Its colour: a scorch's char, what fissures' walls or wet ground darken to, frost's ice.
+    /// Its colour: a scorch's char, what fissures' walls or wet ground darken to, frost's ice, a splatter's liquid.
     /// Absent: its mark's own.
     #[serde(default)]
     pub color: Option<Color>,
     /// How brightly it glows from within over its window (a scorch's embers, light down fissures),
-    /// a multiple of `glow_color`; as it falls the glow draws in to the mark's heart. Frost and a
-    /// wet patch give off no light.
+    /// a multiple of `glow_color`; as it falls the glow draws in to the mark's heart. Frost, a
+    /// wet patch and a splatter give off no light.
     #[serde(default = "zero_curve")]
     pub glow: Curve,
     /// The light it glows with (HDR: a black body's temperature reads as embers).

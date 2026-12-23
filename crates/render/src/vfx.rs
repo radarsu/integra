@@ -203,7 +203,7 @@ pub struct Vfx<'a> {
     /// left out, and whoever plays simulates on the CPU).
     pub sim: crate::vfx_sim::VfxSimFrame<'a>,
     /// Marks projected on the ground and what stands round it this frame (a scorch, cracks,
-    /// frost, a wet patch: [`Decal`](crate::Decal)), drawn with the decals placed
+    /// frost, a wet patch, a splatter: [`Decal`](crate::Decal)), drawn with the decals placed
     /// ([`Renderer::add_decals`](crate::Renderer::add_decals)), these first where more are near
     /// than are drawn ([`MAX_DECALS_DRAWN`](crate::MAX_DECALS_DRAWN)). `High` only: elsewhere
     /// left out, and whoever plays draws what stands in for them.

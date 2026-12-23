@@ -158,6 +158,29 @@ fn water_draws_each_sprite_with_its_refraction_beside_it() {
     }
 }
 
+/// A liquid book's `param` is how dense its liquid is: handed to the renderer with each sprite, bending
+/// what is behind it as much less, and not at all once it hides it.
+#[test]
+fn a_dense_liquid_hides_what_water_would_bend() {
+    let water = BOOK.replace(r#""kind": "flipbook","#, r#""kind": "liquid","#);
+    for (param, bends) in [(0.25, 0.75 * crate::eval::WATER_BEND), (1.0, 0.0)] {
+        let json = format!(
+            r#"{{ "duration": 1, "layers": [ {{ "name": "spurt", "role": "gameplay", "kind": "sprites", "book": "fire_loop",
+            "param": {param}, "spawn": {{ "burst": 2 }}, "life": 1, "size": 0.5, "lit": 1, "color": [0.1, 0.004, 0.004] }} ] }}"#
+        );
+        let sources = Sources { textures: vec![("fire_loop", water.as_bytes())], ramps: RAMPS.as_bytes(), effects: vec![("spurt", json.as_bytes())], debris: Vec::new() };
+        let library = Library::parse(&sources).unwrap();
+        let spurt = library.id("spurt").unwrap();
+        assert!(lint(&library, spurt).iter().all(|f| f.code != "ignored-field"), "it does something");
+        let mut out = Output::default();
+        play(&library, &Instance::at(spurt, 3, 0.3, [0.0; 3], [0.0, 0.0, 1.0]), Quality::High, &mut out);
+        let (bent, shown): (Vec<&integra_render::VfxSprite>, Vec<&integra_render::VfxSprite>) = out.sprites.iter().partition(|s| s.book & integra_render::VfxSprite::DISTORT != 0);
+        assert_eq!((shown.len(), bent.len()), (2, if bends > 0.0 { 2 } else { 0 }), "{param}");
+        assert!(shown.iter().all(|s| s.emissive == param), "{param}");
+        assert!(bent.iter().all(|s| (s.emissive - bends).abs() < 1e-6), "{param}");
+    }
+}
+
 #[test]
 fn a_distortion_layer_bends_with_its_strength_and_needs_no_ramp() {
     let library = parse_effect("heat", HEAT).unwrap();

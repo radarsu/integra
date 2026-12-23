@@ -167,7 +167,7 @@ pub fn assemble(library: &Library, game: &Game) -> Result<Value, String> {
             "effects[].size": "metres it is authored at: whoever plays it scales it by the size it plays it for over this, and a `use` fits a part to the using effect's",
             "qualities[].keeps": "the share of each role's layers a quality draws (an emitter is thinned to it, the rest standing in; anything else is drawn whole or, at 0, not at all)",
             "textures[].about": "what it is a picture of, what it is for and what it goes wrong for, as its file says (the baker carries it from its recipe)",
-            "textures[].kind": "`flipbook` (frames lit six ways, their hot gas's light, motion), `liquid` (frames of water: shaded by their normals, reflecting the sky and the sun, tinted by `color` where thick, foam over them; draw a `distorting` copy for refraction) or `mask` (channels a material reads)",
+            "textures[].kind": "`flipbook` (frames lit six ways, their hot gas's light, motion), `liquid` (frames of water: shaded by their normals, reflecting the sky and the sun, tinted by `color` where thick, foam over them, bending what is behind them; `param` 1: an opaque liquid in its `color`, such as blood) or `mask` (channels a material reads)",
             "textures[].emissive": "whether a flipbook's frames carry the light of hot gas: on one baked without (smoke alone) a `ramp` and a `glow` draw nothing",
             "ramps[].about": "what it colours, as `ramps.json` says",
             "ramps[].stops": "[position 0..1, linear RGB light]: HDR, above 1 is brighter than white",

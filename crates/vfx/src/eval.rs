@@ -896,14 +896,19 @@ pub(crate) fn draw(e: &Emitter, placed: &Placed, keep: f32, h: &dyn Fn(u64) -> f
             }
             // Sized with the layer, as a material's is (`sized`). Water bends what is behind it as well
             // as showing itself: its refraction is a distorting copy of each sprite (its `distort`, if
-            // written, how strongly), drawn where the renderer draws distortions.
+            // written, how strongly), drawn where the renderer draws distortions. A dense liquid hides
+            // what it would bend: as much less of it, and none under an opaque one.
             if liquid {
-                out.sprites.push(sprite);
-                sprite = sprite.distorting(e.distort.unwrap_or(WATER_BEND) * s * s);
+                let density = e.param.unwrap_or(0.0);
+                out.sprites.push(sprite.with_density(density));
+                if density < 1.0 {
+                    out.sprites.push(sprite.distorting(e.distort.unwrap_or(WATER_BEND) * (1.0 - density) * s * s));
+                }
             } else if let Some(strength) = e.distort {
-                sprite = sprite.distorting(strength * s * s);
+                out.sprites.push(sprite.distorting(strength * s * s));
+            } else {
+                out.sprites.push(sprite);
             }
-            out.sprites.push(sprite);
         }
         Look::Particle(kind) => {
             let emits = if glow > 0.0 || kind != Sprite::Puff && kind != Sprite::Drop { 1.0 } else { 0.0 };

@@ -3,7 +3,7 @@
 //! the ground (a height field of their own, shaded by its slope and its own shadow from the
 //! sun), and a print may be lit from within ([`Decal::glow`]: light it gives off, added to the
 //! surface's own); and the marks an effect leaves where it meets the ground (a scorch glowing
-//! with embers as it cools, fissures, frost, a wet patch). Presentation only: a game places them
+//! with embers as it cools, fissures, frost, a wet patch, a splatter). Presentation only: a game places them
 //! as sets that stay ([`Renderer::add_decals`](crate::Renderer::add_decals)) or hands an
 //! effect's over a frame at a time ([`Vfx::decals`](crate::Vfx::decals)), and nothing reads
 //! them back.
@@ -82,6 +82,11 @@ pub enum DecalKind {
     /// A wet patch: the ground darkened and glossy as soaked earth is, a ragged edge of damper
     /// blotches, standing water at its heart. The colour is what the soaked ground darkens to.
     Wet = 17,
+    /// A splatter: a thick liquid flung down (blood), a lopsided wet pool at its middle with
+    /// fingers thrown out of it, heavy drops and a finer spray round it drawn out along the way they
+    /// flew, fewer towards the rim. It covers what it lies on in its own colour, the colour the
+    /// liquid's where it stands thick (paler where it soaked in).
+    Splatter = 18,
 }
 
 /// One decal: a box projected through what it overlaps. It shows on faces that face along

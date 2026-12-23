@@ -29,7 +29,8 @@ pub struct VfxSprite {
     /// The ramp the light its gas gives off is coloured by.
     pub ramp: f32,
     /// How bright that light is, a multiple of the ramp's (0: none). A distortion's strength
-    /// ([`VfxSprite::distorting`]).
+    /// ([`VfxSprite::distorting`]). On a liquid book, which gives off no light, how dense the liquid
+    /// is ([`VfxSprite::with_density`]).
     pub emissive: f32,
     /// 0..1: how much of it is eaten away, its thinnest parts first (a puff dying).
     pub erosion: f32,
@@ -91,6 +92,12 @@ impl VfxSprite {
     /// Its gas glowing through `ramp` at `emissive` times its light.
     pub fn with_glow(self, ramp: u32, emissive: f32) -> VfxSprite {
         VfxSprite { ramp: ramp as f32, emissive, ..self }
+    }
+
+    /// On a liquid book: how dense the liquid is, from clear water (0) to one that hides what is
+    /// behind it and is shaded in its own `tint`, darker where it is thick (1: blood, mud, oil).
+    pub fn with_density(self, density: f32) -> VfxSprite {
+        VfxSprite { emissive: density, ..self }
     }
 
     pub fn with_erosion(self, erosion: f32) -> VfxSprite {

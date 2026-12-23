@@ -616,8 +616,8 @@ fn a_flame_is_not_lit_as_smoke_when_the_sun_is_behind_it() {
 
 /// A liquid book (a drop of water: a sphere's normals, thick in its middle; its second frame all
 /// foam) in sunlight from the upper right: a glow draws nothing on it (water gives off no light), the
-/// sun glints off its side turned towards the sun and not off the other, and foam is brighter than
-/// clear water.
+/// sun glints off its side turned towards the sun and not off the other, foam is brighter than clear
+/// water, and a dense liquid hides what is behind it, its foam its own colour.
 #[test]
 fn water_glints_where_it_faces_the_sun_and_foam_is_lit_white() {
     let Some(mut renderer) = renderer(SIZE, |_| {}) else { return };
@@ -649,15 +649,24 @@ fn water_glints_where_it_faces_the_sun_and_foam_is_lit_white() {
     let water = VfxSprite::new(0, [0.0, 1.0, 0.0], 0.5).with_frame(0.0).with_tint([0.15, 0.4, 0.45]);
     let clear = draw(&mut renderer, water);
     keep(&renderer, "water", &clear, SIZE);
-    let glowing = draw(&mut renderer, water.with_glow(0, 3.0));
-    let (c, g) = (pixel(&clear, SIZE, SIZE / 2, SIZE / 2), pixel(&glowing, SIZE, SIZE / 2, SIZE / 2));
-    assert!((0..3).all(|k| (c[k] - g[k]).abs() < 3.0), "a glow draws nothing on water: {c:?} against {g:?}");
+    let ramped = draw(&mut renderer, water.with_glow(0, 0.0));
+    let (c, g) = (pixel(&clear, SIZE, SIZE / 2, SIZE / 2), pixel(&ramped, SIZE, SIZE / 2, SIZE / 2));
+    assert!((0..3).all(|k| (c[k] - g[k]).abs() < 3.0), "a ramp draws nothing on water: {c:?} against {g:?}");
     let (towards, away) = (pixel(&clear, SIZE, SIZE / 2 + 7, SIZE / 2 - 7), pixel(&clear, SIZE, SIZE / 2 - 7, SIZE / 2 + 7));
     assert!(towards.iter().sum::<f32>() > away.iter().sum::<f32>() + 30.0, "it glints towards the sun: {towards:?} against {away:?}");
     let foam = draw(&mut renderer, water.with_frame(1.0));
     keep(&renderer, "foam", &foam, SIZE);
     let (f, w) = (pixel(&foam, SIZE, SIZE / 2, SIZE / 2), pixel(&clear, SIZE, SIZE / 2, SIZE / 2));
     assert!(f[0] > w[0] + 40.0 && f[1] > w[1] + 20.0, "foam is lit white over the water: {f:?} against {w:?}");
+    // Blood: its own dark red where water showed the wall, and where it breaks up too.
+    let blood = water.with_tint([0.1, 0.004, 0.004]).with_density(1.0);
+    for (name, frame) in [("blood", 0.0), ("blood-broken", 1.0)] {
+        let drawn = draw(&mut renderer, blood.with_frame(frame));
+        keep(&renderer, name, &drawn, SIZE);
+        // Off the glint: its lower left, away from the sun.
+        let p = pixel(&drawn, SIZE, SIZE / 2 - 5, SIZE / 2 + 5);
+        assert!(p[0] > 2.0 * p[1].max(p[2]) && p[1] < 60.0, "{name}: dark and red, nothing of the wall through it: {p:?}");
+    }
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }
 
@@ -1314,6 +1323,47 @@ fn a_lit_material_is_shaded_by_the_sun_as_a_body_is() {
     // With relief it is drawn, and differs from the smooth body.
     let (l2, r2) = shade(VfxMaterial::new(2, 0, 0, 1.0).lit(1.0, 0.2), &mut renderer, "relief-sphere");
     assert!(r2 > l2 && l2.is_finite(), "relief keeps it lit from its right: {l2} {r2}");
+    assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
+}
+
+/// A splatter covers the ground in its own colour, thickest at its middle and in drops round it,
+/// and leaves the ground between them and past its rim as it was.
+#[test]
+fn a_splatter_lies_on_the_ground_in_its_own_colour_and_in_drops() {
+    let side = side(128);
+    let Some(mut renderer) = renderer(side, |_| {}) else { return };
+    let ground = [Instance::new([0.0, -0.05, 0.0], [10.0, 0.05, 10.0], [0.5, 0.45, 0.38]).with_pattern(Pattern::Plain, 1.0)];
+    let camera = Camera { eye: [0.0, 4.0, 0.5], target: [0.0, 0.0, 0.0], fov_y: 0.8, near: 0.1, far: 60.0, up: Camera::UP };
+    let lighting = Lighting::daylight([0.5, 0.7, 0.5]);
+    let plain = renderer.render_image(&frame(camera, lighting, &ground, Vfx::NONE)).expect("rendered");
+    let mut covered = Vec::new();
+    for seed in [1, 7, 90] {
+        let blood = [crate::Decal::on(crate::DecalKind::Splatter, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], 3.0, 3.0)
+            .with_color([0.05, 0.003, 0.003])
+            .with_seed(seed)
+            .with_depth(0.4)];
+        let marked = renderer.render_image(&frame(camera, lighting, &ground, Vfx { decals: &blood, ..Vfx::NONE })).expect("rendered");
+        keep(&renderer, &format!("splatter-{seed}"), &marked, side);
+        if renderer.tier() != Tier::High {
+            continue;
+        }
+        let red = |x: u32, y: u32| {
+            let (m, p) = (pixel(&marked, side, x, y), pixel(&plain, side, x, y));
+            m[1] < p[1] * 0.7 && m[0] > m[1] * 1.3
+        };
+        let of = |all: Vec<(u32, u32)>| all.iter().filter(|(x, y)| red(*x, *y)).count() as f32 / all.len() as f32;
+        let ring = |least: f32, most: f32| -> Vec<(u32, u32)> {
+            let c = side as f32 / 2.0;
+            let at = |x: u32, y: u32| ((x as f32 - c).powi(2) + (y as f32 - c).powi(2)).sqrt() / side as f32;
+            (0..side).flat_map(|y| (0..side).map(move |x| (x, y))).filter(|&(x, y)| (least..most).contains(&at(x, y))).collect()
+        };
+        let (heart, round, past) = (of(ring(0.0, 0.05)), of(ring(0.2, 0.34)), of(ring(0.48, 0.6)));
+        assert!(heart > 0.8, "seed {seed}: thick at its middle: {heart}");
+        assert!((0.01..0.5).contains(&round), "seed {seed}: in drops round it: {round}");
+        assert_eq!(past, 0.0, "seed {seed}: nothing past its rim");
+        covered.push(marked);
+    }
+    assert!(covered.windows(2).all(|w| w[0] != w[1]), "no two alike");
     assert!(renderer.take_errors().is_empty(), "{:?}", renderer.take_errors());
 }
 

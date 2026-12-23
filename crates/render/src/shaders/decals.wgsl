@@ -47,6 +47,7 @@ const DECAL_SCORCH: u32 = 14u;
 const DECAL_FISSURES: u32 = 15u;
 const DECAL_FROST: u32 = 16u;
 const DECAL_WET: u32 = 17u;
+const DECAL_SPLATTER: u32 = 18u;
 
 struct Decaled {
     base: vec3<f32>,
@@ -345,7 +346,7 @@ fn print_shade(kind: u32, p: vec2<f32>, half: vec2<f32>, color: vec3<f32>, seed:
     return o;
 }
 
-// ---- an effect's marks (decals.rs `DecalKind::Scorch` ... `Wet`) ----------------------------------
+// ---- an effect's marks (decals.rs `DecalKind::Scorch` ... `Splatter`) -----------------------------
 // Round, filling the box out to a ragged rim; `s` the point in the box (-1..1 each way), `heat`
 // 0..1 how hot the mark is now (its glow's brightness: embers retreat to its heart as it cools).
 
@@ -462,6 +463,55 @@ fn wet_shade(p: vec2<f32>, s: vec2<f32>, color: vec3<f32>, seed: f32) -> DecalSh
     return o;
 }
 
+// The drops of a splatter thrown over one layer of cells `scale` to its half width: at most one a
+// cell, kept clear of its edges so no neighbour is asked; drawn out along the way it was thrown,
+// fewer and finer towards the rim. How much of the pixel is under one.
+fn splatter_drops(s: vec2<f32>, scale: f32, most: f32, seed: f32, blur: f32) -> f32 {
+    // Its cells laid from a corner of its own, and its rolls its own.
+    let shift = vec2<f32>(fract(seed * 0.73), fract(seed * 0.37));
+    let q = s * scale + shift;
+    let cell = floor(q);
+    let id = vec2<i32>(cell) + vec2<i32>(i32(seed * 13.0), i32(seed * 7.0));
+    let there = hash2(id);
+    let size = hash2(id + vec2<i32>(57, 113));
+    let radius = most * (0.2 + 0.8 * size * size);
+    let room = 0.5 - radius * 1.6;
+    let at = cell + 0.5 + (vec2<f32>(hash2(id + vec2<i32>(19, 7)), hash2(id + vec2<i32>(3, 41))) * 2.0 - 1.0) * room;
+    let landed = (at - shift) / scale;
+    let flown = length(landed);
+    let shown = step(there, 0.95 - 0.95 * smoothstep(0.35, 0.95, flown));
+    let way = mark_way(landed);
+    let d = q - at;
+    let along = dot(d, way) / (1.0 + 0.6 * smoothstep(0.2, 0.8, flown));
+    let across = dot(d, vec2<f32>(-way.y, way.x));
+    let edge = length(vec2<f32>(along, across)) - radius;
+    return shown * (1.0 - smoothstep(-blur * scale, blur * scale, edge));
+}
+
+fn splatter_shade(s: vec2<f32>, half: vec2<f32>, color: vec3<f32>, seed: f32, footprint: f32) -> DecalShade {
+    var o: DecalShade;
+    let r = length(s);
+    let way = mark_way(s);
+    let blur = max(footprint / max(half.x, 1e-3), 0.004);
+    // Its body: a lopsided pool, lobed, with a few fingers thrown out past it.
+    let thrown = smoothstep(0.35, 0.95, noise(way * 3.5 + seed * 3.0) * 0.6 + 0.5 * noise(way * 9.0 + seed * 5.0) + 0.35);
+    let edge = r + 0.3 * fbm(s * 2.8 + seed * 7.0, 4) - 0.26 * thrown;
+    let pool = 1.0 - smoothstep(0.3 - blur, 0.33 + blur, edge);
+    // Round it the drops: a few heavy ones, and a finer spray between them.
+    let drops = max(splatter_drops(s, 5.0, 0.24, seed, blur), splatter_drops(s, 12.0, 0.2, seed + 3.7, blur));
+    let mark = max(pool, drops);
+    // Thick where it stands, thin and soaked in towards its rim.
+    let thick = 1.0 - smoothstep(0.05, 0.32, edge);
+    o.cover = mark * mix(0.86, 0.97, thick);
+    o.paint = 0.9;
+    o.color = color * mix(1.5, 1.0, thick);
+    // (Wet, but not a mirror: thin on the ground, a gloss would turn it the colour of the sky.)
+    o.roughness = -0.12 * mark;
+    o.occlusion = 1.0;
+    o.lean = vec2<f32>(0.0);
+    return o;
+}
+
 // What decal `kind` does at `p` (metres from its middle), `heat` 0..1 how hot it glows now.
 fn decal_shade(kind: u32, p: vec2<f32>, half: vec2<f32>, color: vec3<f32>, seed: f32, footprint: f32, sun: vec3<f32>, heat: f32) -> DecalShade {
     var o: DecalShade;
@@ -484,6 +534,8 @@ fn decal_shade(kind: u32, p: vec2<f32>, half: vec2<f32>, color: vec3<f32>, seed:
         return frost_shade(p, s, color, seed, footprint);
     } else if (kind == DECAL_WET) {
         return wet_shade(p, s, color, seed);
+    } else if (kind == DECAL_SPLATTER) {
+        return splatter_shade(s, half, color, seed, footprint);
     }
     let fine = 1.0 - smoothstep(0.002, 0.01, footprint);
     if (kind == DECAL_STAIN) {
