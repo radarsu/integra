@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 use crate::model::{Disk, write_png};
 use crate::parse_size;
 
+mod setpieces;
+
 #[derive(clap::Args)]
 pub struct TerrainArgs {
     /// The terrain recipe (JSON).
@@ -100,6 +102,16 @@ pub struct TerrainArgs {
     /// Where the town's plaza is, world X,Z (default: where the town would best have it).
     #[arg(long, value_parser = parse_xz, allow_hyphen_values = true)]
     pub core: Option<[f32; 2]>,
+    /// Compose set pieces along the path of the recipe's course from this book (integra-setpieces):
+    /// props keep off what it stands, --map marks every piece, thing and trail, --view stands each
+    /// thing as a named block of its size, and the report says why each piece is where it is, and
+    /// why each one left out is not there.
+    #[arg(long, conflicts_with = "settlement")]
+    pub setpieces: Option<PathBuf>,
+    /// What is said of the road the --setpieces are composed on, by commas (`wood,stone`): a tale
+    /// may be told only on roads of which one of its words is said.
+    #[arg(long, value_delimiter = ',', requires = "setpieces")]
+    pub words: Vec<String>,
     /// Make the ground destructible matter (integra-matter) from this config (e.g. a game's
     /// `terrain/matter/default.json`) and draw it as clients do: the heightfield with holes,
     /// dug and stamped brick columns meshed from their voxels.
@@ -138,6 +150,8 @@ pub(crate) struct ViewOptions<'a> {
     /// A town drawn with it: its boxes and its buildings' meshes, dressed and weathered as a
     /// game draws them ([`crate::settlement::instances`], [`crate::settlement::meshes`]).
     pub town: Option<&'a integra_settlement::Settlement>,
+    /// Set pieces drawn with it, as named blocks.
+    pub setpieces: Option<&'a setpieces::Composed>,
     pub cover: CoverChoice,
     /// Real-time frames to time after the still (0: none).
     pub frames: u32,
@@ -371,7 +385,8 @@ pub(crate) fn render_view(
     options: &ViewOptions,
     warnings: &mut Vec<String>,
 ) -> Result<View, String> {
-    let ViewOptions { town, cover, frames, render_scale, time, wind, matter, outdoors, volumetrics } = *options;
+    let ViewOptions { town, setpieces, cover, frames, render_scale, time, wind, matter, outdoors, volumetrics } =
+        *options;
     let defaults = integra_render::Settings::default();
     let settings =
         integra_render::Settings { render_scale, volumetrics: volumetrics.unwrap_or(defaults.volumetrics), ..defaults };
@@ -410,6 +425,9 @@ pub(crate) fn render_view(
     if let Some(t) = town {
         crate::settlement::decals(t, &mut renderer);
     }
+    if let Some(composed) = setpieces {
+        batches.extend(composed.blocks(land, &mut renderer));
+    }
 
     // Ground cover in the squares within reach of the camera (an aerial view is too far away).
     let start = Instant::now();
@@ -422,6 +440,9 @@ pub(crate) fn render_view(
                 let mut blades = ground.blades(land, corner, COVER_CHUNK, cover.density);
                 if let Some(matter) = matter {
                     blades.retain(|b| !crate::matter::covered(matter, b.position[0], b.position[2]));
+                }
+                if let Some(composed) = setpieces {
+                    blades.retain(|b| !composed.trodden([b.position[0], b.position[2]]));
                 }
                 if !blades.is_empty() {
                     blade_count += blades.len();
@@ -462,8 +483,11 @@ pub(crate) fn render_view(
         tags: integra_render::Tags::NONE,
         handover: integra_render::Handover::NONE,
     };
-    let pixels = renderer.render_image(&frame).map_err(|e| e.to_string())?;
+    let mut pixels = renderer.render_image(&frame).map_err(|e| e.to_string())?;
     let (width, height) = renderer.size();
+    if let Some(composed) = setpieces {
+        pixels = composed.name(land, &camera, !aerial, (width, height), pixels);
+    }
     let timing = (frames > 0).then(|| time_frames(&mut renderer, &frame, frames)).transpose()?;
     let stats = json!({
         "blades": blade_count,
@@ -882,7 +906,9 @@ fn load_model(
                 .collect()
         });
         renderer.remove_surface_maps(maps);
-        return Ok(Model::Prop { variants: vec![PropVariant { meshes, bounds: [baked.bounds.0.y, baked.bounds.1.y] }] });
+        return Ok(Model::Prop {
+            variants: vec![PropVariant { meshes, bounds: [baked.bounds.0.y, baked.bounds.1.y] }],
+        });
     }
     if integra_props::Recipe::is_prop(&value) {
         let recipe = integra_props::Recipe::from_value(value)?;
@@ -1158,17 +1184,25 @@ pub fn run(args: TerrainArgs) -> Result<Value, String> {
         Some(path) => Some(crate::settlement::plan(&mut generated, path, args.core)?),
         None => None,
     };
+    let setpieces = match &args.setpieces {
+        Some(book) => Some(setpieces::compose(&mut generated, book, &args.words)?),
+        None => None,
+    };
     let Terrain { land, props } = &generated.terrain;
 
     let mut extra = serde_json::Map::new();
+    if let Some(composed) = &setpieces {
+        extra.insert("setpieces".into(), composed.report());
+    }
     if let Some(t) = &town {
         extra.insert("settlement".into(), crate::settlement::report(t));
     }
     if let Some(out) = &args.map {
         let start = Instant::now();
-        let (w, h) = match &town {
-            Some(t) => crate::settlement::write_map(land, props, t, args.px_per_m, out)?,
-            None => write_map(land, props, &[], args.px_per_m, out, &mut warnings)?,
+        let (w, h) = match (&town, &setpieces) {
+            (Some(t), _) => crate::settlement::write_map(land, props, t, args.px_per_m, out)?,
+            (_, Some(composed)) => composed.write_map(land, props, args.px_per_m, out)?,
+            _ => write_map(land, props, &[], args.px_per_m, out, &mut warnings)?,
         };
         extra.insert("map".into(), json!(out.display().to_string()));
         extra.insert("map_size".into(), json!([w, h]));
@@ -1203,6 +1237,7 @@ pub fn run(args: TerrainArgs) -> Result<Value, String> {
             args.size,
             &ViewOptions {
                 town: town.as_ref(),
+                setpieces: setpieces.as_ref(),
                 cover,
                 frames: args.frames,
                 render_scale: args.render_scale,

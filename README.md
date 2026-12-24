@@ -154,6 +154,7 @@ browser client adds its presentation. [ARCHITECTURE.md](ARCHITECTURE.md) is the 
 | | [`data`](crates/data) | A game's data files read at run time instead of compiled in, in named parts, each with a fingerprint a client and its server compare. |
 | World | [`terrain`](crates/terrain) | Procedural terrain from JSON recipes: heightfields, lakes, zones and scattered props, bit-identical on every target. |
 | | [`settlement`](crates/settlement) | Towns planned on generated land: roads that follow the ground, districts, lots, foundations, buildings in a style the game supplies. |
+| | [`setpieces`](crates/setpieces) | Small places composed along a road on generated land: a tale told in beats, each piece where the land gives it a reason, its parts laid out by relation. |
 | | [`survey`](crates/survey) | A land judged without anybody looking: a line walked at eye height, what comes into view and when, how bare the ground is, what cannot be. |
 | | [`structures`](crates/structures) | Destructible structures as data: materials, blueprints, support collapse, rubble and repair. |
 | | [`matter`](crates/matter) | Destructible volumetric matter: voxel bricks over the land, dug and filled by the rules, stored content-addressed. |

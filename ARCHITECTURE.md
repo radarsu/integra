@@ -461,6 +461,7 @@ Content as data:
 
 - [terrain.md](docs/architecture/terrain.md): terrain recipes generated into heightfields, water, zones and props (`crates/terrain`)
 - [settlements.md](docs/architecture/settlements.md): towns planned on generated land, built in a game's style (`crates/settlement`)
+- [setpieces.md](docs/architecture/setpieces.md): small places composed along a road on generated land, each where the land gives it a reason (`crates/setpieces`)
 - [surfaces.md](docs/architecture/surfaces.md): one vocabulary of surface patterns and one standard they are drawn to (`crates/surface`)
 - [solids.md](docs/architecture/solids.md): hulls, boxes cut by planes, drawn exactly as they collide
 - [rigid-bodies.md](docs/architecture/rigid-bodies.md): solids that fall, tip over, stack and sleep (`integra_physics::rigid`)

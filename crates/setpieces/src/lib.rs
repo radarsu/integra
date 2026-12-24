@@ -1,233 +1,310 @@
 //! # integra-setpieces
 //!
 //! Set pieces as data. Generated land has a natural history and no human one: it says how the
-//! water cut it, not who came by. A **book** (JSON) holds what may have happened there: **pieces**
-//! (a wayside shrine, a charcoal burner's clearing, a toppled giant with its root pit), each saying
-//! where on the land it makes sense and how its parts stand to one another, and **tales**, the
-//! pieces that belong to one story, so a road tells one thing and not a sprinkle of everything.
+//! water cut it, not who came by. A **book** (JSON, [`Book`]) holds what may have happened there:
+//! **pieces** (a wayside shrine, a charcoal burner's clearing, a toppled giant with its root pit),
+//! each saying where on the land it makes sense and how its parts stand to one another, and
+//! **tales**, the pieces that belong to one story, so a road tells one thing and not a sprinkle of
+//! everything.
 //!
 //! ```text
-//! Land + road + Book + seed ─► tale ─► beats paced along the road ─► a site for each (scored on the land)
-//!                              ─► parts laid out on its ground ─► Composition (things, trails, ground kept clear)
+//! Scene (land, growth, road) + Book + seed ─► tale ─► beats paced along the road ─► a site for each (scored on the land)
+//!                              ─► its trail, its parts laid out on its ground ─► Composition (things, trails, ground kept clear)
 //! ```
 //!
 //! - **A reason to be there.** A piece's [`Site`] asks the land: the foot of a cliff, a shore, the
 //!   outside of a bend (what a walker looks straight at), a crest seen from afar. A piece whose
-//!   reason the land does not give is not placed.
+//!   reason the land does not give is not placed: its beat goes to the next that fits.
 //! - **Paced for a walker.** Beats come every so many *seconds* at the walker's speed ([`Pace`]),
 //!   of different kinds ([`Beat`]): a landmark that calls from afar, waysides that are passed,
 //!   hidden places found by leaving the road, nature's own vignettes, and quiet between them.
 //! - **Parts that belong together.** Parts are laid out by relation ([`Lay`]): round the middle,
 //!   along a row, beside another part, strewn about; facing the road, the water, the middle.
 //! - **Engine and game.** Things are names in the game's words. The game says what each is (a prop
-//!   of its scatter, a building of its settlement style, a kit), what blocks and what breaks.
+//!   of its scatter, a building of its settlement style, a kit), what blocks and what breaks; the
+//!   book says only how much room each takes ([`Body`]).
 //! - **Deterministic like the terrain.** Players collide with what is placed, so composing keeps to
-//!   the simulation's math ([`integra_terrain::num`]) and draws from seeded streams of its own.
+//!   the simulation's math ([`integra_terrain::num`]) and draws from seeded streams of its own: one
+//!   for each beat, piece, part and thing, so a piece added to a tale changes only the beats it wins.
+//!
+//! # How a game stands what is composed
+//!
+//! [`compose`] runs between shaping the land and scattering its props, once the game has chosen
+//! what the road needs (its camps, its marks: [`Scene::reserved`]):
+//!
+//! ```text
+//! land ─► the game's sites ─► scatter(reserved) ─► compose ─► scatter(reserved + Composition::clear) ─► things stood
+//! ```
+//!
+//! The first scatter tells it where the woods are (the clearings among them, what hides behind them);
+//! the second is the same scatter but for the ground kept clear. Then each [`Thing`] is one of:
+//!
+//! - **a scatter prop**: `Props::plant(recipe, layer, [[x, y, z, scale, turn]])`, in any way it faces;
+//! - **a building or furnishing of a settlement**: `Spot { at: [x, z], facing: thing.quarter(), floor:
+//!   None, size: its body's width and depth }`. Such a thing is [`Body::square`] in the book: it and
+//!   its whole piece are laid out on the quarters of the compass, so nothing is turned out of its
+//!   place by the rounding;
+//! - **a kit of the game's own**, at [`Thing::at`], turned [`Thing::turn`] about +Y.
+//!
+//! and each [`Trail`] a settlement's road, `Route { road: trail.way, through: trail.through, .. }`, or a
+//! strip the game paints itself. A settlement grades the ground along its routes and under its
+//! buildings: read the ground's height again for what stands beside them. More, and how to look at a
+//! book on a land: `docs/architecture/setpieces.md`.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+mod book;
+mod compose;
+mod draw;
+mod ground;
+mod lay;
+mod site;
+mod trail;
 
-use integra_terrain::recipe::Niche;
+#[cfg(test)]
+mod tests;
+
+pub use book::{Beat, Body, Book, Faces, Lay, MOST_RADIUS, Near, Pace, Part, Piece, Seen, Site, Tale, Way};
+
+use integra_terrain::num::max;
+use integra_terrain::{Clearing, Frame, Grid, Land, Props};
 use serde::{Deserialize, Serialize};
 
-/// Everything that may be composed on a land: how it is paced, its pieces and its tales.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Book {
-    #[serde(default, skip_serializing)]
-    pub note: Option<String>,
-    pub pace: Pace,
-    pub pieces: Vec<Piece>,
-    pub tales: Vec<Tale>,
+/// Where a composition is made.
+pub struct Scene<'a> {
+    pub land: &'a Land,
+    /// What grows and lies there, as it would without anything composed: woods make edges and
+    /// clearings and close views.
+    pub growth: &'a Props,
+    /// The road's middle, `[x, z]`, over the stretch that is walked: from its first end to its second.
+    pub road: &'a [[f32; 2]],
+    /// How wide it is, shoulders and all, metres: nothing stands in it but what spans it.
+    pub width: f32,
+    /// Ground that is taken (camps, marks, ways in): nothing stands in it and no trail crosses it.
+    pub reserved: &'a [Clearing],
+    /// What the road is, in the game's words: which tales may be told on it ([`Tale::on`]).
+    pub words: &'a [&'a str],
 }
 
-/// How a road is paced: what a walker meets, how often.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Pace {
-    #[serde(default, skip_serializing)]
-    pub note: Option<String>,
-    /// How fast the walker goes, metres a second: what turns the seconds below into metres.
-    pub walker: f32,
-    /// Seconds between one wayside beat and the next, drawn anew for each.
-    pub every: [f32; 2],
-    /// How many landmarks, hidden places and natural vignettes a road has.
-    pub landmarks: [u32; 2],
-    pub hidden: [u32; 2],
-    pub natural: [u32; 2],
+/// What a road tells: the places along it, what stands in them, the trails to them, and the
+/// ground they need free. Plain data any serde format carries.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Composition {
+    /// The tale told, by name; none where the book has none for such a road.
+    pub tale: Option<String>,
+    /// In the order they are come to from the road's first end.
+    pub places: Vec<Place>,
+    pub things: Vec<Thing>,
+    pub trails: Vec<Trail>,
+    /// Discs to keep clear of scatter, `[x, z, radius]` ([`Composition::clearings`],
+    /// [`Composition::mark`]).
+    pub clear: Vec<[f32; 3]>,
+    /// The share of the road from which a landmark is in sight ahead, walked the worse way.
+    pub called: f32,
+    /// The tale's pieces that stand nowhere, and why.
+    pub missed: Vec<Missed>,
+    /// Tales drawn before this one that the land could not tell as well.
+    pub untold: Vec<String>,
 }
 
-/// What a piece is to whoever walks the road.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Beat {
-    /// Seen from far along the road, calling the walker on.
-    Landmark,
-    /// Beside the road, passed.
-    Wayside,
-    /// Off the road, found by leaving it; its trail may lead there.
-    Hidden,
-    /// Nature's own: nobody made it.
-    Natural,
-}
-
-/// One kind of place.
+/// A piece where it stands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Piece {
-    pub name: String,
-    #[serde(default, skip_serializing)]
-    pub note: Option<String>,
+pub struct Place {
+    pub piece: String,
     pub beat: Beat,
-    pub site: Site,
-    /// The ground it takes, metres round its middle: level enough for it (`max_slope`, rise over
-    /// run, and `max_rise` metres across), kept clear of scatter and of other pieces.
-    pub radius: f32,
-    pub max_slope: f32,
-    pub max_rise: f32,
-    /// The most of it on one road.
-    #[serde(default = "one")]
-    pub most: u32,
-    /// The kind of way (in the game's words) laid from the road to it, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trail: Option<String>,
-    pub parts: Vec<Part>,
-}
-
-/// Where a piece makes sense.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Site {
-    /// Metres from the road's middle, `[nearest, farthest]`.
-    pub road: [f32; 2],
-    /// The land's habitat there, as a scatter layer asks for it.
-    #[serde(default)]
-    pub niche: Niche,
-    /// What it must be at, any of these (none: anywhere the rest allows).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub near: Vec<Near>,
-    /// The least share of the road, over the metres `[from, to]` of it before the piece, from
-    /// which its top (`height` metres over its ground) must be seen.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub seen: Option<Seen>,
-    #[serde(default)]
-    pub faces: Faces,
-}
-
-/// How a piece must be seen from the road.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Seen {
-    pub height: f32,
-    pub before: [f32; 2],
-    pub share: f32,
-}
-
-/// A feature of the land.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Near {
-    /// The foot of steep ground.
-    CliffFoot,
-    /// Beside standing or running water.
-    Shore,
-    /// The outside of a bend of the road: what a walker looks straight at.
-    Bend,
-    /// Ground standing over what lies round it.
-    Crest,
-    /// The edge of a wood.
-    WoodEdge,
-    /// Open ground among trees.
-    Clearing,
-}
-
-/// The way something faces.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Faces {
-    #[default]
-    Road,
-    /// Along the road, the way a walker goes.
-    Along,
-    Water,
-    Downhill,
-    /// The piece's middle (parts only), or away from it.
-    Middle,
-    Outward,
-    /// Any way at all.
-    Any,
-}
-
-/// Some of what stands in a piece.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Part {
-    pub name: String,
-    #[serde(default, skip_serializing)]
-    pub note: Option<String>,
-    /// What stands there, in the game's words, one drawn by weight for each.
-    pub things: BTreeMap<String, f32>,
-    pub lay: Lay,
-    #[serde(default = "once")]
-    pub count: [u32; 2],
-    #[serde(default = "always")]
-    pub chance: f32,
-    #[serde(default)]
-    pub faces: Faces,
-    /// Degrees it is turned either way at random.
-    #[serde(default)]
+    /// Its middle on the ground, world metres.
+    pub at: [f32; 3],
+    /// The way it faces, as [`Thing::turn`].
     pub turn: f32,
-    #[serde(default = "full_size")]
-    pub scale: [f32; 2],
-    /// Metres kept between it and every other part.
-    #[serde(default)]
-    pub gap: f32,
-    /// It lies on the water; anything else is never placed in it.
-    #[serde(default)]
-    pub floats: bool,
+    pub radius: f32,
+    /// Metres along the road to the point of it nearest, and how far off that is.
+    pub along: f32,
+    pub off: f32,
+    /// How good a site it is, 0..1, and what for.
+    pub score: f32,
+    pub why: Vec<Reason>,
 }
 
-/// How a part's things are laid out in the piece's frame (+z the way the piece faces, +x to its
-/// right), metres.
+/// One thing standing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub enum Lay {
-    /// At a point of the frame.
-    At([f32; 2]),
-    /// Round the middle, `radius` out, over `arc` degrees centred on the front.
-    Ring { radius: [f32; 2], arc: f32 },
-    /// Evenly from one point to another.
-    Row { from: [f32; 2], to: [f32; 2] },
-    /// Beside the things of an earlier part.
-    Beside { part: String, distance: [f32; 2] },
-    /// Anywhere within `radius` of the middle, thickest at it.
-    Strewn { radius: f32 },
-    /// Along both sides of the piece's trail.
-    Trail { every: f32, out: f32 },
-}
-
-/// The pieces of one story: what the road was for, and what became of it.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Tale {
+pub struct Thing {
+    /// What, in the game's words ([`Book::things`]).
     pub name: String,
-    #[serde(default, skip_serializing)]
-    pub note: Option<String>,
-    pub weight: f32,
-    /// Its pieces by weight.
-    pub pieces: BTreeMap<String, f32>,
+    /// Index into [`Composition::places`], and the part of the piece it is.
+    pub place: usize,
+    pub part: String,
+    /// Its foot, world metres: the middle of it, at the lowest ground under it (so no edge of it
+    /// hangs in the air), or on the water it lies on.
+    pub at: [f32; 3],
+    /// How far it is turned about +Y, of a full turn, 0..1: facing +Z at 0, +X at a quarter.
+    pub turn: f32,
+    pub scale: f32,
 }
 
-fn one() -> u32 {
-    1
+impl Thing {
+    /// The quarter turn it faces (0 +Z, 1 +X, 2 -Z, 3 -X), as a settlement's `Spot::facing`:
+    /// exact for a [`Body::square`] thing, the nearest for any other.
+    pub fn quarter(&self) -> u8 {
+        (self.turn * 4.0).round() as u8 & 3
+    }
+
+    /// The way it faces, a unit `[x, z]`.
+    pub fn front(&self) -> [f32; 2] {
+        let (sin, cos) = integra_terrain::num::sin_cos_turns(self.turn);
+        [sin, cos]
+    }
 }
-fn once() -> [u32; 2] {
-    [1, 1]
+
+/// A trail laid to a place from the road, or from a trail that leads to another on its way.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Trail {
+    /// Index into [`Composition::places`].
+    pub place: usize,
+    /// The kind of way, in the game's words ([`Book::ways`]).
+    pub way: String,
+    pub width: f32,
+    /// The points it passes, `[x, z]`, from the middle of the road or of the trail it forks from.
+    pub through: Vec<[f32; 2]>,
 }
-fn always() -> f32 {
-    1.0
+
+/// Why a place is where it is, each with how much it is so, 0..1 but where it says.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Reason {
+    /// The feature of the land it is at.
+    Near(Near, f32),
+    /// The habitat it asks for.
+    Niche(f32),
+    /// The share of the road before it that sees it.
+    Seen(f32),
+    /// The share of the road past it that does not.
+    Hidden(f32),
+    /// How near where the pace wanted a beat.
+    Paced(f32),
+    /// How level its ground is (1: as a floor).
+    Level(f32),
+    /// Its trail's length, metres.
+    Trail(f32),
 }
-fn full_size() -> [f32; 2] {
-    [1.0, 1.0]
+
+/// A piece of the tale that stands nowhere.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Missed {
+    pub piece: String,
+    pub beat: Beat,
+    pub why: Miss,
+}
+
+/// Why a piece could not stand: what stopped the site that came nearest.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Miss {
+    /// No free ground within its band of the road.
+    Ground,
+    /// None of it in its habitat.
+    Niche,
+    /// None of that at any feature it asks for.
+    Near,
+    /// None of that level enough, or beside the road rather than over it or under it.
+    Level,
+    /// The ground that suits it was taken, or lay where no beat was wanted.
+    Crowded,
+    /// It would be seen from only this share of the road.
+    Unseen(f32),
+    /// It would be seen from as much as this share of the road.
+    Exposed(f32),
+    /// No trail within its grade led to it.
+    Way,
+    /// This part of it found no place to stand.
+    Part(String),
+    /// Nothing: its beats went to others.
+    Spare,
+}
+
+impl Miss {
+    /// The one of two that came nearer to standing.
+    fn or(self, other: Miss) -> Miss {
+        let rank = |m: &Miss| match m {
+            Miss::Ground => 0,
+            Miss::Niche => 1,
+            Miss::Near => 2,
+            Miss::Level => 3,
+            Miss::Crowded => 4,
+            Miss::Unseen(_) | Miss::Exposed(_) => 5,
+            Miss::Way => 6,
+            Miss::Part(_) => 7,
+            Miss::Spare => 8,
+        };
+        match (&self, &other) {
+            (Miss::Unseen(a), Miss::Unseen(b)) => Miss::Unseen(max(*a, *b)),
+            _ if rank(&other) > rank(&self) => other,
+            _ => self,
+        }
+    }
+}
+
+impl std::fmt::Display for Reason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let percent = |v: f32| (v * 100.0).round();
+        match *self {
+            Reason::Near(near, v) => write!(f, "at {} ({v:.2})", near.said()),
+            Reason::Niche(v) => write!(f, "in its habitat ({v:.2})"),
+            Reason::Seen(v) => write!(f, "seen from {}% of the road before it", percent(v)),
+            Reason::Hidden(v) => write!(f, "out of sight from {}% of the road past it", percent(v)),
+            Reason::Paced(v) => write!(f, "where a beat was wanted ({v:.2})"),
+            Reason::Level(v) => write!(f, "on level ground ({v:.2})"),
+            Reason::Trail(v) => write!(f, "{v:.0} m by trail"),
+        }
+    }
+}
+
+impl std::fmt::Display for Miss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Miss::Ground => write!(f, "no free ground as far from the road as it asks"),
+            Miss::Niche => write!(f, "none of that ground is its habitat"),
+            Miss::Near => write!(f, "nothing it asks to be at is there"),
+            Miss::Level => write!(f, "no such ground is level enough, or beside the road"),
+            Miss::Crowded => write!(f, "such ground was taken, or lay where no beat was wanted"),
+            Miss::Unseen(v) => write!(f, "seen from {:.0}% of the road at most", v * 100.0),
+            Miss::Exposed(v) => write!(f, "seen from {:.0}% of the road past it", v * 100.0),
+            Miss::Way => write!(f, "no trail within its grade leads there"),
+            Miss::Part(part) => write!(f, "no room for its {part}"),
+            Miss::Spare => write!(f, "its beats went to others"),
+        }
+    }
+}
+
+/// Compose a tale of `book` along the road of `scene`: the same scene, book and seed give the same
+/// composition on every machine. A road no tale may be told on, or of no length, has none.
+///
+/// `book` is one [`Book::from_json`] accepted.
+pub fn compose(scene: &Scene, book: &Book, seed: u64) -> Composition {
+    compose::compose(scene, book, seed)
+}
+
+impl Composition {
+    /// The ground kept clear, as the scatter takes it ([`Land::scatter`]).
+    pub fn clearings(&self) -> impl Iterator<Item = Clearing> + '_ {
+        self.clear.iter().map(|&[x, z, radius]| Clearing { x, z, radius })
+    }
+
+    /// Mark the ground kept clear on `grid`, a grid of `frame` ([`Land::scatter_avoiding`]'s
+    /// `blocked`): cheaper than [`Composition::clearings`] on a road of many places, as the scatter
+    /// tests every prop against every disc. A layer that keeps `settled` metres off what a town
+    /// built keeps them off this too.
+    pub fn mark(&self, frame: Frame, grid: &mut Grid<bool>) {
+        for &[x, z, radius] in &self.clear {
+            let (i0, j0) = frame.nearest(x - radius, z - radius);
+            let (i1, j1) = frame.nearest(x + radius, z + radius);
+            for j in j0..=j1 {
+                for i in i0..=i1 {
+                    let [a, b] = frame.position(i, j);
+                    if (a - x) * (a - x) + (b - z) * (b - z) <= radius * radius {
+                        grid.set(i, j, true);
+                    }
+                }
+            }
+        }
+    }
 }
