@@ -6,16 +6,19 @@
 //! ```text
 //! recipe (+ patch) + seed ─► shape (─► fit to the play map ─ evolve) ─ erosion ─ basins ─► fit to the play map ─ its water's way out ─► water ─ moisture ─ zones ─► sunk under the map
 //!                        ─► scatter, nothing under the play map ─► landmarks on their footings ─► Generated
-//! Generated ─► ground (cells coarser with distance, the play map's footprint left out, its rim's colours)
+//! Generated ─► ground (cells coarser with distance, a finer collar round the play map, nothing under it)
 //!           ─► water (likewise, its squares across the map's edge cut at it) · falls (ribbons down the fall line)
 //! ```
 //!
 //! **Meeting a play map.** Inside the map's bounds the backdrop's ground follows the map's (water
-//! settles there as on the map: no pit to fill), then is sunk by the meeting's `sink` (deepest one
-//! cell in, so the map's own ground covers it everywhere), and is not drawn at all past its first
-//! cell. Outside, it rises out of the map's rim: its height
-//! is the rim's (the map's ground at the nearest point of its edge) turning into its own over the
-//! meeting's `band`, and so is its colour. No prop of the backdrop stands under the map.
+//! settles there as on the map: no pit to fill), then is sunk by the meeting's `sink`, and is not
+//! drawn. Outside, it rises out of the map's rim: its height is the rim's (the map's ground at the
+//! nearest point of its edge) turning into its own over the meeting's `band`, and so is its
+//! colour. No prop of the backdrop stands under the map.
+//!
+//! The map's edge may fall anywhere among the backdrop's samples: from it out to the first box of
+//! the backdrop's cells at least a cell away, a finer collar is drawn ([`Collar`]) that starts at
+//! the map's own ground there, lit and coloured as it, and ends in the backdrop's.
 //!
 //! **Grown round the map.** A backdrop whose land is grown (`evolve`) is fitted to the map before
 //! it grows, its shape there read as uplift, and the river the map's water leaves by is laid into
@@ -29,6 +32,8 @@
 //! climbs least, to where the backdrop's own water runs off lower, a valley is cut whose floor
 //! only ever falls ([`drain_out`]): the map's river runs on into the backdrop, never into a lake
 //! filling the map's valley because the land beyond its mouth stood higher.
+//! And no lake of the backdrop's lies over the map or stands over a dip in its edge: it is let down
+//! to the lowest ground of the map's it laps at ([`let_down`]). Only a sea runs on into the map.
 //!
 //! **Coarser with distance.** Chunks of the ground and water further than `coarser` from the play
 //! space are drawn with two and four times larger cells (times the caller's own `coarse`), their
@@ -36,6 +41,7 @@
 //!
 //! Presentation only: none of this enters a simulation, so any float math is fine.
 
+use integra_kernel::math::Vec3;
 use integra_kernel::{Backdrop, Footing};
 
 use integra_math::color::{MISSING, hex_linear};
@@ -144,6 +150,7 @@ pub fn generate(backdrop: &Backdrop) -> Result<Generated, String> {
                     distances(inner, x, z).0 <= 0.0 || course.borrow().get(j * frame.nx + i).copied().unwrap_or(false)
                 },
             );
+            let_down(&mut land, inner, &map);
             sink_under(&mut land.ground, inner, sink);
             land
         }
@@ -498,6 +505,73 @@ fn drain_out(ground: &mut Heightfield, rect: [f32; 4]) {
     }
 }
 
+/// How far a lake is drawn past its own samples, in cells: its surface is laid in squares of two (of
+/// four on a device that draws every other sample), the ground hiding what of them is over land.
+const LAPS: f32 = 4.0;
+
+/// Let the lakes of `land` down to the map in `rect` (its ground `map` at a point), and out of it. The
+/// land pools its water over the map's ground as over its own, but the map keeps its own: what the
+/// land pools under it is none, and a lake by its edge that stands over a dip there (between two of
+/// the land's samples, or where the map runs dry over its edge) would end in the air, so it runs off
+/// to the lowest of the edge it laps at. The sea is let be, and a lake beside it runs off no lower
+/// than it: the map's lagoon opens on that one water.
+fn let_down(land: &mut Land, rect: [f32; 4], map: &dyn Fn(f32, f32) -> f32) {
+    let sea = land.recipe.water.sea;
+    let frame = land.frame();
+    let ([x0, z0, x1, z1], cell) = (rect, frame.cell);
+    let side = |from: [f32; 2], to: [f32; 2]| {
+        let n = (((to[0] - from[0]).abs() + (to[1] - from[1]).abs()) / (COLLAR_ALONG * cell)).ceil().max(1.0) as usize;
+        (0..n).map(move |k| [0, 1].map(|a| from[a] + (to[a] - from[a]) * k as f32 / n as f32))
+    };
+    // The map's ground along its edge, as finely as the collar is drawn.
+    let edge: Vec<[f32; 3]> = side([x0, z0], [x1, z0])
+        .chain(side([x1, z0], [x1, z1]))
+        .chain(side([x1, z1], [x0, z1]))
+        .chain(side([x0, z1], [x0, z0]))
+        .map(|[x, z]| [x, map(x, z), z])
+        .collect();
+    let water = &mut land.hydrology;
+    let samples = || (0..frame.nz).flat_map(|j| (0..frame.nx).map(move |i| (i, j)));
+    let laps = LAPS * cell;
+    let under = |x: f32, z: f32| distances(rect, x, z).0 <= 0.0;
+    let mut sunk = vec![false; water.lakes.len()];
+    for (i, j) in samples() {
+        let ([x, z], id) = (frame.position(i, j), water.lake.get(i, j));
+        if id == 0 || !inside(grow(rect, laps), x, z) {
+            continue;
+        }
+        let (lake, sunk) = (&mut water.lakes[id as usize - 1], &mut sunk[id as usize - 1]);
+        if Some(lake.level) == sea {
+            continue;
+        }
+        *sunk |= under(x, z);
+        for [ex, y, ez] in &edge {
+            let to = (y - EDGE_SINK).max(sea.unwrap_or(f32::MIN));
+            if to < lake.level && (ex - x).powi(2) + (ez - z).powi(2) <= laps * laps {
+                (lake.level, *sunk) = (to, true);
+            }
+        }
+    }
+    // What is left of them: none under the map but the sea.
+    for (lake, _) in water.lakes.iter_mut().zip(&sunk).filter(|(_, sunk)| **sunk) {
+        (lake.samples, lake.area, lake.depth) = (0, 0.0, 0.0);
+    }
+    for (i, j) in samples() {
+        let id = water.lake.get(i, j);
+        if id == 0 || !sunk[id as usize - 1] {
+            continue;
+        }
+        let lake = &mut water.lakes[id as usize - 1];
+        let ([x, z], depth) = (frame.position(i, j), lake.level - land.ground.heights.get(i, j));
+        if depth > 0.0 && (!under(x, z) || Some(lake.level) == sea) {
+            (lake.samples, lake.area) = (lake.samples + 1, lake.area + cell * cell);
+            lake.depth = lake.depth.max(depth);
+        } else {
+            water.lake.set(i, j, 0);
+        }
+    }
+}
+
 /// Sink `ground` under the play map in `rect` by `sink` (least at its very edge, deepest one cell
 /// in), so the map's own ground covers it everywhere.
 fn sink_under(ground: &mut Heightfield, rect: [f32; 4], sink: f32) {
@@ -660,11 +734,192 @@ fn steps(first: usize, cells: usize, stride: usize) -> Vec<usize> {
     out
 }
 
+/// How finely the collar round a play map is drawn, in the cells drawn beside it: along the map's
+/// edge and away from it.
+const COLLAR_ALONG: f32 = 0.125;
+const COLLAR_ACROSS: f32 = 0.35;
+/// How far the collar's two edges hang down, in the same cells, so what the map's edge does
+/// between two of its vertices opens no crack.
+const COLLAR_HEM: f32 = 0.25;
+
+/// The ground between a play map and the backdrop's own cells (see the module docs): from the
+/// map's edge, wherever it falls among the backdrop's samples, out to the nearest box of the
+/// backdrop's drawn lines round it.
+struct Collar {
+    frame: Frame,
+    /// How long the backdrop's cells beside the map are as drawn, metres.
+    cell: f32,
+    /// The map's edge.
+    rect: [f32; 4],
+    /// The box of drawn lines round it, at least a cell out: the backdrop's own cells start here.
+    round: [f32; 4],
+    /// The samples the backdrop's cells beside the map are drawn between, along each axis.
+    lines: [Vec<usize>; 2],
+}
+
+impl Collar {
+    /// Round the map in `rect`, the cells beside it drawn `stride` times coarser than `frame`'s.
+    fn new(frame: Frame, rect: [f32; 4], stride: usize) -> Collar {
+        let lines = [frame.nx - 1, frame.nz - 1].map(|cells| {
+            let chunks = (0..cells).step_by(CHUNK);
+            let mut out: Vec<usize> = chunks.flat_map(|c| steps(c, CHUNK.min(cells - c), stride)).collect();
+            out.dedup();
+            out
+        });
+        let mut collar = Collar { frame, cell: frame.cell * stride as f32, rect, round: rect, lines };
+        for axis in 0..2 {
+            let at = collar.drawn(axis);
+            let (lo, hi) = (rect[axis] - frame.cell, rect[axis + 2] + frame.cell);
+            collar.round[axis] = at.iter().copied().rfind(|&x| x <= lo).unwrap_or(at[0]);
+            collar.round[axis + 2] = at.iter().copied().find(|&x| x >= hi).unwrap_or(at[at.len() - 1]);
+        }
+        collar
+    }
+
+    /// Where the backdrop's drawn lines lie along `axis` (0: X, 1: Z).
+    fn drawn(&self, axis: usize) -> Vec<f32> {
+        self.lines[axis].iter().map(|&k| self.frame.origin[axis] + k as f32 * self.frame.cell).collect()
+    }
+
+    /// The share of the way from the map's edge to the backdrop's own cells `(x, z)` lies at.
+    fn share(&self, x: f32, z: f32) -> f32 {
+        let (map, round) = (self.rect, self.round);
+        let part = |over: f32, whole: f32| if whole > 0.0 { over / whole } else { 0.0 };
+        part(map[0] - x, map[0] - round[0])
+            .max(part(x - map[2], round[2] - map[2]))
+            .max(part(map[1] - z, map[1] - round[1]))
+            .max(part(z - map[3], round[3] - map[3]))
+            .clamp(0.0, 1.0)
+    }
+
+    /// Where its vertices stand along `axis`, before the map, beside it and after it: on the map's
+    /// edges and the backdrop's drawn lines, and evenly between them.
+    fn stations(&self, axis: usize) -> [Vec<f32>; 3] {
+        let ([lo, hi], [from, to]) = ([self.rect[axis], self.rect[axis + 2]], [self.round[axis], self.round[axis + 2]]);
+        let drawn = self.drawn(axis);
+        [(from, lo, COLLAR_ACROSS), (lo, hi, COLLAR_ALONG), (hi, to, COLLAR_ACROSS)].map(|(first, last, step)| {
+            let mut out = vec![first];
+            for next in drawn.iter().copied().filter(|&x| x > first && x < last).chain([last]) {
+                let from = out[out.len() - 1];
+                let n = ((next - from) / (step * self.cell)).ceil().max(1.0) as usize;
+                out.extend((1..n).map(|k| from + (next - from) * k as f32 / n as f32));
+                out.push(next);
+            }
+            out
+        })
+    }
+
+    /// The backdrop's ground at `(x, z)` as its cells beside the map draw it: `own` at their
+    /// corners, mixed between them.
+    fn beyond(&self, own: &dyn Fn(usize, usize) -> Vertex, x: f32, z: f32) -> Vertex {
+        let span = |axis: usize, at: f32| {
+            let lines = &self.lines[axis];
+            let g = (at - self.frame.origin[axis]) / self.frame.cell;
+            let k = lines.partition_point(|&l| l as f32 <= g).clamp(1, lines.len() - 1);
+            let (a, b) = (lines[k - 1], lines[k]);
+            (a, b, ((g - a as f32) / (b - a) as f32).clamp(0.0, 1.0))
+        };
+        let ((i0, i1, u), (j0, j1, v)) = (span(0, x), span(1, z));
+        mixed(&mixed(&own(i0, j0), &own(i1, j0), u), &mixed(&own(i0, j1), &own(i1, j1), u), v)
+    }
+
+    /// Its ground at `(x, z)` but for its light: the map's rim on the map's edge, the backdrop's
+    /// ground where the backdrop's own cells start, one turning into the other between.
+    fn at(&self, own: &dyn Fn(usize, usize) -> Vertex, map: &MapGround, x: f32, z: f32) -> Vertex {
+        let (rect, round, t) = (self.rect, self.round, self.share(x, z));
+        let (cx, cz) = (x.clamp(rect[0], rect[2]), z.clamp(rect[1], rect[3]));
+        // Where the way out through this point leaves the collar.
+        let along = |c: f32, p: f32| if t > 0.0 { c + (p - c) / t } else { c };
+        let beyond = self.beyond(own, along(cx, x).clamp(round[0], round[2]), along(cz, z).clamp(round[1], round[3]));
+        let out = ((x - cx).powi(2) + (z - cz).powi(2)).sqrt();
+        let [y, r, g, b] = rim(rect, x, z, out, &|x, z| {
+            let (y, [r, g, b]) = map(x, z);
+            [y, r, g, b]
+        });
+        let v = mixed(&Vertex { position: [x, y, z], color: [r, g, b], ..beyond }, &beyond, t);
+        Vertex { position: [x, v.position[1], z], ..v }
+    }
+
+    /// Its ground at `(x, z)` as drawn: lit as the map's own ground on the map's edge and as the
+    /// backdrop's cells where they start, so neither side shows a line.
+    fn vertex(&self, own: &dyn Fn(usize, usize) -> Vertex, map: &MapGround, x: f32, z: f32) -> Vertex {
+        let (rect, t) = (self.rect, self.share(x, z));
+        let v = self.at(own, map, x, z);
+        let e = self.cell * COLLAR_ALONG;
+        let height = |x: f32, z: f32| if t > 0.0 { self.at(own, map, x, z).position[1] } else { map(x, z).0 };
+        let (mut x0, mut x1, mut z0, mut z1) = (x - e, x + e, z - e, z + e);
+        if t <= 0.0 {
+            (x0, x1, z0, z1) = (x0.max(rect[0]), x1.min(rect[2]), z0.max(rect[1]), z1.min(rect[3]));
+        }
+        let slope = [(height(x0, z) - height(x1, z)) / (x1 - x0), 1.0, (height(x, z0) - height(x, z1)) / (z1 - z0)];
+        let shaped = Vertex { normal: Vec3::from_array(slope).normalize_or_zero().into_array(), ..v };
+        Vertex { normal: mixed(&shaped, &v, t * t).normal, ..v }
+    }
+
+    /// It as drawn, a mesh for each side of the map: `own` is the backdrop's ground at its samples
+    /// and `map` the map's, both in the backdrop's coordinates. Nothing wholly under `covered`.
+    fn meshes(&self, own: &dyn Fn(usize, usize) -> Vertex, map: &MapGround, covered: f32) -> Vec<Mesh> {
+        let ([west, across, east], [north, along, south]) = (self.stations(0), self.stations(1));
+        let whole = [&north[..], &along[1..], &south[1..]].concat();
+        let mut out = Vec::new();
+        for (xs, zs) in [(&west, &whole), (&east, &whole), (&across, &north), (&across, &south)] {
+            let row = xs.len();
+            let mut m = Mesh::default();
+            m.vertices.extend(zs.iter().flat_map(|&z| xs.iter().map(move |&x| self.vertex(own, map, x, z))));
+            let shares: Vec<f32> = zs.iter().flat_map(|&z| xs.iter().map(move |&x| self.share(x, z))).collect();
+            let hidden = |m: &Mesh, at: &[usize]| at.iter().all(|&k| m.vertices[k].position[1] < covered);
+            for k in 0..shares.len() {
+                let (right, below) = (k % row + 1 < row, k + row < shares.len());
+                if right && below && !hidden(&m, &[k, k + 1, k + row, k + row + 1]) {
+                    let [v00, v10, v01, v11] = [k, k + 1, k + row, k + row + 1].map(|v| v as u32);
+                    m.indices.extend_from_slice(&[v00, v11, v10, v00, v01, v11]);
+                }
+                for next in [right.then_some(k + 1), below.then_some(k + row)].into_iter().flatten() {
+                    // Along either of its edges.
+                    if shares[k] == shares[next] && (shares[k] == 0.0 || shares[k] == 1.0) && !hidden(&m, &[k, next]) {
+                        let (a, b) = (m.vertices[k], m.vertices[next]);
+                        skirt(&mut m, a, b, self.cell * COLLAR_HEM);
+                    }
+                }
+            }
+            if !m.indices.is_empty() {
+                out.push(finish(m));
+            }
+        }
+        out
+    }
+}
+
+/// A play map's ground in its backdrop's coordinates: its height and its colour at a point.
+type MapGround<'a> = dyn Fn(f32, f32) -> (f32, [f32; 3]) + 'a;
+
+/// The ground a share `t` of the way from `a` to `b`.
+fn mixed(a: &Vertex, b: &Vertex, t: f32) -> Vertex {
+    let mix = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|c| a[c] + (b[c] - a[c]) * t);
+    Vertex {
+        position: mix(a.position, b.position),
+        normal: Vec3::from_array(mix(a.normal, b.normal)).normalize_or_zero().into_array(),
+        color: mix(a.color, b.color),
+        occlusion: a.occlusion + (b.occlusion - a.occlusion) * t,
+        sway: 0.0,
+        params: mix(a.params, b.params),
+    }
+}
+
+/// Hang the edge from `a` to `b` down by `drop`, seen from either side.
+fn skirt(m: &mut Mesh, a: Vertex, b: Vertex, drop: f32) {
+    let hung = |v: Vertex| Vertex { position: [v.position[0], v.position[1] - drop, v.position[2]], ..v };
+    let base = m.vertices.len() as u32;
+    m.vertices.extend([a, b, hung(a), hung(b)]);
+    m.indices.extend_from_slice(&[base, base + 1, base + 2, base + 1, base + 3, base + 2]);
+    m.indices.extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
+}
+
 /// The ground as drawn: [`mesh::GroundLook`]'s colours (towards the play map's at its rim, over
 /// the meeting's band) on chunks of [`CHUNK`] cells, coarser with distance (`coarse` times more
-/// everywhere: a cheaper silhouette), skirted; the play map's footprint left out past its first
-/// cell, and whatever lies wholly under what covers it ([`Backdrop::hidden_below`]). In the
-/// backdrop's coordinates.
+/// everywhere: a cheaper silhouette), skirted; round the play map its [`Collar`] (first of the
+/// meshes), nothing under it, and nothing lying wholly under what covers it
+/// ([`Backdrop::hidden_below`]). In the backdrop's coordinates.
 pub fn ground(generated: &Generated, backdrop: &Backdrop, coarse: usize) -> Vec<Mesh> {
     let land = &generated.terrain.land;
     let frame = land.frame();
@@ -687,30 +942,39 @@ pub fn ground(generated: &Generated, backdrop: &Backdrop, coarse: usize) -> Vec<
             }
         }
     }
-    let hole = generated.inner.map(|r| grow(r, -frame.cell));
+    let collar = generated.inner.map(|r| Collar::new(frame, r, stride(0.0, backdrop.coarser, coarse)));
+    let hole = collar.as_ref().map(|c| c.round);
     // Under what covers it, in the backdrop's own heights: a cell or a skirt wholly below is unseen.
     let covered = backdrop.hidden_below.map_or(f32::NEG_INFINITY, |h| h - backdrop.offset.y);
     let hidden = |corners: &[(usize, usize)]| corners.iter().all(|&(i, j)| land.ground.heights.get(i, j) < covered);
+    let vertex = |i: usize, j: usize| {
+        let [x, z] = frame.position(i, j);
+        Vertex {
+            position: [x, land.ground.heights.get(i, j), z],
+            normal: look.normals.get(i, j),
+            color: look.appearance.colors.get(i, j),
+            occlusion: look.appearance.occlusion.get(i, j),
+            sway: 0.0,
+            params: crate::mesh::ground_params(look.appearance.materials.get(i, j)),
+        }
+    };
     let mut out = Vec::new();
+    if let (Some(meeting), Some(collar)) = (&backdrop.meets, &collar) {
+        let [ox, oy, oz] = backdrop.offset.into_array();
+        let map = |x: f32, z: f32| {
+            let (y, color) = (meeting.ground)(x + ox, z + oz);
+            (y - oy, color)
+        };
+        out.extend(collar.meshes(&vertex, &map, covered));
+    }
     for chunk in chunks(frame) {
         let s = stride(chunk_distance(frame, seen_from(generated, backdrop), chunk), backdrop.coarser, coarse);
         let (cx, cz, wx, wz) = chunk;
         let (xs, zs) = (steps(cx, wx, s), steps(cz, wz, s));
         let mut m = Mesh::default();
-        let vertex = |i: usize, j: usize, drop: f32| {
-            let [x, z] = frame.position(i, j);
-            Vertex {
-                position: [x, land.ground.heights.get(i, j) - drop, z],
-                normal: look.normals.get(i, j),
-                color: look.appearance.colors.get(i, j),
-                occlusion: look.appearance.occlusion.get(i, j),
-                sway: 0.0,
-                params: crate::mesh::ground_params(look.appearance.materials.get(i, j)),
-            }
-        };
         for &j in &zs {
             for &i in &xs {
-                m.vertices.push(vertex(i, j, 0.0));
+                m.vertices.push(vertex(i, j));
             }
         }
         let row = xs.len() as u32;
@@ -742,24 +1006,15 @@ pub fn ground(generated: &Generated, backdrop: &Backdrop, coarse: usize) -> Vec<
             for edge in edges {
                 for w in edge.windows(2) {
                     let ((i0, j0), (i1, j1)) = (w[0], w[1]);
-                    // Under the play map its own ground covers any gap.
+                    // None under the play map or its collar.
                     let ([x0, z0], [x1, z1]) = (frame.position(i0, j0), frame.position(i1, j1));
-                    if generated.inner.is_some_and(|r| inside(r, (x0 + x1) * 0.5, (z0 + z1) * 0.5)) {
+                    if hole.is_some_and(|r| inside(r, (x0 + x1) * 0.5, (z0 + z1) * 0.5)) {
                         continue;
                     }
                     if hidden(&[(i0, j0), (i1, j1)]) {
                         continue;
                     }
-                    let base = m.vertices.len() as u32;
-                    m.vertices.extend([
-                        vertex(i0, j0, 0.0),
-                        vertex(i1, j1, 0.0),
-                        vertex(i0, j0, drop),
-                        vertex(i1, j1, drop),
-                    ]);
-                    // Both windings: seen from either side.
-                    m.indices.extend_from_slice(&[base, base + 1, base + 2, base + 1, base + 3, base + 2]);
-                    m.indices.extend_from_slice(&[base, base + 2, base + 1, base + 1, base + 2, base + 3]);
+                    skirt(&mut m, vertex(i0, j0), vertex(i1, j1), drop);
                 }
             }
         }
@@ -781,7 +1036,8 @@ pub fn water(generated: &Generated, backdrop: &Backdrop, coarse: usize) -> Vec<M
     let mut out = Vec::new();
     for chunk in chunks(frame) {
         // Twice the ground's cells: a flat surface needs no more, the ground hides its edges.
-        let s = (2 * stride(chunk_distance(frame, seen_from(generated, backdrop), chunk), backdrop.coarser, coarse)).min(CHUNK);
+        let s = (2 * stride(chunk_distance(frame, seen_from(generated, backdrop), chunk), backdrop.coarser, coarse))
+            .min(CHUNK);
         let (cx, cz, wx, wz) = chunk;
         let (xs, zs) = (steps(cx, wx, s), steps(cz, wz, s));
         let mut m = Mesh::default();
@@ -891,7 +1147,6 @@ fn finish(mut m: Mesh) -> Mesh {
 mod tests {
     use std::sync::Arc;
 
-    use integra_kernel::math::Vec3;
     use integra_kernel::{Backdrop, Landmark, Meeting};
 
     use super::*;
@@ -976,6 +1231,44 @@ mod tests {
             .find(|v| (v.position[0] - 96.0).abs() < 0.01 && v.position[2].abs() < 0.01)
             .unwrap();
         assert!((edge.color[2] - 0.3).abs() < 0.01, "{:?}", edge.color);
+    }
+
+    /// A map whose edge falls between the backdrop's samples is met all the same: the ground drawn
+    /// covers everything round it once and nothing of it, from the map's own height on its edge.
+    #[test]
+    fn a_map_that_lies_between_its_samples_is_met_without_a_gap() {
+        let mut b = backdrop();
+        let map = |x: f32, z: f32| 20.0 + 0.3 * x - 0.1 * z + 3.0 * (x * 0.2).sin() * (z * 0.13).cos();
+        b.meets = Some(Meeting {
+            bounds: [-83.5, -101.0, 86.5, 118.5],
+            ground: Arc::new(move |x: f32, z: f32| (map(x, z), [0.1, 0.2, 0.3])),
+            ..b.meets.unwrap()
+        });
+        let generated = generate(&b).unwrap();
+        let rect = generated.inner.unwrap();
+        for coarse in [1, 2, 3] {
+            let meshes = ground(&generated, &b, coarse);
+            let mut area = 0.0f64;
+            let mut met = 0;
+            for m in &meshes {
+                for t in m.indices.chunks(3) {
+                    let [p, q, r] = [0, 1, 2].map(|k| m.vertices[t[k] as usize].position.map(f64::from));
+                    area += ((q[2] - p[2]) * (r[0] - p[0]) - (q[0] - p[0]) * (r[2] - p[2])) * 0.5;
+                }
+            }
+            for v in &meshes[..4].iter().flat_map(|m| &m.vertices).collect::<Vec<_>>() {
+                let [x, y, z] = v.position;
+                assert!(!inside(rect, x, z), "drawn over the map at ({x}, {z})");
+                if distances(rect, x, z).0 <= 0.0 {
+                    // Its hem hangs down from it.
+                    assert!(y <= map(x, z) + 1e-3, "{y} over the map's {} at ({x}, {z})", map(x, z));
+                    met += ((y - map(x, z)).abs() < 1e-3) as usize;
+                }
+            }
+            let whole = 960.0 * 960.0 - f64::from((rect[2] - rect[0]) * (rect[3] - rect[1]));
+            assert!((area - whole).abs() < 1.0, "{coarse}: {area} m² drawn of {whole}");
+            assert!(met > 700 / coarse, "{coarse}: {met} vertices on the map's edge");
+        }
     }
 
     #[test]
@@ -1074,6 +1367,45 @@ mod tests {
         // And it is sunk all the same.
         let map = |x: f32, z: f32| 20.0 + 0.05 * x - 0.02 * z;
         assert!((land.ground.height_at(0.0, 0.0) - (map(0.0, 0.0) - 2.0)).abs() < 0.05);
+    }
+
+    /// No lake of the backdrop's stands over a dip in the map's edge, a cleft between two of the land's
+    /// samples or a stretch of it that lies low: a hollow beside the map holds its lake no higher,
+    /// nor lets it down lower than the sea's.
+    #[test]
+    fn no_lake_stands_over_a_dip_in_the_maps_edge() {
+        // The map's edge at 21 m but for its mouth and a dip, metres along Z: its height there.
+        let dip = |z: f32, [from, to]: [f32; 2], low: f32| (z > from && z < to).then_some(low);
+        for (low, floor, sea) in
+            [([1.0, 7.0], 12.0, None), ([-20.0, 36.0], 14.0, None), ([-20.0, 36.0], 14.0, Some(16.0))]
+        {
+            let mut b = backdrop();
+            b.patch = serde_json::json!({
+                "shape": { "base": 20, "layers": [
+                    { "name": "hills", "amplitude": 0 },
+                    { "name": "hollow", "scale": 1000, "bias": 100, "amplitude": -0.14, "mask": { "at": [170, 0], "centre": [1, 90] } }
+                ], "edges": { "width": 120, "height": -60 } },
+                "water": { "min_area": 64.0, "min_depth": 0.5, "max_fraction": 1.0, "sea": sea }
+            });
+            let map = move |x: f32, z: f32| {
+                dip(z, [-90.0, -70.0], 8.0)
+                    .filter(|_| x < 0.0)
+                    .or(dip(z, low, floor).filter(|_| x > 0.0))
+                    .unwrap_or(21.0)
+            };
+            let meets = b.meets.as_mut().unwrap();
+            (meets.ground, meets.band) = (Arc::new(move |x: f32, z: f32| (map(x, z), [0.1, 0.2, 0.3])), 24.0);
+            let generated = generate(&b).unwrap();
+            let water = water(&generated, &b, 1);
+            let surface: Vec<Vec3> =
+                water.iter().flat_map(|m| m.vertices.iter().map(|v| Vec3::from_array(v.position))).collect();
+            assert!(surface.len() > 40, "the hollow holds a lake still: {} vertices of water", surface.len());
+            let highest = surface.iter().map(|v| v.y).fold(f32::MIN, f32::max);
+            assert!(
+                highest < floor || Some(highest) == sea,
+                "water at {highest:.1} m beside the dip to {floor} m at {low:?}"
+            );
+        }
     }
 
     /// The map's water leaves it: a valley map whose mouth the land beyond stands higher than (its
